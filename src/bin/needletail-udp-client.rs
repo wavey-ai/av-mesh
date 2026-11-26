@@ -2597,6 +2597,40 @@ mod tests {
         }
     }
 
+    /// The referee's `ntcmp udp-ingest` reads the client's own header and
+    /// lines (not a copy of them) by position: part, arrival_unix_us, bytes
+    /// first, in that order, and every column since appended after them.
+    /// A held viewer's file is its sessions one after the other (parts from
+    /// 0 again at each), with the same columns on every line.
+    #[test]
+    fn the_writer_s_own_columns_start_with_part_arrival_bytes() {
+        let header: Vec<&str> = ARRIVALS_HEADER.trim_end().split(',').collect();
+        assert_eq!(header[..3], ["part", "arrival_unix_us", "bytes"]);
+        assert_eq!(
+            header[3..],
+            ["published_unix_us", "available_unix_us", "kernel_unix_us", "edge", "lane"]
+        );
+        let nodes = vec!["lon-edge-1".to_owned()];
+        for (part, arrival_us, bytes) in [(0_u64, 7_000_u64, 1_400_usize), (5, 7_500, 99)] {
+            let arrival = Arrival {
+                arrival_us,
+                bytes,
+                published_us: 1,
+                available_us: 2,
+                kernel_us: 3,
+                edge: Some(0),
+                lane: Lane::Cache,
+            };
+            let line = arrivals_line(part, &arrival, &nodes);
+            assert!(line.ends_with('\n'));
+            let fields: Vec<&str> = line.trim_end().split(',').collect();
+            assert_eq!(fields.len(), header.len(), "{line}");
+            assert_eq!(fields[0].parse::<u64>().unwrap(), part);
+            assert_eq!(fields[1].parse::<u64>().unwrap(), arrival_us);
+            assert_eq!(fields[2].parse::<usize>().unwrap(), bytes);
+        }
+    }
+
     /// The old `--arrivals` file (before 25 Nov), verbatim: every part's
     /// arrival kept to the end of the run, then written in part order.
     fn arrivals_csv(arrivals: &BTreeMap<u64, Arrival>, nodes: &[String]) -> String {
