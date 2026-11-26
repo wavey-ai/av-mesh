@@ -244,13 +244,16 @@ const fn claim_tag(part: u64, lane: u64) -> u64 {
 /// the subscriber that the cache-fed lane holds.
 #[derive(Debug)]
 pub struct FastClient {
-    /// The first part that this client takes on the fast lane.
-    pub fast_from: u64,
-    /// The source session (epoch) it takes on the fast lane, 0 for any: a
-    /// part of another session is the cache-fed lane's to send once the
-    /// subscriber is started in it (joins: the claims of an old session's
-    /// numbers held a new session's part back and let a later one by).
-    pub epoch: u64,
+    /// The first part of its session that this client takes on the fast
+    /// lane (`u64::MAX`: none yet, while its admission picks its start).
+    fast_from: AtomicU64,
+    /// The source session (epoch) of its parts, 0 for any. A part of an
+    /// older session is not sent; the first part of a newer one enters the
+    /// client into that session (`enter_session`) and is sent: a held
+    /// subscriber gets a new session's first parts on the fast lane as the
+    /// edge has them, not on the cache-fed lane after the edge's commit
+    /// (integration 6: they came 40 parts late, out of order).
+    epoch: AtomicU64,
     /// `(part + 1) << 2 | lane` of the lane that took each part, by part.
     ring: Box<[AtomicU64]>,
 }
@@ -268,10 +271,56 @@ impl FastClient {
         let mut ring: Box<[AtomicU64]> = (0..CLAIM_RING).map(|_| AtomicU64::new(0)).collect();
         crate::memory::touch_owned(&mut *ring);
         Arc::new(Self {
-            fast_from,
-            epoch,
+            fast_from: AtomicU64::new(fast_from),
+            epoch: AtomicU64::new(epoch),
             ring,
         })
+    }
+
+    /// The first part of its session that it takes on the fast lane.
+    pub fn fast_from(&self) -> u64 {
+        self.fast_from.load(Ordering::Relaxed)
+    }
+
+    /// Take the fast lane from `part` on (an admission that picked its
+    /// start after the client was in the threads' snapshot).
+    pub fn set_fast_from(&self, part: u64) {
+        self.fast_from.store(part, Ordering::Relaxed);
+    }
+
+    /// Its session's epoch (0: any).
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Relaxed)
+    }
+
+    /// Enter the session of `epoch` (newer than its own): the claims of
+    /// the old session's part numbers are forgotten (the new session counts
+    /// from its own first part, which may be one of them), and it takes the
+    /// new session from `fast_from`. Once a session, whichever thread sees
+    /// it first: a class thread at the session's first datagram, or the
+    /// stream's sender at its look. `false` if it was in that session or a
+    /// newer one already.
+    pub fn enter_session(&self, epoch: u64, fast_from: u64) -> bool {
+        let mut current = self.epoch.load(Ordering::Acquire);
+        loop {
+            if current != 0 && epoch <= current {
+                return false;
+            }
+            match self
+                .epoch
+                .compare_exchange(current, epoch, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(seen) => current = seen,
+            }
+        }
+        if current != 0 {
+            for slot in self.ring.iter() {
+                slot.store(0, Ordering::Relaxed);
+            }
+        }
+        self.fast_from.store(fast_from, Ordering::Release);
+        true
     }
 
     fn slot(&self, part: u64) -> &AtomicU64 {
@@ -1700,7 +1749,7 @@ impl EdgeFastLane {
                 group
                     .clients
                     .iter()
-                    .filter(move |(_, client)| part >= client.fast_from && !client.has_fast(part))
+                    .filter(move |(_, client)| part >= client.fast_from() && !client.has_fast(part))
                     .map(move |(peer, client)| (*peer, (plan.copies, plan.short_header), client))
             })
             .collect();
@@ -2330,9 +2379,16 @@ impl ClientPlan {
             let first = (part % count.max(1) as u64) as usize;
             for index in 0..count {
                 let (peer, client) = &group.clients[(first + index) % count];
-                if part < client.fast_from
-                    || (client.epoch != 0 && view.epoch != 0 && view.epoch != client.epoch)
-                {
+                // Its session: a part of an older one is not sent; the first
+                // of a newer one enters it there (once a session).
+                let epoch = client.epoch();
+                if view.epoch != 0 && epoch != 0 && view.epoch != epoch {
+                    if view.epoch < epoch {
+                        continue;
+                    }
+                    client.enter_session(view.epoch, 0);
+                }
+                if part < client.fast_from() {
                     continue;
                 }
                 let fresh = !client.has_fast(part);
@@ -4301,7 +4357,7 @@ mod tests {
                 assert_eq!(usize::from(send.message), offset);
                 // The send still names its own client.
                 assert_eq!(
-                    plan.clients[send.client as usize].fast_from, turn as u64,
+                    plan.clients[send.client as usize].fast_from(), turn as u64,
                     "the send names its own client"
                 );
             }

@@ -48173,6 +48173,10 @@ mod tests {
     /// Listeners that join around a source restart, at an edge whose copy
     /// the join itself warms (local proof 3, step 2).
     mod joins;
+    /// A session's start at a subscriber that joins a live stream and at one
+    /// held across session starts, on each lane (integration 6, addenda 5
+    /// and 6).
+    mod session_starts;
     /// rm/cpuadmit: the CPU admission term in process (pinned edges, 1 ms
     /// listeners): its calibration ramp and proofs (a) and (c).
     mod cpu_admission;

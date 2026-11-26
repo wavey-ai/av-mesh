@@ -1051,6 +1051,28 @@ impl ParentFeeds {
 
     /// Every entry: its ages and head as they are now, and the sampler's
     /// figures. Sorted by address, stream and track.
+    /// The fast plane's live part of a stream: the session (epoch) and the
+    /// highest object that a parent's datagram brought within `fresh_us` of
+    /// `now_us`, over its parents and tracks (the newest session first).
+    /// The part after it is the first that no class thread has begun to
+    /// forward: where a subscriber starts on the fast lane (joins). No
+    /// allocation; read at an admission, never per datagram.
+    pub fn stream_head(&self, stream_id: u64, now_us: u64, fresh_us: u64) -> Option<(u64, u64)> {
+        let table = self.table.load();
+        table
+            .feeds()
+            .filter(|feed| feed.stream_id == Some(stream_id))
+            .map(|feed| feed.read())
+            .filter(|counters| {
+                counters.has_head
+                    && counters.last_source_us.max(counters.last_repair_us) > 0
+                    && now_us.saturating_sub(counters.last_source_us.max(counters.last_repair_us))
+                        <= fresh_us
+            })
+            .map(|counters| (counters.epoch, counters.head))
+            .max()
+    }
+
     pub fn snapshot(&self, now_us: u64) -> Vec<ParentFeed> {
         let table = self.table.load_full();
         let mut feeds = table

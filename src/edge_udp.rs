@@ -363,6 +363,9 @@ pub(crate) struct EdgeUdpStats {
     /// Subscribers admitted to a stream that was not live by the source's
     /// clock, anchored to nothing (`OK ... w=1`, joins).
     pub admitted_waiting: AtomicU64,
+    /// Joins of a live stream started at the fast plane's live part (not at
+    /// the committed head behind it).
+    pub admitted_live: AtomicU64,
     /// Those of them that the stream's next part then started.
     pub waiting_anchored: AtomicU64,
     /// Clients kept (or taken back) within the move hold-down although the
@@ -2998,6 +3001,20 @@ async fn head_part(router: &AppRouter, stream_id: u64) -> Option<u64> {
         .map(|(head, _)| head)
 }
 
+/// The part after the fast plane's live part of the stream (the first that
+/// no class thread has begun to forward), if the fast plane carries the
+/// stream's session `epoch` (0: any) freshly and is ahead of `committed`,
+/// the part a join would start at from the cache.
+fn live_part(router: &AppRouter, stream_id: u64, epoch: u64, committed: u64) -> Option<u64> {
+    let feeds = router.cache.parent_feeds()?;
+    let (live_epoch, live) = feeds.stream_head(stream_id, crate::now_unix_us(), LIVE_FRESH_US)?;
+    let start = live.saturating_add(1);
+    ((epoch == 0 || live_epoch == epoch) && start > committed).then_some(start)
+}
+
+/// The fast plane's live part is fresh within this long.
+const LIVE_FRESH_US: u64 = 250_000;
+
 /// The newest part of the stream's current session, never a late copy of
 /// an older session's part that the cache holds above it (stuck4k), and
 /// the session's source epoch (0 unknown).
@@ -3364,8 +3381,21 @@ async fn admit(
     // the threads send it each part from there on that they forward after
     // the snapshot below, and the cache-fed lane every part that they do not
     // (older parts, a part already on its way).
-    let fast = (fast_lane && sockets.fast_lane().is_some_and(|lane| lane.is_armed()))
-        .then(|| FastClient::for_session(first_part, epoch));
+    let fast_armed = fast_lane && sockets.fast_lane().is_some_and(|lane| lane.is_armed());
+    // A join of a live stream that the fast plane carries starts at the
+    // fast plane's live part, not at the committed head behind it by the
+    // commit's lag (integration 6: 40 parts of 1 ms audio, a part or more
+    // of 4K, sent on the cache-fed lane while the fast lane carried the
+    // live parts: late and out of order). The client is in the threads'
+    // snapshot first, taking nothing (`u64::MAX`); its start is read after,
+    // so that no part from there on passes the threads without it.
+    let at_live = fast_armed
+        && waiting_past.is_none()
+        && from_part.is_none()
+        && live_part(&router, stream_id, epoch, first_part).is_some();
+    let fast = fast_armed.then(|| {
+        FastClient::for_session(if at_live { u64::MAX } else { first_part }, epoch)
+    });
     let start_sender = {
         let mut table = table.lock().unwrap();
         let entry = table.entry(stream_id).or_default();
@@ -3403,6 +3433,24 @@ async fn admit(
     if fast.is_some() && config.batched_admission {
         rebuilds.after_change(&sockets, &table).await;
     }
+    let first_part = match fast.as_ref().filter(|_| at_live) {
+        Some(fast) => {
+            let start = live_part(&router, stream_id, epoch, first_part).unwrap_or(first_part);
+            fast.set_fast_from(start);
+            if let Some(subscriber) = table
+                .lock()
+                .unwrap()
+                .get_mut(&stream_id)
+                .and_then(|entry| entry.subscribers.get_mut(&peer))
+            {
+                subscriber.next_part = start;
+                subscriber.first_part = start;
+            }
+            stats.admitted_live.fetch_add(1, Ordering::Relaxed);
+            start
+        }
+        None => first_part,
+    };
     stats.subscriptions.fetch_add(1, Ordering::Relaxed);
     send_control(
         &socket,
@@ -3423,7 +3471,7 @@ async fn admit(
     // Its first part at once, not when the stream's sender next looks (it
     // may be waiting for the part after). Every lane takes a part for a
     // subscriber once, so no lane sends it again.
-    if config.first_part_at_once && waiting_past.is_none() {
+    if config.first_part_at_once && waiting_past.is_none() && !at_live {
         if let Some((bytes, _)) = router
             .cache
             .get_part_for_stream_id(stream_id, first_part)
@@ -4762,17 +4810,8 @@ fn restart_in_session(
         return SessionLook::Same;
     }
     subscriber.epoch = epoch;
+    let _ = head;
     start_at(subscriber, start);
-    // The cache-fed lane sends the session's parts up to the one after the
-    // head (those the fast lane passed by before this look, and the one on
-    // its way); the fast lane takes the next, so that the new session comes
-    // in order rather than its third part on the fast lane before its first
-    // two on the cache-fed lane (with the tee on its own thread, the commit
-    // that starts this comes a part or two after the fast lane's symbols).
-    if subscriber.fast.is_some() {
-        let fast_from = start.max(head.saturating_add(2));
-        subscriber.fast = Some(FastClient::for_session(fast_from, epoch));
-    }
     SessionLook::New { restarted: true }
 }
 
@@ -4793,15 +4832,15 @@ fn anchor_waiting(subscriber: &mut Subscriber, head: u64, start: u64) -> bool {
         start_at(subscriber, start);
     } else {
         subscriber.waiting_past = None;
-        if subscriber.fast.is_some() {
-            subscriber.fast = Some(FastClient::for_session(subscriber.next_part, subscriber.epoch));
-        }
     }
     true
 }
 
-/// Start a subscriber at `part`, a session's first, anchored and on a
-/// fresh fast-lane place.
+/// Start a subscriber at `part`, its session's first, anchored. Its
+/// fast-lane place enters the session (a class thread may have entered it
+/// at the session's first datagram already, and carried the parts it
+/// claimed: the cache-fed lane then walks past them and fills only what
+/// the fast lane did not carry).
 fn start_at(subscriber: &mut Subscriber, part: u64) {
     subscriber.next_part = part;
     subscriber.first_part = part;
@@ -4809,8 +4848,10 @@ fn start_at(subscriber: &mut Subscriber, part: u64) {
     subscriber.waiting_past = None;
     subscriber.cut_slots.clear();
     subscriber.windows_repaired.clear();
-    if subscriber.fast.is_some() {
-        subscriber.fast = Some(FastClient::for_session(part, subscriber.epoch));
+    if let Some(fast) = &subscriber.fast {
+        if !fast.enter_session(subscriber.epoch, part) && fast.epoch() == 0 {
+            fast.set_fast_from(part);
+        }
     }
 }
 
