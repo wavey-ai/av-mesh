@@ -1489,8 +1489,10 @@ async fn an_upstream_stall_moves_each_viewer_at_most_once() {
     }
 }
 
-/// (c) Two 2-vCPU edges whose heavy egress is capped at 300 Mbit/s (one
-/// 247 Mbit/s viewer each): two viewers fill the region; the third is
+/// (c) Two 2-vCPU edges whose heavy egress is capped at 450 Mbit/s (one
+/// 247 Mbit/s viewer each: rm/place3 counts a leg's wire rate, the RaptorQ
+/// lane's repair and headers included, about 1.3 times the media; 300 was
+/// the media rate's cap): two viewers fill the region; the third is
 /// refused `edge-busy` (the edge's own cap, counted) and never served; a
 /// heavy reader is refused at the entry (429) and by an edge's own cap;
 /// an audio crowd of twelve two-path listeners joins and plays whole.
@@ -1499,7 +1501,7 @@ async fn an_upstream_stall_moves_each_viewer_at_most_once() {
 async fn at_budget_the_next_heavy_session_is_refused_and_audio_is_untouched() {
     let _turn = SERIAL.lock().await;
     for rules in [false, true] {
-        let region = Region::start(if rules { 150 } else { 140 }, 2, rules, 300_000_000, true).await;
+        let region = Region::start(if rules { 150 } else { 140 }, 2, rules, 450_000_000, true).await;
         let sids: Vec<String> = (1..=2).map(|index| format!("full-{index}")).collect();
         let crowd = Crowd::join(&region, &sids, STREAM, rules, Duration::from_millis(25)).await;
         until("both viewers play", Duration::from_secs(15), || {
@@ -2172,8 +2174,11 @@ async fn a_full_or_refusing_edge_is_not_named_again_while_another_fits() {
     }
     wait_heavy_and_rate(&region).await;
     tokio::time::sleep(ADVERTISE_EVERY * 3).await;
-    let ask = |session: &'static str, refused: &'static [String]| {
-        let entry = region.entry.clone();
+    // An entry of this region with a failover region (one it has no word
+    // of, so not barred), and the region's own entry with none.
+    let mut with_failover = region.entry.clone();
+    with_failover.failover_entries = Arc::new(vec![("other-region".to_owned(), "https://10.9.9.9:19444".to_owned())]);
+    let ask_at = |entry: AppRouter, session: &'static str, refused: &'static [String]| {
         async move {
             let (assignment, _) = entry
                 .assign_reader(
@@ -2199,6 +2204,7 @@ async fn a_full_or_refusing_edge_is_not_named_again_while_another_fits() {
                 .unwrap_or_default()
         }
     };
+    let ask = |session: &'static str, refused: &'static [String]| ask_at(region.entry.clone(), session, refused);
     // (2) The remembered edge fills.
     let first = ask("p3-remember", &[]).await;
     assert_eq!(first.len(), 1, "{first:?}");
@@ -2219,13 +2225,17 @@ async fn a_full_or_refusing_edge_is_not_named_again_while_another_fits() {
     let one = REFUSED_ONE.get_or_init(|| vec![format!("edge-{}", index + 1)]);
     let both = REFUSED_BOTH.get_or_init(|| vec!["edge-1".to_owned(), "edge-2".to_owned()]);
     let after_one = ask("p3-refused", one).await;
-    let after_both = ask("p3-refused-2", both).await;
-    eprintln!("rm/place3 (3): refused by {one:?}: {after_one:?}; by both: {after_both:?}");
+    let after_both = ask_at(with_failover.clone(), "p3-refused-2", both).await;
+    let stranded = ask("p3-refused-3", both).await;
+    eprintln!(
+        "rm/place3 (3): refused by {one:?}: {after_one:?}; by both, a failover region: {after_both:?}; by both, none: {stranded:?}"
+    );
     assert_eq!(after_one, [format!("edge-{}", 2 - index)]);
     assert!(
         after_both.iter().all(|node| !node.starts_with("edge-")),
         "{after_both:?}"
     );
+    assert_eq!(stranded.len(), 1, "with nowhere else to go the region's edges are asked again");
     region.shutdown().await;
     RATE_BPS.store(0, Ordering::Relaxed);
 }

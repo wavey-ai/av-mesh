@@ -24093,7 +24093,26 @@ impl AppRouter {
         // named again; once every edge of the region has refused, the
         // session goes to another region.
         if !reader.refused.is_empty() {
-            candidates.retain(|cache| !reader.refused.iter().any(|name| *name == cache.node_id));
+            let region = &self.node.region;
+            let refused = |cache: &CacheCandidate| reader.refused.iter().any(|name| *name == cache.node_id);
+            let regional_left = candidates.iter().any(|cache| {
+                cache.region == *region
+                    && cache.serves_readers
+                    && cache.fresh
+                    && !cache.draining
+                    && !refused(cache)
+            });
+            // With no edge of the region left and no other region to go to
+            // (none configured, or none with the stream and room), the
+            // region's edges are asked again (the client backs off): a
+            // session is never stranded by its own refusals.
+            let elsewhere = !self.failover_entries.is_empty() && {
+                let barred = self.regions_without_room(reader.stream_id, reader.udp).await;
+                self.failover_entries.iter().any(|(name, _)| !barred.contains(name))
+            };
+            if regional_left || elsewhere {
+                candidates.retain(|cache| !refused(cache));
+            }
         }
         let playlist_bps = self.regional_playlist_bps(reader.stream_id).await;
         // Place240: heavy by the region's sustained classes, not a peak.
