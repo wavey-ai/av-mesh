@@ -103,7 +103,7 @@ struct Feed {
     source_head: AtomicU64,
     source_epoch: AtomicU64,
     source_head_deadline_us: AtomicU64,
-    /// When the first source of that part came (unix µs, this node).
+    /// When the newest source of that part came (unix µs, this node).
     source_head_rx_us: AtomicU64,
     advances: AtomicU64,
     skipped: AtomicU64,
@@ -193,17 +193,22 @@ impl Feed {
                 self.last_source_us.store(rx_us, Ordering::Relaxed);
                 // rm/latepromote: the newest object a source of came for,
                 // apart from the head (a parent's repair may come by
-                // another path): a compare per datagram, three stores per
-                // object.
+                // another path), and when the newest source of that object
+                // came: a compare and a store per datagram, three more per
+                // object. The newest datagram of the newest part, not its
+                // first: behind a slowed link a part's datagrams trickle,
+                // and its lateness grows while they do (int8 r4: a part's
+                // first datagram trailed its completion by the part's time
+                // on the capped link, 60-80 ms).
                 let source_head = self.source_head.load(Ordering::Relaxed);
-                if source_head == 0
-                    || view.epoch != self.source_epoch.load(Ordering::Relaxed)
-                    || view.object + 1 > source_head
-                {
+                let epoch = self.source_epoch.load(Ordering::Relaxed);
+                if source_head == 0 || view.epoch != epoch || view.object + 1 > source_head {
                     self.source_head.store(view.object + 1, Ordering::Relaxed);
                     self.source_epoch.store(view.epoch, Ordering::Relaxed);
                     self.source_head_deadline_us
                         .store(view.deadline_us, Ordering::Relaxed);
+                    self.source_head_rx_us.store(rx_us, Ordering::Relaxed);
+                } else if view.object + 1 == source_head {
                     self.source_head_rx_us.store(rx_us, Ordering::Relaxed);
                 }
             }
@@ -1212,7 +1217,7 @@ pub struct SourceHead {
     pub epoch: u64,
     pub object: u64,
     pub deadline_us: u64,
-    /// When its first source came (unix µs, the node that holds it; a
+    /// When its newest source came (unix µs, the node that holds it; a
     /// beacon carries its age instead).
     pub rx_us: u64,
 }
@@ -1231,7 +1236,7 @@ pub struct FeedHead {
     pub source_head: u64,
     pub source_epoch: u64,
     pub source_head_deadline_us: u64,
-    /// When its first source came here (unix µs).
+    /// When its newest source came here (unix µs).
     pub source_head_rx_us: u64,
     /// Head advances (objects) so far.
     pub advances: u64,

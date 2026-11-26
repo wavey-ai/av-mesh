@@ -2103,9 +2103,11 @@ struct Args {
     /// rm/latepromote: the warm ring of each repair-only lease child, in
     /// MiB (0: the 3 MB ring of a compiled child). A promotion replays it:
     /// it must hold the parts that a late primary had not yet delivered
-    /// when the child switched (12 MiB: 390 ms at 247 Mbit/s). Made when
-    /// the child is, and for a primary child when it is demoted.
-    #[arg(long, default_value_t = 12)]
+    /// when the child switched (16 MiB: 520 ms at 247 Mbit/s, 440 ms at
+    /// 290; int8 r4 lost a part a 12 MiB ring had let go of when a switch
+    /// came 440 ms into a dip). Made when the child is, and for a primary
+    /// child when it is demoted.
+    #[arg(long, default_value_t = 16)]
     relay_lease_warm_mb: usize,
 
     #[arg(long, default_value_t = DEFAULT_RELAY_FAILOVER_LEASE_MS)]
@@ -8068,6 +8070,7 @@ async fn send_replay_window(
 /// secondary), the feeds (set when the class threads run), and the
 /// primary's listener and what it was told.
 #[derive(Default)]
+#[allow(clippy::type_complexity)]
 struct LateControl {
     /// A silence promotion's replay window, sent before its command.
     silence_window_us: Option<u64>,
@@ -8082,6 +8085,10 @@ struct LateControl {
     /// When a command last left for each parent (primary, secondary):
     /// what a beacon's ages count back from.
     last_sent_us: [u64; 2],
+    /// Told each tick whether both parents are late
+    /// (`LateSwitch::upstream_both_late`): rm/place3's
+    /// `AppRouter::note_upstream_both_late`, set at the merge.
+    both_late_hook: Option<Arc<dyn Fn(bool) + Send + Sync>>,
     switch: Option<late_primary::LateSwitch>,
     ips: Option<[std::net::IpAddr; 2]>,
     feeds: Option<Arc<fast_plane::parent_feeds::ParentFeeds>>,
@@ -8155,6 +8162,7 @@ impl RelayFailoverController {
                 adverts: Vec::new(),
                 cache: None,
                 last_sent_us: [0; 2],
+                both_late_hook: None,
                 switch: late,
                 ips: late_ips,
                 feeds: None,
@@ -8238,6 +8246,14 @@ impl RelayFailoverController {
     /// The parent feeds of the node's class threads (rm/latepromote).
     fn set_feeds(&mut self, feeds: Arc<fast_plane::parent_feeds::ParentFeeds>) {
         self.late.feeds = Some(feeds);
+    }
+
+    /// Called every tick with whether both parents are late
+    /// (`LateSwitch::upstream_both_late`; rm/place3 wires its
+    /// `AppRouter::note_upstream_both_late` here at the merge).
+    #[allow(dead_code)]
+    fn set_both_late_hook(&mut self, hook: Arc<dyn Fn(bool) + Send + Sync>) {
+        self.late.both_late_hook = Some(hook);
     }
 
     /// The node's cache: which parts it holds whole (rm/latepromote).
@@ -8351,6 +8367,9 @@ impl RelayFailoverController {
         let engaged = switch.engaged();
         let desired = switch.desired(now_us);
         let window = switch.take_window();
+        if let Some(hook) = &late.both_late_hook {
+            hook(switch.upstream_both_late());
+        }
         let snapshot = switch.snapshot();
         let was_engaged = std::mem::replace(&mut late.engaged, engaged);
         let replay_from = self.snapshot.late.last_replay_from;

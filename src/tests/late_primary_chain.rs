@@ -47,6 +47,9 @@ const OFFSET: u16 = 1_000;
 const SYMBOL: u16 = 1_264;
 const FPS: u64 = 24;
 const STREAM: u64 = 1;
+/// The audio stream beside, and its part interval.
+const AUDIO_STREAM: u64 = 4_001;
+const AUDIO_PART_US: u64 = 20_000;
 const PART_US: u64 = 1_000_000 / FPS;
 /// The source sends each part in one burst at this speed, to each parent.
 const SOURCE_BITS_PER_SECOND: u64 = 550_000_000;
@@ -103,7 +106,7 @@ impl Egress {
         let downs: Vec<_> = (0..lanes)
             .map(|_| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap())
             .collect();
-        for socket in ups.iter().map(|(_, video)| video).chain(&downs) {
+        for socket in ups.iter().flat_map(|(audio, video)| [audio, video]).chain(&downs) {
             socket.set_nonblocking(true).unwrap();
             let _ = SockRef::from(socket).set_recv_buffer_size(64 << 20);
             let _ = SockRef::from(socket).set_send_buffer_size(64 << 20);
@@ -127,8 +130,13 @@ impl Egress {
         self.downs[lane].local_addr().unwrap()
     }
 
-    pub(super) fn start(&mut self, children: Vec<SocketAddr>, dips: Vec<Dip>, start: Instant) {
-        let ups: Vec<_> = self.ups.iter().map(|(_, video)| video.try_clone().unwrap()).collect();
+    /// Carry each lane to its child's (audio, video) sockets.
+    pub(super) fn start(&mut self, children: Vec<(SocketAddr, SocketAddr)>, dips: Vec<Dip>, start: Instant) {
+        let ups: Vec<_> = self
+            .ups
+            .iter()
+            .map(|(audio, video)| (audio.try_clone().unwrap(), video.try_clone().unwrap()))
+            .collect();
         let downs: Vec<_> = self.downs.iter().map(|down| down.try_clone().unwrap()).collect();
         let stats = Arc::clone(&self.stats);
         let stop = Arc::clone(&self.stop);
@@ -148,16 +156,36 @@ impl Egress {
     }
 }
 
+/// How a dip shapes an egress: `netem` (the lab's `tc netem rate`, with
+/// its queue of a quarter second at the rate: arrivals past it are
+/// dropped), or `keep` (send-defer's 200 ms keep: the oldest is dropped).
+/// LP_EGRESS (netem by default).
+fn egress_netem() -> bool {
+    std::env::var("LP_EGRESS").as_deref() != Ok("keep")
+}
+
+/// The one-way delay of a first-hop (long-haul) link, LP_DELAY_MS (the
+/// lab's London-New York 34 ms by default).
+fn first_hop_delay() -> Duration {
+    Duration::from_millis(std::env::var("LP_DELAY_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(34))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_egress(
-    ups: &[std::net::UdpSocket],
+    ups: &[(std::net::UdpSocket, std::net::UdpSocket)],
     downs: &[std::net::UdpSocket],
-    children: &[SocketAddr],
+    children: &[(SocketAddr, SocketAddr)],
     dips: &[Dip],
     start: Instant,
     stats: &EgressStats,
     stop: &AtomicBool,
 ) {
-    let mut queue: VecDeque<(Instant, usize, Vec<u8>)> = VecDeque::new();
+    let netem = egress_netem();
+    let delay = first_hop_delay();
+    // (queued at, lane, audio, bytes): the shaper's queue, then the link.
+    let mut queue: VecDeque<(Instant, usize, bool, Vec<u8>)> = VecDeque::new();
+    let mut queued_bytes = 0_usize;
+    let mut link: VecDeque<(Instant, usize, bool, Vec<u8>)> = VecDeque::new();
     let mut spare: Vec<Vec<u8>> = Vec::new();
     let mut buf = vec![0_u8; 65_536];
     // Offered bytes per 100 ms over the last 2 s: the rate a dip shares.
@@ -166,28 +194,12 @@ fn run_egress(
     let mut tokens = 0.0_f64;
     let mut last = Instant::now();
     let mut dip_rate: Option<f64> = None;
-    let fds: Vec<i32> = ups.iter().map(AsRawFd::as_raw_fd).collect();
+    let fds: Vec<i32> = ups
+        .iter()
+        .flat_map(|(audio, video)| [audio.as_raw_fd(), video.as_raw_fd()])
+        .collect();
     while !stop.load(Ordering::Relaxed) {
         let now = Instant::now();
-        for (lane, up) in ups.iter().enumerate() {
-            for _ in 0..1_024 {
-                let Ok((len, _)) = up.recv_from(&mut buf) else {
-                    break;
-                };
-                stats.offered.fetch_add(1, Ordering::Relaxed);
-                stats.offered_bytes.fetch_add(len as u64, Ordering::Relaxed);
-                *offered.back_mut().unwrap() += len as u64;
-                let mut datagram = spare.pop().unwrap_or_default();
-                datagram.clear();
-                datagram.extend_from_slice(&buf[..len]);
-                queue.push_back((now, lane, datagram));
-            }
-        }
-        while now.duration_since(slot_at) >= Duration::from_millis(100) {
-            slot_at += Duration::from_millis(100);
-            offered.pop_front();
-            offered.push_back(0);
-        }
         let at_ms = now.saturating_duration_since(start).as_millis() as u64;
         let dip = dips
             .iter()
@@ -203,6 +215,34 @@ fn run_egress(
                 None
             }
         };
+        let limit_bytes = rate.map_or(usize::MAX, |rate| ((rate * 0.25) as usize).max(30_000));
+        for (lane, (audio, video)) in ups.iter().enumerate() {
+            for (socket, is_audio) in [(audio, true), (video, false)] {
+                for _ in 0..1_024 {
+                    let Ok((len, _)) = socket.recv_from(&mut buf) else {
+                        break;
+                    };
+                    stats.offered.fetch_add(1, Ordering::Relaxed);
+                    stats.offered_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                    *offered.back_mut().unwrap() += len as u64;
+                    if netem && queued_bytes + len > limit_bytes {
+                        // netem's queue is full: the arrival is dropped.
+                        stats.expired.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let mut datagram = spare.pop().unwrap_or_default();
+                    datagram.clear();
+                    datagram.extend_from_slice(&buf[..len]);
+                    queued_bytes += len;
+                    queue.push_back((now, lane, is_audio, datagram));
+                }
+            }
+        }
+        while now.duration_since(slot_at) >= Duration::from_millis(100) {
+            slot_at += Duration::from_millis(100);
+            offered.pop_front();
+            offered.push_back(0);
+        }
         let elapsed = now.duration_since(last).as_secs_f64();
         last = now;
         match rate {
@@ -215,11 +255,12 @@ fn run_egress(
                 tokens = (tokens + rate * elapsed).min(65_536.0);
             }
         }
-        while let Some((queued, lane, datagram)) = queue.front() {
+        while let Some((queued, _, _, datagram)) = queue.front() {
             let waited = now.saturating_duration_since(*queued);
-            if waited > KEEP {
+            if !netem && waited > KEEP {
                 stats.expired.fetch_add(1, Ordering::Relaxed);
-                let (_, _, datagram) = queue.pop_front().unwrap();
+                let (_, _, _, datagram) = queue.pop_front().unwrap();
+                queued_bytes -= datagram.len();
                 spare.push(datagram);
                 continue;
             }
@@ -230,12 +271,20 @@ fn run_egress(
             stats
                 .max_queue_us
                 .fetch_max(waited.as_micros() as u64, Ordering::Relaxed);
-            let _ = downs[*lane].send_to(datagram, children[*lane]);
-            let (_, _, datagram) = queue.pop_front().unwrap();
+            let (_, lane, is_audio, datagram) = queue.pop_front().unwrap();
+            queued_bytes -= datagram.len();
+            link.push_back((now + delay, lane, is_audio, datagram));
+        }
+        while link.front().is_some_and(|(due, ..)| *due <= now) {
+            let (_, lane, is_audio, datagram) = link.pop_front().unwrap();
+            let target = if is_audio { children[lane].0 } else { children[lane].1 };
+            let _ = downs[lane].send_to(&datagram, target);
             spare.push(datagram);
         }
-        if queue.is_empty() {
+        if queue.is_empty() && link.is_empty() {
             let _ = fast_plane::sys::wait_readable(&fds, 1);
+        } else if link.front().is_some_and(|(due, ..)| due.saturating_duration_since(now) > Duration::from_micros(300)) && queue.is_empty() {
+            std::thread::sleep(Duration::from_micros(200));
         } else {
             std::thread::sleep(Duration::from_micros(100));
         }
@@ -249,8 +298,9 @@ pub(super) struct Node {
     shutdown_tx: watch::Sender<()>,
     task: tokio::task::JoinHandle<Result<()>>,
     readers: Vec<tokio::task::JoinHandle<()>>,
-    /// Its parents' video sockets (primary, secondary).
+    /// Its parents' video sockets (primary, secondary), and audio ones.
     video_in: Vec<SocketAddr>,
+    audio_in: Vec<SocketAddr>,
 }
 
 impl Node {
@@ -312,12 +362,18 @@ async fn start_node(
         forwarder.configure_buffers(64 << 20);
     }
     let mut video_in = Vec::new();
+    let mut audio_in = Vec::new();
     for path in [RelayIngressParentPath::Primary, RelayIngressParentPath::Secondary] {
-        if let Some(socket) = sockets
-            .iter()
-            .find(|socket| socket.class == fast_plane::TrafficClass::Video && socket.path == path)
-        {
-            video_in.push(socket.socket.local_addr().unwrap());
+        for (class, list) in [
+            (fast_plane::TrafficClass::Video, &mut video_in),
+            (fast_plane::TrafficClass::Audio, &mut audio_in),
+        ] {
+            if let Some(socket) = sockets
+                .iter()
+                .find(|socket| socket.class == class && socket.path == path)
+            {
+                list.push(socket.socket.local_addr().unwrap());
+            }
         }
     }
     for socket in &sockets {
@@ -367,6 +423,7 @@ async fn start_node(
         task,
         readers,
         video_in,
+        audio_in,
     }
 }
 
@@ -582,6 +639,12 @@ pub(super) enum Case {
     /// starts (egress-iso lab egr11260339: a sink restarted while its
     /// primary's UDP was dropped never promoted its secondary).
     Dead,
+    /// Chain A at 50 % for 300 ms and for 600 ms: a dip that ends about
+    /// when the switch completes.
+    Short300,
+    Short600,
+    /// Chain A at 50 % for 500 ms every 2 s for a minute.
+    Repeat,
 }
 
 impl Case {
@@ -594,6 +657,9 @@ impl Case {
             "pause" => Self::Pause,
             "clean" => Self::Clean,
             "dead" => Self::Dead,
+            "short300" => Self::Short300,
+            "short600" => Self::Short600,
+            "repeat" => Self::Repeat,
             other => panic!("unknown case {other}"),
         }
     }
@@ -607,6 +673,9 @@ impl Case {
             Self::Pause => "pause",
             Self::Clean => "clean",
             Self::Dead => "dead",
+            Self::Short300 => "short300",
+            Self::Short600 => "short600",
+            Self::Repeat => "repeat",
         }
     }
 
@@ -630,6 +699,19 @@ impl Case {
             Self::Both => (20, vec![dip(8, 6_000, 0.5)], vec![dip(8, 6_000, 0.5)]),
             Self::Pause | Self::Clean => (20, vec![], vec![]),
             Self::Dead => (12, vec![dip(0, 12_000, 0.0)], vec![]),
+            Self::Short300 => (16, vec![dip(8, 300, 0.5)], vec![]),
+            Self::Short600 => (16, vec![dip(8, 600, 0.5)], vec![]),
+            Self::Repeat => (
+                70,
+                (0..30)
+                    .map(|n| Dip {
+                        from_ms: 6_000 + 2_000 * n + shift_ms,
+                        to_ms: 6_500 + 2_000 * n + shift_ms,
+                        share: 0.5,
+                    })
+                    .collect(),
+                vec![],
+            ),
         }
     }
 
@@ -639,8 +721,20 @@ impl Case {
         let sizes = frame_sizes(frames, (usize::MAX, usize::MAX));
         let size = |index: usize| sizes[index % sizes.len()] / scale;
         if self != Self::Pause {
+            // LP_START_BURST: the sender's start as int8 r4's (ffmpeg's
+            // probe): 17 frames within 50 ms, then real time.
+            let burst = std::env::var_os("LP_START_BURST").is_some();
             return (0..frames)
-                .map(|index| (0, index as u64, index as u64 * PART_US, size(index)))
+                .map(|index| {
+                    let at_us = if burst && index < 17 {
+                        index as u64 * 3_000
+                    } else if burst {
+                        50_000 + (index as u64 - 17) * PART_US
+                    } else {
+                        index as u64 * PART_US
+                    };
+                    (0, index as u64, at_us, size(index))
+                })
                 .collect();
         }
         // Session 0 to 8 s, nothing to 10 s, then session 0 again to 14 s
@@ -786,8 +880,16 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
         backfill_parts_pending: 0,
         rank: None,
     };
-    lease_a.rebuild(&[served]);
-    lease_b.rebuild(&[served]);
+    // An audio stream beside (LP_AUDIO=0: none): both forwarders send it
+    // every child in full (the lane rule), as the deploy's PCM beside 4K.
+    let audio = std::env::var("LP_AUDIO").as_deref() != Ok("0");
+    let served_audio = ServedSubscription {
+        stream_id: AUDIO_STREAM,
+        ..served
+    };
+    let leased: Vec<ServedSubscription> = if audio { vec![served, served_audio] } else { vec![served] };
+    lease_a.rebuild(&leased);
+    lease_b.rebuild(&leased);
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     // The regional forwarders' lease failover listeners.
     let listen = |rt: &tokio::runtime::Runtime, ip: Ipv4Addr, lease: &Arc<LeaseChildren>| {
@@ -920,8 +1022,16 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
 
     let start = Instant::now() + Duration::from_millis(200);
     let start_us = now_unix_us() + 200_000;
-    egress_a.start(vec![ra.video_in[0], rb.video_in[1]], dips_a.clone(), start);
-    egress_b.start(vec![rb.video_in[0], ra.video_in[1]], dips_b.clone(), start);
+    egress_a.start(
+        vec![(ra.audio_in[0], ra.video_in[0]), (rb.audio_in[1], rb.video_in[1])],
+        dips_a.clone(),
+        start,
+    );
+    egress_b.start(
+        vec![(rb.audio_in[0], rb.video_in[0]), (ra.audio_in[1], ra.video_in[1])],
+        dips_b.clone(),
+        start,
+    );
     viewer_link.start(viewer.video_in, Duration::from_micros(500), part_repair_chain::Loss::None, 1, start, 0);
 
     // Sample the edge: its late rule's counters, each path's video bytes.
@@ -960,7 +1070,31 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
     };
     let edge_cpu_before = thread_cpu_s("lp-edge");
     let process_cpu_before = process_cpu_s();
+    let audio_thread = audio.then(|| {
+        let targets = [f1a.audio_in[0], f1b.audio_in[0]];
+        let socket = source.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut sequence = 0_u64;
+            while sequence * AUDIO_PART_US < seconds * 1_000_000 {
+                let due = start + Duration::from_micros(sequence * AUDIO_PART_US);
+                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(wait);
+                }
+                for symbol in fast_audio_symbols(AUDIO_STREAM, sequence, base_us + sequence * AUDIO_PART_US + BUDGET_US) {
+                    for target in targets {
+                        let _ = socket.send_to(&symbol, target);
+                    }
+                }
+                sequence += 1;
+            }
+        })
+    });
     let first_us = send_parts(&source, [f1a.video_in[0], f1b.video_in[0]], &parts, start);
+    if let Some(thread) = audio_thread {
+        if let Err(panic) = thread.join() {
+            eprintln!("the audio sender panicked: {panic:?}");
+        }
+    }
     std::thread::sleep(Duration::from_millis(1_500));
     let edge_cpu_s = thread_cpu_s("lp-edge") - edge_cpu_before;
     let process_cpu_s = process_cpu_s() - process_cpu_before;
@@ -1035,6 +1169,16 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
             egress.stats.max_queue_us.load(Ordering::Relaxed),
         )
     });
+    let audio_received: Vec<(String, u64, u64)> = [("f1a", &f1a), ("f1b", &f1b), ("ra", &ra), ("rb", &rb), ("edge", &edge)]
+        .iter()
+        .map(|(name, node)| {
+            let stats = node.cache.relay_ingress_snapshot().fast_plane;
+            (name.to_string(), stats.audio_received, stats.not_admitted)
+        })
+        .collect();
+    if std::env::var_os("LP_DEBUG").is_some() {
+        eprintln!("audio received / not admitted by node: {audio_received:?}");
+    }
     let (kernel_dropped, tee_dropped) = [&f1a, &f1b, &ra, &rb, &edge]
         .iter()
         .map(|node| node.cache.relay_ingress_snapshot().fast_plane)
