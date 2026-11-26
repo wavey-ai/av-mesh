@@ -1563,9 +1563,11 @@ impl EdgeFastLane {
         }
     }
 
-    /// send240, B: pace the video client sockets (the fast lane's and the
-    /// cache-fed lane's) at k times the lane's measured egress (the lane's
-    /// bytes, audio's included: an upper bound).
+    /// send240, B: the video client sockets (the fast lane's and the
+    /// cache-fed lane's) are measured for `--send-pacing` (the lane's
+    /// bytes, audio's included: an upper bound). rm/smooth: no cap is set on
+    /// them (the kernel only ever lowers a UDP socket's SO_MAX_PACING_RATE);
+    /// each client is paced by its own departure times.
     pub fn set_send_pacing(self: &Arc<Self>, pacing: Option<Arc<super::send_pacing::SendPacing>>) {
         if let Some(pacing) = pacing {
             let _ = self.send_pacing.set(pacing);
@@ -1573,9 +1575,9 @@ impl EdgeFastLane {
         }
     }
 
-    /// The fast lane's video socket, paced at k times the lane's bytes
-    /// (audio's included: an upper bound), and the cache-fed lane's at k
-    /// times the edge's client bytes.
+    /// The fast lane's video socket, measured by the lane's bytes (audio's
+    /// included: an upper bound), and the cache-fed lane's by the edge's
+    /// client bytes.
     fn pace_sockets(&self, this: &Arc<Self>) {
         use std::os::fd::AsRawFd;
         if let (Some(pacing), Some(armed)) = (self.send_pacing.get(), self.armed.get()) {

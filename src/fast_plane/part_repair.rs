@@ -1453,6 +1453,12 @@ fn answer(
 /// Datagrams of one repair send call: the class threads' sockets are left
 /// between two.
 const REPAIR_SEND_CHUNK: usize = 64;
+/// rm/smooth: the repair thread's sends to one destination go in at most
+/// this many slices (of at least `REPAIR_SPREAD_MIN` datagrams), this far
+/// apart, so a node's own repair is spread too.
+const REPAIR_SPREAD_SLICES: usize = 8;
+const REPAIR_SPREAD_MIN: usize = 8;
+const REPAIR_SPREAD_GAP: Duration = Duration::from_micros(250);
 /// The repair thread's sends give up after this when no send-defer pool
 /// sets the bound (the old 50 waits of 200 µs).
 const REPAIR_SEND_BOUND_MS: u64 = 10;
@@ -1489,7 +1495,11 @@ fn send_all(
         // As many as fit in half the send buffer beside what is queued in
         // it (the kernel books a datagram at about twice its bytes), at
         // least one into an empty buffer, at most a chunk.
-        let mut chunk = (datagrams.len() - sent).min(REPAIR_SEND_CHUNK);
+        // rm/smooth: in eight slices at most, 250 µs apart (a part's
+        // link repair to a child, ~50 datagrams, over ~2 ms instead of at
+        // line rate beside the smooth stream).
+        let spread = datagrams.len().div_ceil(REPAIR_SPREAD_SLICES).max(REPAIR_SPREAD_MIN);
+        let mut chunk = (datagrams.len() - sent).min(REPAIR_SEND_CHUNK).min(spread);
         if let Some((buffer, queued)) = sys::send_buffer_and_queued(fd) {
             let mut room = (buffer / 2).saturating_sub(queued);
             let mut fit = 0;
@@ -1515,6 +1525,8 @@ fn send_all(
             }
             stats.repair_send_waits.fetch_add(1, Ordering::Relaxed);
             std::thread::sleep(Duration::from_micros(200));
+        } else if sent < datagrams.len() {
+            std::thread::sleep(REPAIR_SPREAD_GAP);
         }
     }
     let unsent = datagrams.len() - sent;

@@ -494,6 +494,11 @@ pub(super) struct Part {
     pub(super) datagrams: Vec<Vec<u8>>,
 }
 
+/// Frame `index` of the clip (it loops), bytes.
+pub(super) fn clip_frame(index: usize) -> Option<usize> {
+    Some(CLIP[index % CLIP.len()] as usize)
+}
+
 /// The frame sizes of the run: the clip's, from its first frame, with a
 /// loop-point frame of 6 MB at `loop_at.0` and one of 3.5 MB at
 /// `loop_at.1`.

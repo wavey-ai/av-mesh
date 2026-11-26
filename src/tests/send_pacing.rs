@@ -68,7 +68,7 @@ fn quantile(values: &mut [f64], q: f64) -> f64 {
         .unwrap_or(f64::NAN)
 }
 
-fn run(factor: u64) -> PacingRun {
+fn run(factor: f64) -> PacingRun {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -241,8 +241,8 @@ fn paced_children_get_each_part_within_its_bound_and_audio_is_not_held() {
         ])
         .status();
     assert!(tc.is_ok_and(|status| status.success()), "tc in the namespace");
-    let unpaced = run(0);
-    let paced = run(4);
+    let unpaced = run(0.0);
+    let paced = run(4.0);
     println!("unpaced: {unpaced:?}\npaced:   {paced:?}");
     // Each child's socket carries about 47 Mbit/s on the wire: 4 times it.
     assert!(paced.rate_bps > 4 * MEDIA_BPS, "{paced:?}");
@@ -279,7 +279,7 @@ fn the_send240_flags_default_as_documented() {
     let args = Args::try_parse_from(["av-mesh"]).unwrap();
     assert_eq!(args.send_defer_ms, 200);
     assert_eq!(args.send_defer_mb, av_mesh::mem_guard::MemSetting::Auto);
-    assert_eq!(args.send_pacing, 0);
+    assert_eq!(args.send_pacing, 0.0);
     assert_eq!(args.send_pacing_floor_mbit, 100);
     assert_eq!(args.edge_pull_budget_mbit, 48);
     // 31 MB on a 3,921 MB node; 8 MB at least, 64 at most.
@@ -299,6 +299,6 @@ fn the_send240_flags_default_as_documented() {
         "0",
     ])
     .unwrap();
-    assert_eq!((args.send_defer_ms, args.send_pacing, args.edge_pull_budget_mbit), (0, 4, 0));
+    assert_eq!((args.send_defer_ms, args.send_pacing, args.edge_pull_budget_mbit), (0, 4.0, 0));
     assert!(fast_plane::send_defer::DeferConfig::new(0, 8 << 20).is_none(), "0 is off");
 }
