@@ -1114,6 +1114,21 @@ fn wave_target(waves: &Waves, last: usize, target: usize, due: bool) -> usize {
     }
 }
 
+/// The listeners the workers may start before the run's first look at the
+/// ramp: its first wave with `--waves` (the first wave is due at the
+/// start), else the ramp's first step. Before (the party: 61 to 76 joins of
+/// 60), it was the ramp's first step with waves too: the workers started
+/// listeners up to it before the first wave cut the target to the wave's
+/// size, then stopped the ones started last and later started new ones in
+/// their places as the waves came, each counted a join.
+fn first_target(config: &LoadConfig) -> usize {
+    let target = config.target_at(Duration::ZERO);
+    match &config.waves {
+        Some(waves) => wave_target(waves, 0, target, true),
+        None => target,
+    }
+}
+
 /// splitmix64: the churn's draws.
 #[derive(Debug, Clone)]
 struct Rng(u64);
@@ -1478,7 +1493,6 @@ struct Listener {
     scheduled: Instant,
     seen: Seen,
     overflows: u32,
-    highest_at_end: Option<u64>,
     arrivals: Option<ListenerArrivals>,
     started_unix_us: u64,
     /// A part settles this many parts behind the newest: `--settle-parts`,
@@ -2321,6 +2335,66 @@ fn judge_silence_at_end(listener: &Listener, counters: &mut Vec<Counters>, newes
     }
 }
 
+/// The end of the run's pass over a worker's listeners: each listener's
+/// socket is read (`read`, which returns the newest media datagram its
+/// worker has read so far, kernel time), then the listener is judged
+/// ([`judge_silence_at_end`]) against that newest, the stream's progress
+/// up to the moment its own socket was read; its session then holds its
+/// legs for the drain. Before (int8: about a third of 500 listeners
+/// `never_resumed` with every part received and no silence over 23 ms),
+/// every socket was read first and each listener judged against the
+/// newest of the whole pass: a pass longer than `--interrupt-ms` (a worker
+/// behind, 250 sockets) put the listeners read first 30 ms and more behind
+/// datagrams that came after their sockets were read.
+fn judge_end_pass<'a>(
+    listeners: impl Iterator<Item = &'a mut Listener>,
+    counters: &mut Vec<Counters>,
+    interrupt_us: u64,
+    mut read: impl FnMut(&mut Listener, &mut Vec<Counters>) -> u64,
+) {
+    for listener in listeners {
+        let newest_us = read(listener, counters);
+        // The session keeps its legs and waits for NACK answers.
+        listener.session.hold = true;
+        judge_silence_at_end(listener, counters, newest_us, interrupt_us);
+    }
+}
+
+/// A listener stops (the end of the run after its drain, or it leaves):
+/// its parts whose deadline passed before `stop_us` are settled, missing or
+/// gaps. A part's deadline is `--settle-ms` (the settle in parts) after it
+/// was due: the parts a settle behind its newest part are settled as they
+/// come ([`PartTrack::mark`]); here also those its newest part's arrival
+/// plus the time since put past the settle (a listener whose media
+/// stopped). The parts not yet due when it stopped (in flight, or held for
+/// a NACK's answer) are not judged. Before (int8 ramp: 12,049 missing at
+/// the final line, none during the run), the end of the run settled every
+/// part up to the newest it had, whatever its age.
+fn settle_at_stop(listener: &mut Listener, counters: &mut Counters, stop_us: u64) {
+    let (Some(highest), Some((_, at_us, _))) = (listener.track.highest, listener.last_first) else {
+        return;
+    };
+    let interval_us = listener.interval_best_us.unwrap_or_else(|| {
+        listener
+            .session
+            .receiver
+            .compact
+            .part_interval()
+            .map_or(0.0, |interval| interval.as_micros() as f64)
+    });
+    let since = if interval_us >= 1.0 {
+        (stop_us.saturating_sub(at_us) as f64 / interval_us) as u64
+    } else {
+        0
+    };
+    let upto = (highest + 1 + since)
+        .saturating_sub(listener.settle_parts)
+        .min(highest + 1);
+    if upto > listener.track.next_settle {
+        listener.track.settle(upto, counters);
+    }
+}
+
 /// Read what waits at a listener's socket, every datagram of it (so that no
 /// verdict is taken while datagrams are queued, B 3.1).
 #[allow(clippy::too_many_arguments)]
@@ -2698,7 +2772,6 @@ impl Listener {
             scheduled: now,
             seen: Seen::default(),
             overflows: 0,
-            highest_at_end: None,
             arrivals: (index < config.sample)
                 .then(|| ListenerArrivals::open(config, index, session_no)),
             started_unix_us: now_unix_us(),
@@ -2764,6 +2837,9 @@ fn end_listener(
     worst: &mut Worst,
     now: Instant,
 ) -> usize {
+    ensure(counters, listener.home);
+    let home = listener.home;
+    settle_at_stop(&mut listener, &mut counters[home], now_unix_us());
     finish_listener(&mut listener, counters, drive.config, worst, now);
     listener
         .director
@@ -2876,18 +2952,20 @@ fn worker(
         if !draining && (now >= end || shared.stop.load(Ordering::Relaxed)) {
             draining = true;
             drain_until = now + config.drain;
-            // What waits at every socket first (the director is left alone
-            // from now on): the silences are judged after.
-            for listener in listeners.iter_mut().flatten() {
-                read_socket(listener, &mut bufs, &mut counters, &mut drive, &mut work, true);
-            }
+            // What waits at each socket first (the director is left alone
+            // from now on), then that listener's silence, against the
+            // newest media its worker had read by then (see
+            // `judge_end_pass`).
             let interrupt_us = duration_us(config.interrupt);
-            for listener in listeners.iter_mut().flatten() {
-                listener.highest_at_end = listener.track.highest;
-                // The session keeps its legs and waits for NACK answers.
-                listener.session.hold = true;
-                judge_silence_at_end(listener, &mut counters, drive.newest_us, interrupt_us);
-            }
+            judge_end_pass(
+                listeners.iter_mut().flatten(),
+                &mut counters,
+                interrupt_us,
+                |listener, counters| {
+                    read_socket(listener, &mut bufs, counters, &mut drive, &mut work, true);
+                    drive.newest_us
+                },
+            );
         }
         if draining && now >= drain_until {
             break;
@@ -3126,9 +3204,7 @@ fn worker(
         };
         let home = listener.home;
         ensure(&mut counters, home);
-        if let Some(highest) = listener.highest_at_end {
-            listener.track.settle(highest + 1, &mut counters[home]);
-        }
+        settle_at_stop(listener, &mut counters[home], now_unix_us());
         listener.track.book_left_lost(&mut counters);
         if !listener.first_part {
             never_first += 1;
@@ -3426,7 +3502,7 @@ pub fn run(config: LoadConfig, on_interval: &mut dyn FnMut(&Value)) -> std::io::
     let config = Arc::new(config);
     let shared = Arc::new(Shared {
         t0: Instant::now(),
-        target: AtomicUsize::new(config.target_at(Duration::ZERO)),
+        target: AtomicUsize::new(first_target(&config)),
         stop: AtomicBool::new(false),
     });
     let started_unix_us = now_unix_us();
@@ -4327,6 +4403,102 @@ mod tests {
     }
 
     use crate::client_udp::Control;
+
+    /// int8: the end of the run judges each listener against the stream's
+    /// progress up to the moment its own socket was read. Two listeners
+    /// whose media never stopped, read 40 ms apart in the end pass, are not
+    /// `never_resumed` (judged against the pass's newest, the first was);
+    /// one whose media stopped 45 ms before its socket was read while the
+    /// worker had newer media is.
+    #[test]
+    fn a_listener_is_never_resumed_only_if_its_media_stopped_while_the_stream_went_on() {
+        let mut first = Harness::new(1);
+        let mut second = Harness::new(1);
+        let mut silent = Harness::new(1);
+        for h in [&mut second, &mut silent] {
+            h.t0 = first.t0;
+            h.base_us = first.base_us;
+        }
+        for k in 0..10_u64 {
+            first.part(0, 100 + k, 1.0 + k as f64);
+            second.part(0, 100 + k, 41.0 + k as f64);
+            silent.part(0, 100 + k, 1.0 + k as f64);
+        }
+        let base = first.base_us;
+        let ms = move |ms: f64| base + (ms * 1_000.0) as u64;
+        // The newest media the worker had read when each socket was read:
+        // the first's own last part (10 ms), the second's (50 ms), and for
+        // the silent one the same 55 ms after its last part.
+        let newest = [ms(10.0), ms(50.0), ms(55.0)];
+        let mut counters = vec![Counters::default(); 2];
+        let mut at = 0;
+        judge_end_pass(
+            [&mut first.listener, &mut second.listener, &mut silent.listener].into_iter(),
+            &mut counters,
+            30_000,
+            |_, _| {
+                at += 1;
+                newest[at - 1]
+            },
+        );
+        let never: u64 = counters.iter().map(|edge| edge.never_resumed).sum();
+        assert_eq!(never, 1, "the silent listener alone");
+        // Judged against the pass's newest (50 ms), as before: the first,
+        // whose media never stopped, is.
+        let mut before = vec![Counters::default(); 2];
+        for listener in [&first.listener, &second.listener] {
+            judge_silence_at_end(listener, &mut before, ms(50.0), 30_000);
+        }
+        assert_eq!(before.iter().map(|edge| edge.never_resumed).sum::<u64>(), 1);
+    }
+
+    /// int8 ramp: a listener's parts are missing at its stop only once
+    /// their deadline (`--settle-ms`, here 50 parts of 1 ms) passed before
+    /// it stopped. Parts 100..300, 200 and 280 never sent: 200 is settled
+    /// as the parts come; 280, 19 behind the newest, is not due when the
+    /// listener stops at once, and is when it stops 100 ms after its newest
+    /// part (its media stopped).
+    #[test]
+    fn a_part_is_missing_only_once_its_deadline_passed_before_the_listener_stopped() {
+        let run = |stop_after_ms: f64| -> u64 {
+            let mut h = Harness::new(1);
+            h.listener.learn_settle = false;
+            h.listener.settle_parts = 50;
+            let mut ms = 1.0;
+            for part in 100..300_u64 {
+                ms += 1.0;
+                if part != 200 && part != 280 {
+                    h.part(0, part, ms);
+                }
+            }
+            h.listener.interval_best_us = Some(1_000.0);
+            let (_, stop_us) = h.at(ms + stop_after_ms);
+            let mut counters = Counters::default();
+            counters.missing = h.counters.iter().map(|edge| edge.missing).sum();
+            settle_at_stop(&mut h.listener, &mut counters, stop_us);
+            counters.missing
+        };
+        assert_eq!(run(0.0), 1, "280 was in flight when it stopped");
+        assert_eq!(run(100.0), 2, "280 was past its deadline");
+    }
+
+    /// The party: with `--waves`, the workers start no more listeners
+    /// than the first wave before the run's first look at the ramp.
+    #[test]
+    fn the_first_target_is_the_first_wave() {
+        let mut config = LoadConfig::new(SessionConfig::new(STREAM), Vec::new(), 60);
+        assert_eq!(first_target(&config), 60);
+        config.waves = Some(Waves {
+            size: 20,
+            every: Duration::from_secs(1),
+        });
+        assert_eq!(first_target(&config), 20);
+        config.waves = Some(Waves {
+            size: 100,
+            every: Duration::from_secs(1),
+        });
+        assert_eq!(first_target(&config), 60);
+    }
 
     /// cmpd9: a listener held on two edges across two restarts of the
     /// sender into the same contributor, each new session announced by

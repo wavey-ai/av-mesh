@@ -41,11 +41,31 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// What the report's figures mean (`--help`).
+const REPORT_RULES: &str = "\
+What the report counts:
+  missing         a part is missing only if it was due to that listener while it
+                  was subscribed (from its first part, in its source session) and
+                  its deadline (--settle-ms after it was due) passed before the
+                  listener stopped; parts still in flight or awaiting a NACK's
+                  answer when it stopped (it left, or the run ended after its
+                  drain) are not judged.
+  never_resumed   a listener is never-resumed only if its media stopped and did
+                  not return while the stream went on: at the end of the run, no
+                  part for --interrupt-ms before the newest media its worker had
+                  read by the moment its own socket was last read.
+  joins           sessions started as a listener's first (rejoins: a listener
+                  back after its absence); with --waves no more listeners start
+                  than the waves allow, so a party of N joins N times.
+  A new source session (the sender restarted, parts from 0 again) is counted
+  on its own: its parts are neither late nor duplicates of the session before.";
+
 #[derive(Debug, Clone, Parser)]
 #[command(
     name = "needletail-load",
     version = av_mesh::build::VERSION,
-    about = "Simulated UDP listeners of a Needletail stream, thousands per host"
+    about = "Simulated UDP listeners of a Needletail stream, thousands per host",
+    after_help = REPORT_RULES
 )]
 struct Args {
     /// The edges' client UDP ports, `host:port,...`, without --entry (the
