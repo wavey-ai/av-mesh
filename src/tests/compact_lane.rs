@@ -437,6 +437,7 @@ pub(super) async fn listen(
     let mut estimate: Option<f64> = None;
     let mut smooth: Option<f64> = None;
     let mut burst: Option<f64> = None;
+    let mut bursts = av_mesh::client_udp::BurstFloor::default();
     let mut next_loss_check = Instant::now() + Duration::from_millis(150);
     let mut next_refresh = Instant::now() + Duration::from_secs(2);
     let mut quiet_since = Instant::now();
@@ -465,7 +466,10 @@ pub(super) async fn listen(
                 if let Some(sample) = receiver.compact.take_burst(LegId::FIRST) {
                     burst = Some(burst.map_or(sample, |previous| previous * 0.7 + sample * 0.3));
                 }
-                let wanted = RepairPolicy::for_loss(value, base);
+                // As the client: a RaptorQ lane's small parts outlast its
+                // measured bursts (teeperf2).
+                bursts.observe(receiver.take_raptorq_burst(LegId::FIRST), loss, now);
+                let wanted = bursts.apply(RepairPolicy::for_loss(value, base), value, now);
                 let wanted_plan = CompactPlan::for_measured(smoothed, burst.unwrap_or(1.0))
                     .with_short_header(short);
                 if wanted != repair || (compact && wanted_plan != plan) {

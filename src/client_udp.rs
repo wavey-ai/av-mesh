@@ -235,6 +235,89 @@ impl Default for RepairPolicy {
     }
 }
 
+/// How long a small-part RaptorQ lane keeps the repair of its last burst
+/// (teeperf2): bursts come back, and a part must not be lost to the next
+/// one while the request climbs again.
+pub const BURST_HOLD: Duration = Duration::from_secs(10);
+
+/// The share of a small-part lane's parts that its burst repair lets a
+/// burst take (teeperf2).
+pub const BURST_PART_LOSS: f64 = 1e-3;
+
+/// The repair symbols a small part needs to outlast a lane's bursts: a
+/// part is lost when its first datagram falls in a burst (about `loss`)
+/// and the burst also takes every repair symbol after it, each with
+/// probability `1 - 1 / length` (a burst of geometric length, mean
+/// `length`); so `r` with `loss * (1 - 1/length)^r <= BURST_PART_LOSS`, at
+/// most [`MAX_MIN_REPAIR_SYMBOLS`]. None for random loss (mean length
+/// under 1.5: the loss plan covers it).
+pub fn burst_repair_symbols(loss: f64, length: f64) -> u32 {
+    if !(loss > 0.0) || length < 1.5 {
+        return 0;
+    }
+    let stay = 1.0 - 1.0 / length;
+    let needed = (BURST_PART_LOSS / loss).ln() / stay.ln();
+    if needed.is_finite() && needed > 0.0 {
+        needed.ceil().min(f64::from(MAX_MIN_REPAIR_SYMBOLS)) as u32
+    } else {
+        0
+    }
+}
+
+/// A RaptorQ lane's bursts as its receiver measures them
+/// ([`ObjectReceiver::take_raptorq_burst`]) and the repair floor they set
+/// for its small parts (teeperf2): the burst length and the loss they came
+/// with rise at once with a measure, and the floor holds for
+/// [`BURST_HOLD`] after the last one; then it is gone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BurstFloor {
+    seen: Option<(f64, f64, Instant)>,
+}
+
+impl BurstFloor {
+    /// One loss check: `burst` the window's measure, `loss` its loss.
+    pub fn observe(&mut self, burst: Option<f64>, loss: f64, now: Instant) {
+        match (burst, self.seen) {
+            (Some(length), Some((last, last_loss, at)))
+                if now.saturating_duration_since(at) < BURST_HOLD =>
+            {
+                self.seen = Some((
+                    length.max(last * 0.9 + length * 0.1),
+                    loss.max(last_loss * 0.9 + loss * 0.1),
+                    now,
+                ));
+            }
+            (Some(length), _) => self.seen = Some((length, loss, now)),
+            (None, Some((_, _, at))) if now.saturating_duration_since(at) >= BURST_HOLD => {
+                self.seen = None;
+            }
+            (None, _) => {}
+        }
+    }
+
+    /// The repair symbols a small part needs now, with the lane's loss
+    /// `estimate`.
+    #[must_use]
+    pub fn floor(&self, estimate: f64, now: Instant) -> u32 {
+        match self.seen {
+            Some((length, loss, at)) if now.saturating_duration_since(at) < BURST_HOLD => {
+                burst_repair_symbols(loss.max(estimate), length)
+            }
+            _ => 0,
+        }
+    }
+
+    /// `policy` with the floor as its least repair.
+    #[must_use]
+    pub fn apply(&self, policy: RepairPolicy, estimate: f64, now: Instant) -> RepairPolicy {
+        RepairPolicy {
+            min_symbols: policy.min_symbols.max(self.floor(estimate, now)),
+            ..policy
+        }
+        .bounded()
+    }
+}
+
 /// Smallest `r` such that a part of `k` source symbols sent with `r` repair
 /// symbols is lost with a probability below [`TARGET_PART_LOSS`] when each
 /// datagram is lost with probability `p`. A RaptorQ block of more than one
