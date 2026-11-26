@@ -8041,6 +8041,9 @@ async fn send_replay_window(
 struct LateControl {
     /// A silence promotion's replay window, sent before its command.
     silence_window_us: Option<u64>,
+    /// The silence rule's too: when the secondary was first heard (a
+    /// primary never heard by then is silent, `primary_never_heard`).
+    secondary_first_seen: Option<Instant>,
     switch: Option<late_primary::LateSwitch>,
     ips: Option<[std::net::IpAddr; 2]>,
     feeds: Option<Arc<fast_plane::parent_feeds::ParentFeeds>>,
@@ -8110,6 +8113,7 @@ impl RelayFailoverController {
         Ok(Some(Self {
             late: LateControl {
                 silence_window_us: None,
+                secondary_first_seen: None,
                 switch: late,
                 ips: late_ips,
                 feeds: None,
@@ -8156,6 +8160,9 @@ impl RelayFailoverController {
         observation: RelayDatagramObservation,
         now: Instant,
     ) {
+        if path == RelayIngressParentPath::Secondary && !observation.decoded {
+            self.late.secondary_first_seen.get_or_insert(now);
+        }
         match (path, observation.role) {
             (RelayIngressParentPath::Primary, MediaDatagramRole::Source) => {
                 self.last_primary_source = Some(now);
@@ -8307,6 +8314,8 @@ impl RelayFailoverController {
                     self.set_state(RelayFailoverControllerState::Healthy);
                 } else if self.last_primary_source.is_some() && !primary_recent {
                     self.primary_silent(now, secondary_recent);
+                } else if self.primary_never_heard(now, secondary_recent) {
+                    self.primary_silent(now, true);
                 }
             }
             RelayFailoverControllerState::Healthy => {
@@ -8340,6 +8349,22 @@ impl RelayFailoverController {
                 .await;
         }
         self.send_desired().await;
+    }
+
+    /// A primary never heard since this controller started, while the
+    /// secondary has shown the stream is live for at least the silence:
+    /// that primary is silent too (egress-iso lab egr11260339, 26 Nov: a
+    /// far forwarder restarted while its primary's UDP was dropped stayed
+    /// arming for the whole cell and its secondary sent repair only; the
+    /// rule waited for a primary source that never came). Its control
+    /// traffic is no evidence: only media stamps a parent here.
+    fn primary_never_heard(&self, now: Instant, secondary_recent: bool) -> bool {
+        self.last_primary_source.is_none()
+            && secondary_recent
+            && self
+                .late
+                .secondary_first_seen
+                .is_some_and(|first| now.saturating_duration_since(first) >= self.silence)
     }
 
     /// The primary has been silent past `silence`: promote the secondary

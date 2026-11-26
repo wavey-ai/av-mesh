@@ -577,6 +577,10 @@ pub(super) enum Case {
     Pause,
     /// No dip: the cost of the detector.
     Clean,
+    /// (g) chain A's egress dropped for the whole run, before the stream
+    /// starts (egress-iso lab egr11260339: a sink restarted while its
+    /// primary's UDP was dropped never promoted its secondary).
+    Dead,
 }
 
 impl Case {
@@ -588,6 +592,7 @@ impl Case {
             "both" => Self::Both,
             "pause" => Self::Pause,
             "clean" => Self::Clean,
+            "dead" => Self::Dead,
             other => panic!("unknown case {other}"),
         }
     }
@@ -600,6 +605,7 @@ impl Case {
             Self::Both => "both",
             Self::Pause => "pause",
             Self::Clean => "clean",
+            Self::Dead => "dead",
         }
     }
 
@@ -610,6 +616,8 @@ impl Case {
             to_ms: from_s * 1_000 + ms,
             share,
         };
+        // (A dip from 0 starts before the source: the egress was cut
+        // before the node heard its primary at all.)
         match self {
             Self::Dip50 => (20, vec![dip(8, 6_000, 0.5)], vec![]),
             Self::Alternating => (
@@ -620,6 +628,7 @@ impl Case {
             Self::Stop3 => (16, vec![dip(8, 3_000, 0.0)], vec![]),
             Self::Both => (20, vec![dip(8, 6_000, 0.5)], vec![dip(8, 6_000, 0.5)]),
             Self::Pause | Self::Clean => (20, vec![], vec![]),
+            Self::Dead => (12, vec![dip(0, 12_000, 0.0)], vec![]),
         }
     }
 
@@ -1217,7 +1226,7 @@ fn late_primary_chain_bench() {
     let repair_pct: u32 = std::env::var("LP_REPAIR_PCT").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
     let out = std::env::var("LP_OUT").ok();
     println!("{HEADER}");
-    for case in env_list("LP_CASES", "dip50,alt,stop3,both,pause,clean") {
+    for case in env_list("LP_CASES", "dip50,alt,stop3,both,pause,clean,dead") {
         for mode in env_list("LP_MODES", "off,on") {
             let run = run_case(Case::parse(&case), mode == "on", scale, repair_pct);
             println!("{}", run.row());
@@ -1260,4 +1269,59 @@ fn a_late_first_hop_is_left_for_the_secondary_chain_without_a_late_part() {
     assert_eq!((last.promoted, last.caught_up, last.reverted), (1, 1, 0), "{last:?}");
     assert_eq!(run.lease[0].primary_demotions, 1, "Ra demoted to repair");
     assert!(run.lease[1].warm_replayed > 0, "Rb replayed its warm ring");
+}
+
+/// (g) A primary that is never heard while the secondary shows the stream
+/// (its repair) is silent, and is promoted after the silence; a node that
+/// hears nothing at all promotes nothing. Fails on 74d0c04: it stays
+/// arming, waiting for a first primary source.
+#[tokio::test]
+async fn a_primary_never_heard_is_promoted_once_the_secondary_shows_the_stream() {
+    let target = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let args = Args::try_parse_from([
+        "av-mesh".to_owned(),
+        "--relay-failover-controller".to_owned(),
+        format!("127.0.0.1:0={}", target.local_addr().unwrap()),
+        "--relay-topology-generation".to_owned(),
+        FAST_GENERATION.to_string(),
+        "--relay-subscription-id".to_owned(),
+        FAST_SUBSCRIPTION.to_string(),
+        "--relay-primary-silence-ms".to_owned(),
+        "100".to_owned(),
+    ])
+    .unwrap();
+    let mut controller = RelayFailoverController::bind(&args).await.unwrap().unwrap();
+    let base = Instant::now();
+    for ms in (0..=500).step_by(25) {
+        controller.tick(base + Duration::from_millis(ms)).await;
+    }
+    assert_eq!(controller.snapshot().promotions, 0, "nothing heard: nothing promoted");
+    let repair = RelayDatagramObservation {
+        role: MediaDatagramRole::Repair,
+        decoded: false,
+    };
+    let mut promoted_at = None;
+    for ms in (500..=800).step_by(25) {
+        let now = base + Duration::from_millis(ms);
+        controller.observe(RelayIngressParentPath::Secondary, repair, now);
+        controller.tick(now).await;
+        if promoted_at.is_none() && controller.snapshot().promotions == 1 {
+            promoted_at = Some(ms);
+        }
+    }
+    let snapshot = controller.snapshot();
+    assert_eq!(snapshot.promotions, 1, "{snapshot:?}");
+    assert_eq!(snapshot.state, RelayFailoverControllerState::Promoted);
+    assert_eq!(promoted_at, Some(600), "the silence after the secondary was first heard");
+    // The command the secondary's listener got last promotes it.
+    let mut buffer = [0_u8; 64];
+    let mut last = None;
+    while let Ok(Ok((len, _))) =
+        tokio::time::timeout(Duration::from_millis(50), target.recv_from(&mut buffer)).await
+    {
+        if let Ok(command) = relay_session::FailoverLeaseCommand::decode(&buffer[..len]) {
+            last = Some(command.mode);
+        }
+    }
+    assert_eq!(last, Some(FailoverForwardMode::SourceAndRepair));
 }
