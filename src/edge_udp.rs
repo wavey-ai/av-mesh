@@ -375,6 +375,9 @@ pub(crate) struct EdgeUdpStats {
     /// Live joins whose cache-fed lane had begun before the start was
     /// chosen: it goes on, and the fast lane takes over at the start.
     pub admitted_live_behind: AtomicU64,
+    /// Parts the fast lane took for a client but could not have carried
+    /// whole, sent on the cache-fed lane too.
+    pub fast_short_parts: AtomicU64,
     /// Those of them that the stream's next part then started.
     pub waiting_anchored: AtomicU64,
     /// Clients kept (or taken back) within the move hold-down although the
@@ -842,6 +845,8 @@ pub(crate) struct ClientOut<'a> {
     socket: &'a Arc<UdpSocket>,
     queue: Option<&'a Arc<SendQueue>>,
     journal: Option<&'a HopJournal>,
+    /// The fast lane whose clients this lane covers (see [`deliver`]).
+    lane: Option<&'a Arc<EdgeFastLane>>,
 }
 
 /// What became of one datagram for one client.
@@ -1159,11 +1164,13 @@ impl EdgeSockets {
                 socket: video,
                 queue: self.video_queue.as_ref(),
                 journal: self.journal.as_deref(),
+                lane: self.fast_lane.as_ref(),
             },
             _ => ClientOut {
                 socket: &self.audio,
                 queue: self.audio_queue.as_ref(),
                 journal: self.journal.as_deref(),
+                lane: self.fast_lane.as_ref(),
             },
         }
     }
@@ -3972,6 +3979,33 @@ pub(crate) fn window_repair_now(
     }
 }
 
+/// The subscribers of `part` that the fast lane took it for (`on_fast_lane`)
+/// split by whether they can have it whole from the lane: those to whom the
+/// lane forwarded fewer symbols than the part's K (sources, and upstream
+/// repair up to the client's policy) are `short`, and the cache-fed lane
+/// sends them the part. Parts not in the cache (`whole` false) and parts of
+/// which no record is kept change nothing. Before (int8, rm/latepromote's
+/// `alt2`), such a part was the fast lane's alone: a part replayed by a
+/// promoted parent after the lane had forwarded its first symbols became
+/// whole at the edge and reached neither lane's client.
+fn short_on_fast_lane(
+    lane: Option<&Arc<EdgeFastLane>>,
+    stream_id: u64,
+    part: u64,
+    whole: bool,
+    on_fast_lane: Targets,
+) -> (Targets, Targets) {
+    let Some((k, sources, repair)) = lane
+        .filter(|_| whole && !on_fast_lane.is_empty())
+        .and_then(|lane| lane.forwarded(stream_id, part))
+    else {
+        return (on_fast_lane, Vec::new());
+    };
+    on_fast_lane
+        .into_iter()
+        .partition(|(_, policy)| sources + repair.min(policy.repair_symbols(k)) >= k)
+}
+
 /// Send `part` to the subscribers due for it on this lane; `true` if it
 /// went to any (a part that the fast lane carried to every subscriber
 /// needs no more here, its window repair included).
@@ -3992,6 +4026,17 @@ async fn deliver(
         compact: compact_targets,
         on_fast_lane,
     } = take_due(table, stream_id, part, bytes.is_none());
+    // A part the fast lane took for a client, but could not have carried
+    // whole (it completed here from symbols the lane did not forward: a
+    // replay from a promoted parent, a copy from the cache mesh, after the
+    // lane had forwarded the part's first symbols), goes on this lane too:
+    // the client decodes it from either block, and takes it once.
+    let (on_fast_lane, short) =
+        short_on_fast_lane(out.lane, stream_id, part, bytes.is_some(), on_fast_lane);
+    if !short.is_empty() {
+        stats.fast_short_parts.fetch_add(short.len() as u64, Ordering::Relaxed);
+        targets.extend(short);
+    }
     if bytes.is_some() && !on_fast_lane.is_empty() {
         // The fast lane carries parts, never the init segment: it goes on
         // this lane, in space 2.
@@ -7891,6 +7936,7 @@ mod tests {
                 socket: &sender,
                 queue: send_queue.as_ref(),
                 journal: None,
+                lane: None,
             };
             let clients = [
                 UdpSocket::bind("127.0.0.1:0").await.unwrap(),
@@ -8043,6 +8089,7 @@ mod tests {
             socket: &sender,
             queue: Some(&queue),
             journal: None,
+            lane: None,
         };
         let list: Vec<(&[u8], SocketAddr)> = vec![
             (b"w2", to_waiting),

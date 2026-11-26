@@ -383,6 +383,76 @@ impl FastClient {
     }
 }
 
+/// The first-arrival symbols of each part that the class threads forwarded
+/// on the fast lane, by stream and part, in a ring of [`FORWARDED_RING`]
+/// slots (one atomic word each: a tag of the stream and part, K, the source
+/// symbols and the repair symbols forwarded). A part that completes at the
+/// edge from symbols the lane did not forward (a replay from a promoted
+/// parent, a copy from the cache mesh) left its clients short: the
+/// cache-fed lane reads this to send them the part (int8 latepromote: one
+/// part of 959 lost at a primary switch in 2 of 40 runs).
+struct Forwarded {
+    ring: Box<[AtomicU64]>,
+}
+
+/// Parts whose forwarded symbols are kept (8 s of 1 ms parts).
+const FORWARDED_RING: usize = 8_192;
+/// The word: tag (stream's low 4 bits, part's low 24 bits) << 36, K << 24,
+/// sources << 12, repair; each count at most 4,095.
+const COUNT_MAX: u64 = 0xfff;
+
+impl Forwarded {
+    fn new() -> Self {
+        let mut ring: Box<[AtomicU64]> = (0..FORWARDED_RING).map(|_| AtomicU64::new(0)).collect();
+        crate::memory::touch_owned(&mut *ring);
+        Self { ring }
+    }
+
+    fn slot(stream_id: u64, part: u64) -> usize {
+        (part.wrapping_add(stream_id.wrapping_mul(7_919)) % FORWARDED_RING as u64) as usize
+    }
+
+    fn tag(stream_id: u64, part: u64) -> u64 {
+        // Never 0 (an empty slot): the low 28 bits plus one, wrapped.
+        ((((stream_id & 0xf) << 24) | (part & 0xff_ffff)) + 1) & 0xfff_ffff
+    }
+
+    fn record(&self, stream_id: u64, part: u64, k: u32, source: bool) {
+        let slot = &self.ring[Self::slot(stream_id, part)];
+        let tag = Self::tag(stream_id, part);
+        let k = u64::from(k).min(COUNT_MAX);
+        let mut current = slot.load(Ordering::Acquire);
+        loop {
+            let (sources, repair) = if current >> 36 == tag {
+                ((current >> 12) & COUNT_MAX, current & COUNT_MAX)
+            } else {
+                (0, 0)
+            };
+            let (sources, repair) = if source {
+                ((sources + 1).min(COUNT_MAX), repair)
+            } else {
+                (sources, (repair + 1).min(COUNT_MAX))
+            };
+            let word = tag << 36 | k << 24 | sources << 12 | repair;
+            match slot.compare_exchange_weak(current, word, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return,
+                Err(seen) => current = seen,
+            }
+        }
+    }
+
+    fn get(&self, stream_id: u64, part: u64) -> Option<(u32, u32, u32)> {
+        let word = self.ring[Self::slot(stream_id, part)].load(Ordering::Acquire);
+        (word >> 36 == Self::tag(stream_id, part)).then(|| {
+            (
+                ((word >> 24) & COUNT_MAX) as u32,
+                ((word >> 12) & COUNT_MAX) as u32,
+                (word & COUNT_MAX) as u32,
+            )
+        })
+    }
+}
+
 /// The fast-lane clients of one repair policy and compact plan.
 #[derive(Debug, Clone)]
 pub struct FastGroup {
@@ -657,6 +727,10 @@ pub struct EdgeFastLane {
     /// (`--client-udp-compact-top-up`; `false`: the cache-fed lane sends
     /// it, as before).
     compact_top_up: AtomicBool,
+    /// The first-arrival symbols of each part that the threads forwarded
+    /// to the stream's clients ([`Forwarded`]): whether a client that took
+    /// a part on this lane can have decoded it.
+    forwarded: Forwarded,
     /// Compact datagrams of this lane carry the fast-lane mark
     /// (`--client-udp-compact-mark-fast-lane`), so that a client can count
     /// the parts of each lane.
@@ -1004,6 +1078,7 @@ impl EdgeFastLane {
             rank,
             next_sequence: AtomicU32::new(0),
             compact_top_up: AtomicBool::new(true),
+            forwarded: Forwarded::new(),
             compact_mark: AtomicBool::new(true),
             pace_percent: AtomicU32::new(0),
             pace_max_delay_us: AtomicU64::new(0),
@@ -1312,6 +1387,14 @@ impl EdgeFastLane {
     /// Send a one-symbol part decoded from repair alone to the compact
     /// clients from the decoded envelope (`true`, the default), or leave it
     /// to the cache-fed lane, as before (`false`).
+    /// What the threads forwarded of `part` of `stream_id` to its clients:
+    /// its source symbols (K), the source symbols forwarded and the
+    /// upstream repair symbols forwarded (each first arrival once, before
+    /// any client's repair cap); `None` when no record of it is kept.
+    pub fn forwarded(&self, stream_id: u64, part: u64) -> Option<(u32, u32, u32)> {
+        self.forwarded.get(stream_id, part)
+    }
+
     pub fn set_compact_top_up(&self, top_up: bool) {
         self.compact_top_up.store(top_up, Ordering::Relaxed);
     }
@@ -2323,6 +2406,9 @@ impl ClientPlan {
         let k = u32::from(view.source_symbols);
         // Every copy of a compact part is the part.
         let repair_ordinal = view.esi.checked_sub(k).filter(|_| !compact_feed);
+        if !compact_feed {
+            lane.forwarded.record(stream_id, part, k, repair_ordinal.is_none());
+        }
         // The compact datagram of a one-symbol object, made at most once.
         let mut compact_made: Option<bool> = None;
         for group in groups {
