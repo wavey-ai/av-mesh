@@ -3258,7 +3258,46 @@ async fn admit(
     if let Some(cpu) = cpu_admit.as_ref().filter(|_| !heavy) {
         let dps = router.leg_datagrams_per_s(stream_id).await;
         if from_part.is_some() && others == NO_OTHER_LEGS {
-            cpu.charge_leg(dps);
+            // A lone mover is never refused (it has no other leg); over
+            // full, a two-leg listener's leg is asked to leave for it in
+            // the same round (rm/cpuadmit3: 34 movers took a lab edge
+            // that was over full and it stayed there).
+            let (charge, over) = cpu.charge_leg(dps);
+            if over {
+                let marked = {
+                    let mut guard = table.lock().unwrap();
+                    let mut found = None;
+                    for (stream, entry) in guard.iter_mut() {
+                        if let Some(peer) = mark_shed(entry, Instant::now(), 1).pop() {
+                            found = Some((*stream, peer));
+                            break;
+                        }
+                    }
+                    if found.is_some() && config.move_grace.is_zero() {
+                        if let Some(entry) = found.and_then(|(stream, _)| guard.get_mut(&stream)) {
+                            if remove_subscribers(entry, &[found.unwrap().1]) {
+                                fast_lane_changed(&sockets, &guard);
+                            }
+                        }
+                    }
+                    found
+                };
+                cpu.mover_shed(marked.is_some());
+                if let Some((shed_stream, shed_peer)) = marked {
+                    cpu.shed_sent(1, charge);
+                    stats.moves.fetch_add(1, Ordering::Relaxed);
+                    stats.cpu_shed_moves.fetch_add(1, Ordering::Relaxed);
+                    send_control(
+                        &socket,
+                        shed_peer,
+                        &Control::Move {
+                            stream_id: shed_stream,
+                            reason: "shed".into(),
+                        },
+                    )
+                    .await;
+                }
+            }
         } else if cpu.admit_leg(dps, lone_key).is_err() {
             stats.refusals.fetch_add(1, Ordering::Relaxed);
             stats.cpu_refusals.fetch_add(1, Ordering::Relaxed);

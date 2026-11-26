@@ -357,6 +357,10 @@ pub(super) struct Listener {
     /// Refused by every edge: it asks again from the first then (as a
     /// client asks again after `edge-busy`).
     retry_at: Option<Instant>,
+    /// A lone mover (rm/cpuadmit3): it names its next part (the newest
+    /// published less 20) and no other leg, as a listener whose only leg
+    /// left does.
+    mover: Option<Arc<AtomicU64>>,
 }
 
 impl Listener {
@@ -381,6 +385,7 @@ impl Listener {
             refused: Vec::new(),
             shed: 0,
             retry_at: None,
+            mover: None,
         }
     }
 
@@ -393,7 +398,11 @@ impl Listener {
             .collect();
         let request = Control::Subscribe {
             stream_id: self.stream_id,
-            from_part: None,
+            from_part: self
+                .mover
+                .as_ref()
+                .filter(|_| leg.first.is_none())
+                .map(|published| published.load(Ordering::Relaxed).saturating_sub(20)),
             repair: RepairPolicy::for_loss(
                 UNMEASURED_LOSS,
                 RepairPolicy::base_for_lane(true, None, None),
@@ -547,14 +556,42 @@ pub(super) fn crowd(
     workers: usize,
     cpus: &[usize],
 ) -> Crowd {
+    crowd_scheduled(
+        stream_id,
+        ports,
+        count,
+        move |index| every * (index / per_step.max(1)) as u32,
+        |_| None,
+        want,
+        order,
+        workers,
+        cpus,
+    )
+}
+
+/// [`crowd`] with listener `i` starting at `start_at(i)`, a lone mover
+/// when `mover(i)` gives the published part counter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn crowd_scheduled(
+    stream_id: u64,
+    ports: Vec<SocketAddr>,
+    count: usize,
+    start_at: impl Fn(usize) -> Duration,
+    mover: impl Fn(usize) -> Option<Arc<AtomicU64>>,
+    want: usize,
+    order: impl Fn(usize) -> Vec<usize>,
+    workers: usize,
+    cpus: &[usize],
+) -> Crowd {
     let stop = Arc::new(AtomicBool::new(false));
     let subscribed = Arc::new(AtomicU64::new(0));
     let t0 = Instant::now();
     let mut handles = Vec::new();
     let mut lists: Vec<Vec<Listener>> = (0..workers).map(|_| Vec::new()).collect();
     for index in 0..count {
-        let start_at = every * (index / per_step.max(1)) as u32;
-        lists[index % workers].push(Listener::new(stream_id, order(index), want, start_at));
+        let mut listener = Listener::new(stream_id, order(index), want, start_at(index));
+        listener.mover = mover(index);
+        lists[index % workers].push(listener);
     }
     for (worker, listeners) in lists.into_iter().enumerate() {
         let (stop, subscribed, ports) = (Arc::clone(&stop), Arc::clone(&subscribed), ports.clone());
@@ -827,6 +864,10 @@ struct Ramp {
     /// Refusals and sheds on from the start (else off until the callback
     /// turns them on).
     start_enforced: bool,
+    /// rm/cpuadmit3: after the ramp, `count` more joins all at once at
+    /// `at` (a step), and `count` lone movers to edge 1 at `at`.
+    step: Option<(Duration, usize)>,
+    movers: Option<(Duration, usize)>,
 }
 
 /// A ramp onto `edges` edges (listener `i` tries edge 1, then 2, ...; with
@@ -870,15 +911,32 @@ fn ramp(ramp: &Ramp, mid: impl FnOnce(&[AdmitEdge])) -> (Vec<Value>, Value) {
     let ports: Vec<SocketAddr> = edges.iter().map(AdmitEdge::port).collect();
     let count = ramp.edges;
     let want = ramp.want;
-    let crowd = crowd(
+    let (per_step, every, base_count) = (ramp.per_step, ramp.every, ramp.listeners);
+    let step = ramp.step;
+    let movers = ramp.movers;
+    let total = base_count + step.map_or(0, |(_, n)| n) + movers.map_or(0, |(_, n)| n);
+    let step_end = base_count + step.map_or(0, |(_, n)| n);
+    let published_for_movers = Arc::clone(&published);
+    let crowd = crowd_scheduled(
         STREAM,
         ports,
-        ramp.listeners,
-        ramp.per_step,
-        ramp.every,
+        total,
+        move |index| {
+            if index < base_count {
+                every * (index / per_step.max(1)) as u32
+            } else if index < step_end {
+                step.map_or(Duration::ZERO, |(at, _)| at)
+            } else {
+                movers.map_or(Duration::ZERO, |(at, _)| at)
+            }
+        },
+        move |index| (index >= step_end).then(|| Arc::clone(&published_for_movers)),
         want,
         move |index| {
-            if want == 2 && count > 1 {
+            if index >= step_end {
+                // A mover: edge 1 alone, one leg.
+                vec![0]
+            } else if want == 2 && count > 1 {
                 let second = 1 + index % (count - 1);
                 let mut order = vec![0, second];
                 order.extend((1..count).filter(|edge| *edge != second));
@@ -891,7 +949,9 @@ fn ramp(ramp: &Ramp, mid: impl FnOnce(&[AdmitEdge])) -> (Vec<Value>, Value) {
         &workers,
     );
     let steps = ramp.listeners.div_ceil(ramp.per_step) as u32;
-    let ramp_time = ramp.every * steps;
+    let ramp_time = (ramp.every * steps)
+        .max(ramp.step.map_or(Duration::ZERO, |(at, _)| at + Duration::from_secs(1)))
+        .max(ramp.movers.map_or(Duration::ZERO, |(at, _)| at + Duration::from_secs(1)));
     // Threads the edges start as clients come (a stream's sender) go to
     // their CPUs too.
     let ends = Instant::now() + ramp_time;
@@ -928,13 +988,25 @@ fn ramp(ramp: &Ramp, mid: impl FnOnce(&[AdmitEdge])) -> (Vec<Value>, Value) {
 }
 
 /// The busiest send thread (permille of a core) and the CPUs' busy
-/// permille of edge `edge` in the samples up to and including the first
-/// in which it refused a leg (`None`: it never did).
+/// permille of edge `edge` in the samples up to and including the last in
+/// which it took a leg more after its first refusal for the CPU (any
+/// reason: since rm/cpuadmit3 a warm edge mostly refuses for the window's
+/// half of the room, `pending`); `None`: it never refused.
 fn at_first_refusal(samples: &[Value], edge: usize) -> Option<(f64, u64, u64)> {
     let key = format!("edge{edge}");
+    let refused = |sample: &Value| {
+        sample[&key]["refused_full"].as_u64().unwrap_or(0)
+            + sample[&key]["refused_pending"].as_u64().unwrap_or(0)
+    };
+    let legs = |sample: &Value| sample[&key]["legs"].as_u64().unwrap_or(0);
+    let first = samples.iter().position(|sample| refused(sample) > 0)?;
+    let last_growth = (first.max(1)..samples.len())
+        .filter(|index| legs(&samples[*index]) > legs(&samples[*index - 1]))
+        .last()
+        .unwrap_or(first);
     let mut busiest_thread = 0;
     let mut busiest_cpus = 0;
-    for sample in samples {
+    for sample in &samples[..=last_growth] {
         let block = &sample[&key];
         let threads = block["threads"].as_object()?;
         for (name, busy) in threads {
@@ -943,11 +1015,12 @@ fn at_first_refusal(samples: &[Value], edge: usize) -> Option<(f64, u64, u64)> {
             }
         }
         busiest_cpus = busiest_cpus.max(block["cpus_busy"].as_u64().unwrap_or(0));
-        if block["refused_full"].as_u64().unwrap_or(0) > 0 {
-            return Some((sample["t"].as_f64().unwrap_or(0.0), busiest_thread, busiest_cpus));
-        }
     }
-    None
+    Some((
+        samples[last_growth]["t"].as_f64().unwrap_or(0.0),
+        busiest_thread,
+        busiest_cpus,
+    ))
 }
 
 #[test]
@@ -964,6 +1037,8 @@ fn cpu_admission_diag_ramp() {
             want: 1,
             hold: 3,
             start_enforced: false,
+            step: None,
+            movers: None,
         },
         |_| {},
     );
@@ -988,20 +1063,29 @@ fn a_ramp_is_refused_before_any_listener_misses_a_part() {
             want: 1,
             hold: 5,
             start_enforced: true,
+            step: None,
+            movers: None,
         },
         |_| {},
     );
     println!("{}", serde_json::to_string(&result).unwrap());
     let refusal = at_first_refusal(&samples, 1);
-    println!("edge 1 at its first refusal (t, busiest send thread, CPUs busy): {refusal:?}");
+    println!("edge 1 up to its last admission after it began refusing (t, busiest send thread, CPUs busy): {refusal:?}");
     assert_eq!(result["missing_parts"], 0, "{result:#}");
     let refusal = refusal.expect("edge 1 refused a leg");
-    // rm/cpuadmit2: no wave of re-askers past full: after its first full
-    // refusal edge 1 never takes more than 25 legs within 2 s (one wave of
-    // them, judged by the lagging measured room, took 99).
+    assert_tail_whole(&samples, &result, "edge1");
+    // rm/cpuadmit2: no wave of re-askers past full: once near full edge 1
+    // never takes more than 25 legs within 2 s (one wave of them, judged
+    // by the lagging measured room, took 99).
+    // From the first sample near full (900: the window's half-room target).
+    let near = samples
+        .iter()
+        .find(|sample| sample["edge1"]["measured"].as_u64().unwrap_or(0) >= 900)
+        .and_then(|sample| sample["t"].as_f64())
+        .unwrap_or(f64::MAX);
     let after: Vec<(f64, u64)> = samples
         .iter()
-        .filter(|sample| sample["t"].as_f64().unwrap_or(0.0) >= refusal.0)
+        .filter(|sample| sample["t"].as_f64().unwrap_or(0.0) >= near)
         .map(|sample| (sample["t"].as_f64().unwrap_or(0.0), sample["edge1"]["legs"].as_u64().unwrap_or(0)))
         .collect();
     for (index, (t, legs)) in after.iter().enumerate() {
@@ -1031,6 +1115,8 @@ fn a_ramp_is_refused_before_any_listener_misses_a_part() {
             want: 1,
             hold: 5,
             start_enforced: true,
+            step: None,
+            movers: None,
         },
         |_| {},
     );
@@ -1048,7 +1134,9 @@ fn a_ramp_is_refused_before_any_listener_misses_a_part() {
         heard,
         "{alone:#}"
     );
-    assert!(cpu["cpus"].as_u64().unwrap() + cpu["thread"].as_u64().unwrap() > 0, "{alone:#}");
+    // (Since rm/cpuadmit3 a warm edge mostly refuses for the window's half
+    // of the room, `pending`, before its term reaches full.)
+    assert!(heard > 0, "{alone:#}");
 }
 
 /// (c) Two-leg listeners past the full point with the check off; then on.
@@ -1070,6 +1158,8 @@ fn an_overloaded_edge_sheds_two_leg_listeners_without_loss() {
             want: 2,
             hold: 12,
             start_enforced: false,
+            step: None,
+            movers: None,
         },
         |edges| {
             // Admitted past full with the check off (set below); on now.
@@ -1253,4 +1343,169 @@ fn cpu_admission_refusal_cost() {
     }
     out("refusal-cost", &lines, &serde_json::json!({"refusals_per_case": refusals}));
     runtime.block_on(Arc::try_unwrap(Arc::new(edge)).ok().unwrap().stop());
+}
+
+
+/// rm/cpuadmit3: once `edge` is back under full after its first refusal
+/// (the first sample after it whose measured term is under 1,000), no
+/// admitted listener misses a part for the rest of the run (the join's
+/// first 200 ms apart, as everywhere).
+fn assert_tail_whole(samples: &[Value], result: &Value, edge: &str) {
+    let refused_at = samples
+        .iter()
+        .find(|sample| sample[edge]["refused_full"].as_u64().unwrap_or(0) > 0)
+        .and_then(|sample| sample["t"].as_f64());
+    let Some(refused_at) = refused_at else {
+        return;
+    };
+    let Some(back) = samples
+        .iter()
+        .filter(|sample| sample["t"].as_f64().unwrap_or(0.0) > refused_at)
+        .find(|sample| sample[edge]["measured"].as_u64().unwrap_or(u64::MAX) < 1_000)
+        .and_then(|sample| sample["t"].as_f64())
+    else {
+        return;
+    };
+    let tail: u64 = result["missing_by_second"]
+        .as_object()
+        .map(|by_second| {
+            by_second
+                .iter()
+                .filter(|(second, _)| second.parse::<f64>().unwrap_or(0.0) >= back.floor())
+                .map(|(_, count)| count.as_u64().unwrap_or(0))
+                .sum()
+        })
+        .unwrap_or(0);
+    assert_eq!(tail, 0, "parts lost after the edge was back under full at {back} s: {result:#}");
+}
+
+/// The highest measured term of `edge` from `from` seconds on.
+fn peak_after(samples: &[Value], edge: &str, from: f64) -> u64 {
+    samples
+        .iter()
+        .filter(|sample| sample["t"].as_f64().unwrap_or(0.0) >= from)
+        .filter_map(|sample| sample[edge]["measured"].as_u64())
+        .max()
+        .unwrap_or(0)
+}
+
+/// rm/cpuadmit3 (lab int7l ramp): a warm edge (150 listeners, about 60 %)
+/// gets a step of 100 joins at once. The legs admitted between two
+/// samples may never take it past full by its own estimate: the step is
+/// met by halves of the measured room, the edge never passes 1,050, and
+/// nothing is missing, during or after.
+#[test]
+#[ignore = "a proof at 1 ms rates: run it alone, in release"]
+fn a_step_of_joins_never_takes_an_edge_past_full() {
+    let step_at = Duration::from_secs(10);
+    let (samples, result) = ramp(
+        &Ramp {
+            name: "step",
+            edges: 1,
+            listeners: env_u64("CPUADMIT_STEP_WARM", 150) as usize,
+            per_step: 25,
+            every: Duration::from_millis(1_000),
+            want: 1,
+            hold: 10,
+            start_enforced: true,
+            step: Some((step_at, env_u64("CPUADMIT_STEP", 100) as usize)),
+            movers: None,
+        },
+        |_| {},
+    );
+    let peak = peak_after(&samples, "edge1", step_at.as_secs_f64());
+    println!("{}", serde_json::to_string(&result).unwrap());
+    println!("peak measured after the step: {peak}");
+    // Each sample's new legs, priced at the highest cost a datagram the
+    // edge measured in the run (its cost at its fullest), never take the
+    // term measured before them past full. (The term itself may rise with
+    // the legs constant: the host's other work slows the fan-out.)
+    let cost_ns = samples
+        .iter()
+        .filter_map(|sample| sample["edge1"]["datagram_ns"].as_u64())
+        .max()
+        .unwrap_or(3_000);
+    let price = crate::cpu_admit::leg_permille(cost_ns, 1_600_000_000, 1_000.0);
+    for pair in samples.windows(2) {
+        let (before, after) = (&pair[0]["edge1"], &pair[1]["edge1"]);
+        let added = after["legs"].as_u64().unwrap_or(0).saturating_sub(before["legs"].as_u64().unwrap_or(0));
+        let measured = before["measured"].as_u64().unwrap_or(0);
+        if added > 1 {
+            let reckoned = measured + added * u64::from(price);
+            assert!(
+                reckoned <= 1_000,
+                "{added} legs at {} s past full: {measured} + {added} x {price} = {reckoned}",
+                pair[1]["t"]
+            );
+        }
+    }
+    // And by measurement: the term never passes full (1,030 for the
+    // sampling) within 3 s (the window and two samples) of legs being
+    // added. On 74d0c04 the step went 150 -> 214 legs at once and the term
+    // to 1,070, the edge's own estimate being 40 % low; halves of the room
+    // tolerate that. A rise with the legs constant (the host's own work)
+    // is not admission's.
+    let t = |sample: &Value| sample["t"].as_f64().unwrap_or(0.0);
+    let legs = |sample: &Value| sample["edge1"]["legs"].as_u64().unwrap_or(0);
+    for (j, sample) in samples.iter().enumerate() {
+        let measured = sample["edge1"]["measured"].as_u64().unwrap_or(0);
+        if measured <= 1_030 || t(sample) < step_at.as_secs_f64() {
+            continue;
+        }
+        let grew = (1..j).any(|i| {
+            t(&samples[i]) >= t(sample) - 3.0 && legs(&samples[i]) > legs(&samples[i - 1]) + 1
+        });
+        assert!(!grew, "the term at {measured} at {} s, within 3 s of admissions", t(sample));
+    }
+    assert_eq!(result["missing_parts"], 0, "{result:#}");
+    assert_tail_whole(&samples, &result, "edge1");
+}
+
+/// rm/cpuadmit3 (lab int7l ramp: 34 movers taken on an over-full edge):
+/// two-leg listeners fill edge 1 (their second legs on edges 2 and 3,
+/// which keep room), then 30 lone movers (a part named, no other leg)
+/// arrive at edge 1. Each is taken (none may be dropped) and, edge 1 over
+/// full, a two-leg listener's leg there is asked to leave for it in the
+/// same round: within a second the sheds match the movers taken over
+/// full, edge 1 is back under full, and nobody misses a part.
+#[test]
+#[ignore = "a proof at 1 ms rates: run it alone, in release"]
+fn lone_movers_at_a_full_edge_shed_a_two_leg_leg_each() {
+    let movers_at = Duration::from_secs(10);
+    let movers = 30;
+    let (samples, result) = ramp(
+        &Ramp {
+            name: "movers",
+            edges: 3,
+            listeners: env_u64("CPUADMIT_MOVERS_CROWD", 360) as usize,
+            per_step: 60,
+            every: Duration::from_millis(1_000),
+            want: 2,
+            hold: 10,
+            start_enforced: true,
+            step: None,
+            movers: Some((movers_at, movers)),
+        },
+        |_| {},
+    );
+    println!("{}", serde_json::to_string(&result).unwrap());
+    let at = movers_at.as_secs_f64() + 0.5;
+    let shed_by = |t: f64| {
+        samples
+            .iter()
+            .filter(|sample| sample["t"].as_f64().unwrap_or(0.0) <= t)
+            .filter_map(|sample| sample["edge1"]["shed_moves"].as_u64())
+            .max()
+            .unwrap_or(0)
+    };
+    let before = shed_by(movers_at.as_secs_f64() - 0.5);
+    let within = shed_by(at + 1.0) - before;
+    let mover_sheds = result["edges"][0]["cpu"]["mover_sheds"].as_u64().unwrap_or(0);
+    println!("sheds within a second of the movers: {within}; mover sheds {mover_sheds}");
+    let unshed = result["edges"][0]["cpu"]["mover_unshed"].as_u64().unwrap_or(0);
+    assert!(within >= 1, "a leg shed per mover taken over full, at once: {within}");
+    assert!(within >= mover_sheds && unshed == 0, "{within} {mover_sheds} {unshed}");
+    assert_eq!(result["missing_parts"], 0, "{result:#}");
+    let end = samples.last().unwrap()["edge1"]["measured"].as_u64().unwrap_or(u64::MAX);
+    assert!(end < 1_000, "edge 1 back under full: {end}");
 }
