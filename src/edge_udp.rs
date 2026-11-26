@@ -497,6 +497,48 @@ impl EdgeUdpStats {
         Some(legs)
     }
 
+    /// Each stream's subscribers now, for the lab's per-second log
+    /// (integration 7, cmpd9's held cell: why an edge's cache had holes
+    /// 11-37 s into later sessions on the edge a viewer moved to): per
+    /// subscriber its peer, the next part the cache-fed sender owes it, its
+    /// lane (fast when it holds a fast-lane place), its session epoch,
+    /// whether it is leaving, its other legs and how long since admission.
+    pub(crate) fn subscriber_view(&self) -> Vec<serde_json::Value> {
+        let Some(table) = self.table.get() else {
+            return Vec::new();
+        };
+        let table = table.0.lock().unwrap();
+        let mut out: Vec<serde_json::Value> = table
+            .iter()
+            .map(|(stream, entry)| {
+                let mut subscribers: Vec<serde_json::Value> = entry
+                    .subscribers
+                    .iter()
+                    .map(|(peer, subscriber)| {
+                        serde_json::json!({
+                            "peer": peer.to_string(),
+                            "next_part": subscriber.next_part,
+                            "first_part": subscriber.first_part,
+                            "lane": if subscriber.fast.is_some() { "fast" } else { "cache" },
+                            "catching_up": subscriber.catching_up,
+                            "moved_in": subscriber.moved_in,
+                            "epoch": subscriber.epoch,
+                            "leaving": subscriber.leaving.map(|leaving| leaving.reason),
+                            "other_legs": subscriber.others.iter().filter(|tag| **tag != 0).count(),
+                            "waiting_past": subscriber.waiting_past,
+                            "admitted_ms": subscriber.admitted_at.elapsed().as_millis() as u64,
+                        })
+                    })
+                    .collect();
+                subscribers.sort_by(|a, b| a["peer"].as_str().cmp(&b["peer"].as_str()));
+                serde_json::json!({"stream_id": stream, "running": entry.running,
+                                   "subscribers": subscribers})
+            })
+            .collect();
+        out.sort_by_key(|item| item["stream_id"].as_u64());
+        out
+    }
+
     /// Subscribers now of each stream that has any (B 3.6: a stream's UDP
     /// legs count as its sessions where the edge advertises its playlists).
     pub(crate) fn live_subscribers_by_stream(&self) -> HashMap<u64, u64> {
@@ -3002,7 +3044,7 @@ async fn wait_for_head(
     }
 }
 
-async fn head_part(router: &AppRouter, stream_id: u64) -> Option<u64> {
+pub(crate) async fn head_part(router: &AppRouter, stream_id: u64) -> Option<u64> {
     head_and_epoch(router, stream_id)
         .await
         .map(|(head, _)| head)

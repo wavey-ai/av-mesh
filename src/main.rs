@@ -529,6 +529,9 @@ const PLAYLIST_WARM_WAIT_MS: u64 = 4_000;
 const ASSIGNMENT_PATH: &str = "/api/assignment";
 /// The hop journal of the node, as NDJSON.
 const HOPS_PATH: &str = "/api/hops";
+/// Each stream's UDP subscribers and the cache's view of the stream, for a
+/// lab's per-second log (integration 7): EdgeUdpStats::subscriber_view.
+const CLIENT_UDP_VIEW_PATH: &str = "/api/client-udp";
 /// The node's build, process and readiness (`node_status`).
 const NODE_STATUS_PATH: &str = "/api/node";
 /// The stall journal of the node, as NDJSON.
@@ -22092,6 +22095,32 @@ impl AppRouter {
     /// format, tens of milliseconds of CPU. That runs on a blocking thread,
     /// so the runtime workers keep serving relay ingest, the mesh and part
     /// replies while the journal is collected during a measurement.
+    /// `GET /api/client-udp`: each stream's UDP subscribers (peer, next
+    /// part owed by the cache-fed sender, lane, epoch, leaving) beside the
+    /// cache's newest part of the stream, and the node's holes past playout.
+    async fn client_udp_view_response(&self) -> HandlerResponse {
+        let mut streams = self.edge_udp_stats.subscriber_view();
+        for item in &mut streams {
+            if let Some(stream) = item["stream_id"].as_u64() {
+                item["head_part"] = serde_json::json!(edge_udp::head_part(self, stream).await);
+            }
+        }
+        let body = serde_json::json!({
+            "unix_ms": std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            "holes_past_playout": self.edge_udp_stats.holes_past_playout.load(Ordering::Relaxed),
+            "playout_skipped_parts": self.edge_udp_stats.playout_skipped_parts.load(Ordering::Relaxed),
+            "streams": streams,
+        });
+        response(
+            StatusCode::OK,
+            Some(Bytes::from(serde_json::to_vec(&body).unwrap_or_default())),
+            Some("application/json"),
+        )
+    }
+
     async fn hops_response(&self, query: Option<&str>) -> HandlerResponse {
         let since_us = query_value(query, "since_us");
         let stream = query_value(query, "stream");
@@ -26512,6 +26541,7 @@ impl Router for AppRouter {
                 .assignment_api_response(query, session_id.as_deref())
                 .await),
             HOPS_PATH => Ok(self.hops_response(query).await),
+            CLIENT_UDP_VIEW_PATH => Ok(self.client_udp_view_response().await),
             STALLS_PATH => {
                 Ok(Self::stalls_response(stall_journal::installed().cloned(), query).await)
             }
