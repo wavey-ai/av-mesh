@@ -8048,6 +8048,9 @@ struct LateControl {
     /// The silence rule's too: when the secondary was first heard (a
     /// primary never heard by then is silent, `primary_never_heard`).
     secondary_first_seen: Option<Instant>,
+    /// The parents' head beacons (RLHB, their answer to each command): by
+    /// (parent address, stream), the newest source part and when heard.
+    adverts: Vec<(std::net::IpAddr, fast_plane::parent_feeds::SourceHead, u64)>,
     switch: Option<late_primary::LateSwitch>,
     ips: Option<[std::net::IpAddr; 2]>,
     feeds: Option<Arc<fast_plane::parent_feeds::ParentFeeds>>,
@@ -8118,6 +8121,7 @@ impl RelayFailoverController {
             late: LateControl {
                 silence_window_us: None,
                 secondary_first_seen: None,
+                adverts: Vec::new(),
                 switch: late,
                 ips: late_ips,
                 feeds: None,
@@ -8214,10 +8218,39 @@ impl RelayFailoverController {
             return false;
         };
         let now_us = now_unix_us();
+        // The parents' head beacons, answers to the commands sent.
+        let mut buffer = [0_u8; 2_048];
+        while let Ok((len, peer)) = self.socket.try_recv_from(&mut buffer) {
+            let Some(beacon) = fast_plane::lease::HeadBeacon::decode(&buffer[..len]) else {
+                continue;
+            };
+            if beacon.generation != self.generation.get()
+                || beacon.subscription_id != self.subscription_id.get()
+                || !ips.contains(&peer.ip())
+            {
+                continue;
+            }
+            late.adverts.retain(|(ip, _, at_us)| *ip != peer.ip() && now_us.saturating_sub(*at_us) < 2_000_000);
+            late.adverts
+                .extend(beacon.heads.iter().map(|head| (peer.ip(), *head, now_us)));
+        }
         // Only while the silence rule is idle: a silence promotion owns the
         // secondary until the primary is back.
         if switch.engaged() || healthy {
             feeds.pair_heads(ips, &mut late.pairs);
+            for pair in &mut late.pairs {
+                for (side, ip) in ips.iter().enumerate() {
+                    if let Some((_, head, at_us)) = late.adverts.iter().find(|(advertiser, head, _)| {
+                        advertiser == ip && Some(head.stream_id) == pair.stream_id
+                    }) {
+                        let feed = &mut pair.heads[side];
+                        feed.advert_epoch = head.epoch;
+                        feed.advert_object = head.object;
+                        feed.advert_deadline_us = head.deadline_us;
+                        feed.advert_at_us = *at_us;
+                    }
+                }
+            }
             switch.tick(&late.pairs, now_us);
         }
         let engaged = switch.engaged();

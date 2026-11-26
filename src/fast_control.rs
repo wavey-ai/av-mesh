@@ -214,6 +214,7 @@ pub(crate) async fn run_lease_failover_listener(
     let mut demotions: HashMap<IpAddr, (u64, bool, Option<Instant>)> = HashMap::new();
     // By child: the replay window it sent last, and when (kept a second).
     let mut windows: HashMap<IpAddr, (u64, Instant)> = HashMap::new();
+    let mut beacon_heads = Vec::new();
     let window_of = |windows: &mut HashMap<IpAddr, (u64, Instant)>, ip: IpAddr| {
         windows
             .remove(&ip)
@@ -280,6 +281,7 @@ pub(crate) async fn run_lease_failover_listener(
                         .demoted
                         .then(|| Instant::now() + Duration::from_micros(demotion.lease_us));
                     demotions.insert(ip, (demotion.transition_id, demotion.demoted, deadline));
+                    send_head_beacon(&socket, &lease, peer, generation, subscription_id, &mut beacon_heads).await;
                     if demotion.demoted {
                         let _ = lease.apply_demotion(ip, true);
                     } else {
@@ -293,6 +295,9 @@ pub(crate) async fn run_lease_failover_listener(
                     continue;
                 };
                 let ip = peer.ip();
+                if command.generation == generation && command.subscription_id == subscription_id {
+                    send_head_beacon(&socket, &lease, peer, generation, subscription_id, &mut beacon_heads).await;
+                }
                 let (last_id, last_mode, _) = transitions
                     .get(&ip)
                     .copied()
@@ -323,6 +328,34 @@ pub(crate) async fn run_lease_failover_listener(
             }
         }
     }
+}
+
+/// Answer a lease child's failover command with this node's head beacon
+/// (rm/latepromote): the newest source part of each stream here.
+async fn send_head_beacon(
+    socket: &UdpSocket,
+    lease: &LeaseChildren,
+    peer: std::net::SocketAddr,
+    generation: TopologyGeneration,
+    subscription_id: SubscriptionId,
+    heads: &mut Vec<crate::fast_plane::parent_feeds::SourceHead>,
+) {
+    let Some(feeds) = lease.feeds.get() else {
+        return;
+    };
+    if lease.child(peer.ip()).is_none() {
+        return;
+    }
+    feeds.source_heads(crate::now_unix_us(), heads);
+    let beacon = crate::fast_plane::lease::HeadBeacon {
+        generation: generation.get(),
+        subscription_id: subscription_id.get(),
+        heads: std::mem::take(heads),
+    };
+    if socket.send_to(&beacon.encode(), peer).await.is_ok() {
+        lease.stats.beacons.fetch_add(1, Ordering::Relaxed);
+    }
+    *heads = beacon.heads;
 }
 
 /// Restore a child's primary entry here after a demotion (RLDP, or its

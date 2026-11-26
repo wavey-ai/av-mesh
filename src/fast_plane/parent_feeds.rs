@@ -1166,18 +1166,69 @@ impl ParentFeeds {
         if ips[0] == ips[1] {
             return;
         }
+        // Every (stream, track) that either parent delivers: a parent that
+        // sends a stream nothing (a repair-only parent without repair) has
+        // no entry, and is known by its head beacon alone (`HeadBeacon`).
         let table = self.table.load();
-        for feed in table.feeds().filter(|feed| feed.ip == ips[0]) {
-            let hash = self.hash(ips[1], &feed.stream, &feed.track);
-            let Some(other) = table.find(hash, ips[1], &feed.stream, &feed.track) else {
-                continue;
-            };
-            out.push(PairHeads {
-                stream_id: feed.stream_id,
-                heads: [feed.read_head(), other.read_head()],
-            });
+        for (side, ip) in ips.iter().enumerate() {
+            let other_ip = ips[1 - side];
+            for feed in table.feeds().filter(|feed| feed.ip == *ip) {
+                let hash = self.hash(other_ip, &feed.stream, &feed.track);
+                let other = table.find(hash, other_ip, &feed.stream, &feed.track);
+                if side == 1 && other.is_some() {
+                    continue; // made from the first parent's side
+                }
+                let mut heads = [FeedHead::default(); 2];
+                heads[side] = feed.read_head();
+                if let Some(other) = other {
+                    heads[1 - side] = other.read_head();
+                }
+                out.push(PairHeads {
+                    stream_id: feed.stream_id,
+                    heads,
+                });
+            }
         }
     }
+
+    /// The newest source part of each stream that came to this node from
+    /// any parent within the last second: what a forwarder's head beacon
+    /// tells its lease children (rm/latepromote). `out` is cleared and
+    /// reused.
+    pub fn source_heads(&self, now_us: u64, out: &mut Vec<SourceHead>) {
+        out.clear();
+        let table = self.table.load();
+        for feed in table.feeds() {
+            let Some(stream_id) = feed.stream_id else {
+                continue;
+            };
+            let head = feed.read_head();
+            if !head.has_source_head || now_us.saturating_sub(head.last_source_us) > 1_000_000 {
+                continue;
+            }
+            let entry = SourceHead {
+                stream_id,
+                epoch: head.source_epoch,
+                object: head.source_head,
+                deadline_us: head.source_head_deadline_us,
+            };
+            match out.iter_mut().find(|known| known.stream_id == stream_id) {
+                Some(known) if entry.deadline_us > known.deadline_us => *known = entry,
+                Some(_) => {}
+                None => out.push(entry),
+            }
+        }
+    }
+}
+
+/// A stream's newest source part at a node: its epoch, number and
+/// deadline (the stream's timeline).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceHead {
+    pub stream_id: u64,
+    pub epoch: u64,
+    pub object: u64,
+    pub deadline_us: u64,
 }
 
 /// One entry's head and counters as a failover controller reads them.
@@ -1204,6 +1255,12 @@ pub struct FeedHead {
     /// Deadline minus arrival summed over the advances, and their count.
     pub slack_sum_us: i64,
     pub slack_n: u64,
+    /// The parent's own newest source part as its head beacon said
+    /// (filled by the failover controller; `advert_at_us` 0: none).
+    pub advert_epoch: u64,
+    pub advert_object: u64,
+    pub advert_deadline_us: u64,
+    pub advert_at_us: u64,
 }
 
 /// The heads of one (stream, track) from two parents, in the order asked.
@@ -1239,6 +1296,7 @@ impl Feed {
                 last_repair_us: load(&self.last_repair_us),
                 slack_sum_us: self.slack_sum_us.load(Ordering::Relaxed),
                 slack_n: load(&self.slack_n),
+                ..FeedHead::default()
             };
             fence(Ordering::Acquire);
             if self.seq.load(Ordering::Relaxed) == seq {

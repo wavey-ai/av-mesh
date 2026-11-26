@@ -347,6 +347,8 @@ pub struct LeaseStats {
     pub primary_demotions: AtomicU64,
     pub primary_restores: AtomicU64,
     pub demotions_rejected: AtomicU64,
+    /// Head beacons sent to children (rm/latepromote).
+    pub beacons: AtomicU64,
     pub commands_rejected: AtomicU64,
     /// Datagrams read (and dropped) from the lease sockets, which only send
     /// (`--relay-lease-drain-inbound`, wave 8 review F-I1).
@@ -373,6 +375,9 @@ pub struct LeaseChildren {
     /// `--relay-lease-warm-mb` (0: the default ring of a compiled child):
     /// the warm ring of a repair-only child, made when the child is.
     warm_mb: AtomicUsize,
+    /// The node's parent feeds (set when the class threads run): the
+    /// newest source part of each stream, for the head beacon.
+    pub feeds: std::sync::OnceLock<Arc<super::parent_feeds::ParentFeeds>>,
 }
 
 #[derive(Default)]
@@ -438,6 +443,7 @@ impl LeaseChildren {
             stats: LeaseStats::default(),
             part_repair: std::sync::OnceLock::new(),
             warm_mb: AtomicUsize::new(0),
+            feeds: std::sync::OnceLock::new(),
         }))
     }
 
@@ -851,6 +857,7 @@ pub struct LeaseSnapshotStats {
     pub primary_demotions: u64,
     pub primary_restores: u64,
     pub demotions_rejected: u64,
+    pub beacons: u64,
     pub commands_rejected: u64,
     pub inbound: u64,
 }
@@ -879,6 +886,7 @@ impl LeaseStats {
             primary_demotions: load(&self.primary_demotions),
             primary_restores: load(&self.primary_restores),
             demotions_rejected: load(&self.demotions_rejected),
+            beacons: load(&self.beacons),
             commands_rejected: load(&self.commands_rejected),
             inbound: load(&self.inbound),
         }
@@ -939,6 +947,71 @@ impl ReplayWindow {
             generation: demotion.generation,
             subscription_id: demotion.subscription_id,
             window_us: demotion.lease_us,
+        })
+    }
+}
+
+/// rm/latepromote: a lease forwarder's newest source part of each stream,
+/// its reply to each failover command from a child it leases to (RLF1,
+/// RLDP: every controller heartbeat). In the deploy a regional
+/// forwarder's full copy comes by one London chain as sources only and
+/// its repair by the other chain, and a repair-only child gets only that
+/// repair: when the first chain is late, the repair is too, and the child
+/// cannot see that its secondary holds the stream on time (int8 lab,
+/// 26 Nov: no trail measured). `RLHB`: magic, the count, three zero
+/// bytes, generation, subscription, then per stream its id, epoch, part
+/// and that part's deadline (big-endian u64 each).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadBeacon {
+    pub generation: u64,
+    pub subscription_id: u64,
+    pub heads: Vec<super::parent_feeds::SourceHead>,
+}
+
+pub const BEACON_MAGIC: [u8; 4] = *b"RLHB";
+/// Streams a beacon names at most (1,048 bytes).
+pub const BEACON_MAX_STREAMS: usize = 32;
+
+impl HeadBeacon {
+    pub fn encode(&self) -> Vec<u8> {
+        let heads = &self.heads[..self.heads.len().min(BEACON_MAX_STREAMS)];
+        let mut wire = Vec::with_capacity(24 + 32 * heads.len());
+        wire.extend_from_slice(&BEACON_MAGIC);
+        wire.push(heads.len() as u8);
+        wire.extend_from_slice(&[0; 3]);
+        wire.extend_from_slice(&self.generation.to_be_bytes());
+        wire.extend_from_slice(&self.subscription_id.to_be_bytes());
+        for head in heads {
+            for value in [head.stream_id, head.epoch, head.object, head.deadline_us] {
+                wire.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+        wire
+    }
+
+    pub fn decode(wire: &[u8]) -> Option<Self> {
+        if wire.len() < 24 || wire[..4] != BEACON_MAGIC || wire[5..8] != [0; 3] {
+            return None;
+        }
+        let count = usize::from(wire[4]);
+        if count > BEACON_MAX_STREAMS || wire.len() != 24 + 32 * count {
+            return None;
+        }
+        let read = |at: usize| u64::from_be_bytes(wire[at..at + 8].try_into().unwrap_or_default());
+        Some(Self {
+            generation: read(8),
+            subscription_id: read(16),
+            heads: (0..count)
+                .map(|index| {
+                    let at = 24 + 32 * index;
+                    super::parent_feeds::SourceHead {
+                        stream_id: read(at),
+                        epoch: read(at + 8),
+                        object: read(at + 16),
+                        deadline_us: read(at + 24),
+                    }
+                })
+                .collect(),
         })
     }
 }

@@ -120,6 +120,9 @@ const REPAIR_RECENT_US: u64 = 750_000;
 /// Added to the trail (or silence) for the replay window: a tick, a part,
 /// and the time since the trail was read.
 pub const REPLAY_MARGIN_US: u64 = 60_000;
+/// A head beacon this recent stands for its parent's newest source part
+/// (beacons come with each controller heartbeat, 25 ms in the deploy).
+const ADVERT_RECENT_US: u64 = 250_000;
 /// How long a restore of the primary is repeated after it is decided.
 const RESTORE_REPEAT_US: u64 = 1_000_000;
 
@@ -181,7 +184,7 @@ pub struct LateSwitch {
     full: Parent,
     phase: Phase,
     late_since_us: Option<u64>,
-    /// (when, the other parent's advances) of the last `sustain`.
+    /// (when, the other parent's newest part number) of the last `sustain`.
     advances: VecDeque<(u64, u64)>,
     late: bool,
     held: bool,
@@ -279,17 +282,34 @@ impl LateSwitch {
                 continue;
             }
             measure.full_last_source_us = measure.full_last_source_us.max(f.last_source_us);
+            let advert = recent(o.advert_at_us, ADVERT_RECENT_US);
             // Streams that arrive in full from both parents need nothing.
+            // The other parent shows the parts it has by its repair, or by
+            // its head beacon (its own newest source part): in the deploy
+            // its repair may come by the very chain that is late, or not
+            // at all.
             let other_repair_only = !recent(o.last_source_us, REPAIR_ONLY_AFTER_US)
-                && recent(o.last_repair_us, REPAIR_RECENT_US);
-            // The full parent by its sources (its repair may come by the
-            // other chain, on time), the other by what it sends.
-            if !other_repair_only || !f.has_source_head || !o.has_head || f.source_epoch != o.epoch {
+                && (recent(o.last_repair_us, REPAIR_RECENT_US) || advert);
+            if !other_repair_only || !f.has_source_head {
                 continue;
             }
-            let trail = o.head_deadline_us as i64 - f.source_head_deadline_us as i64;
+            let epoch = f.source_epoch;
+            let mut newest: Option<(u64, u64)> = None;
+            if o.has_head && o.epoch == epoch {
+                newest = Some((o.head_deadline_us, o.head));
+            }
+            if advert && o.advert_epoch == epoch {
+                newest = Some(newest.map_or((o.advert_deadline_us, o.advert_object), |(deadline, object)| {
+                    (deadline.max(o.advert_deadline_us), object.max(o.advert_object))
+                }));
+            }
+            let Some((other_deadline, other_object)) = newest else {
+                continue;
+            };
+            let trail = other_deadline as i64 - f.source_head_deadline_us as i64;
             measure.trail_us = Some(measure.trail_us.map_or(trail, |t: i64| t.max(trail)));
-            measure.other_advances += o.advances;
+            // How far the other moved: its newest part's number.
+            measure.other_advances += other_object;
         }
         measure
     }
