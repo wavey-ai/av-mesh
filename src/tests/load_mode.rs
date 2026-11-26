@@ -1469,3 +1469,146 @@ fn a_party_joins_in_waves_and_comes_back_after_leaving() {
     // absences.
     assert!(rows >= 6 * 400 * 4, "{rows} rows");
 }
+
+/// cmpd9: listeners held across two restarts of the sender into the same
+/// contributor, each new session numbered from 0 again (the referee's held
+/// cell: video sender restarted at +100 s and +200 s). Thirty one-path
+/// listeners at an edge fed on the fast plane, three sessions of 1 ms PCM
+/// (2,000 parts each, 500 ms between them), the listeners started 300 ms
+/// into the first. The load counted a new session's parts by number
+/// alone: below the part it had settled to they were late, above it
+/// duplicates, so a held listener took nothing of the later sessions,
+/// and looked silent at the end (`never_resumed`, `anchored_stale`). Here
+/// every part of every session is new: nothing missing or late, a join a
+/// session a listener, nobody silent, and each sampled arrivals file holds
+/// the sessions one after the other, each whole and in part order.
+#[test]
+fn held_listeners_count_every_part_of_every_renumbered_session() {
+    use super::fast_lane::{packaged_envelope, Packaging};
+    const SESSIONS: u64 = 3;
+    const PARTS: u64 = 2_000;
+    const LISTENERS: usize = 30;
+    const SAMPLED: usize = 4;
+    let len_of = |session: u64| 288 + session as usize * 8;
+    let edge_rt = runtime("held-edge-rt", 4);
+    let pub_rt = runtime("held-pub-rt", 1);
+    let stream_id = 4001;
+    let base = now_unix_us();
+    let deadline_us = base + 300_000_000;
+    let epoch_of = move |session: u64| base + session * 1_000_000;
+    let symbols = move |session: u64, sequence: u64| {
+        let (envelope, _) =
+            packaged_envelope(Packaging::Pcm, stream_id, epoch_of(session), sequence, len_of(session));
+        fast_test_symbols(&envelope, relay_session::MediaPriority::Audio, 1_088, 400, 0, deadline_us)
+    };
+    let edge = edge_rt
+        .block_on(async move {
+            tokio::spawn(async move {
+                let edge =
+                    LaneEdge::start_with_capacity(loopback(157), Duration::ZERO, 256, true).await;
+                // The stream is in the cache before anyone subscribes.
+                edge.send(false, &symbols(0, 0), false).await;
+                wait_for_part(&edge.cache, stream_id, 0).await;
+                edge
+            })
+            .await
+        })
+        .unwrap();
+    let edge = Arc::new(edge);
+    let publisher = {
+        let edge = Arc::clone(&edge);
+        pub_rt.spawn(async move {
+            for session in 0..SESSIONS {
+                let start = Instant::now();
+                for sequence in u64::from(session == 0)..PARTS {
+                    tokio::time::sleep_until((start + Duration::from_millis(sequence)).into()).await;
+                    edge.send(false, &symbols(session, sequence), false).await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let dir = out_dir("held-sessions");
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut config = LoadConfig::new(SessionConfig::new(stream_id), vec![edge.client_port], LISTENERS);
+    config.director.paths = 1;
+    config.duration = Duration::from_secs(6);
+    config.threads = 2;
+    config.start_rate = 4_000.0;
+    config.sample = SAMPLED;
+    config.out_dir = Some(dir.clone());
+    config.thread_name = "held-load-w".into();
+    config.sid_prefix = "held".into();
+    let summary = std::thread::spawn(move || run(config, &mut |_| {}).unwrap())
+        .join()
+        .unwrap();
+    pub_rt.block_on(async {
+        let mut publisher = publisher;
+        if tokio::time::timeout(Duration::from_secs(10), &mut publisher).await.is_err() {
+            publisher.abort();
+            let _ = publisher.await;
+        }
+    });
+    let edge = Arc::try_unwrap(edge).ok().expect("the edge is no longer shared");
+    edge_rt.block_on(edge.stop());
+
+    let total = &summary["total"];
+    let figures = serde_json::json!({
+        "parts": total["parts"],
+        "missing": total["missing"],
+        "late": total["late"],
+        "resets": total["resets"],
+        "session_join": total["session_join_ms"]["count"],
+        "never_resumed": summary["never_resumed"],
+        "anchored_stale": summary["anchored_stale"],
+        "listeners_with_missing": summary["listeners_with_missing"],
+        "listeners_without_parts": summary["listeners_without_parts"],
+    });
+    assert_eq!(total["missing"], 0, "{figures}");
+    assert_eq!(total["late"], 0, "{figures}");
+    assert_eq!(summary["listeners_without_parts"], 0, "{figures}");
+    // Each listener: the first session from its join (about 1,700 parts),
+    // the second whole, the third to the end of the run (about 1,300).
+    let parts = total["parts"].as_u64().unwrap();
+    assert!(parts >= LISTENERS as u64 * (PARTS * 2 + 1_000), "{figures}");
+    assert_eq!(total["session_join_ms"]["count"], LISTENERS as u64 * SESSIONS, "{figures}");
+    assert_eq!(summary["never_resumed"], 0, "{figures}");
+    assert_eq!(summary["anchored_stale"], 0, "{figures}");
+    // The sampled arrivals files: the sessions one after the other.
+    let samples = summary["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), SAMPLED, "{figures}");
+    for sample in samples {
+        let file = sample["file"].as_str().unwrap();
+        let lines: Vec<(u64, usize)> = std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| {
+                let mut fields = line.split(',');
+                let part = fields.next().unwrap().parse().unwrap();
+                let _arrival = fields.next();
+                (part, fields.next().unwrap().parse().unwrap())
+            })
+            .collect();
+        let mut at = 0;
+        for session in 0..SESSIONS {
+            let parts: Vec<u64> = lines[at..]
+                .iter()
+                .take_while(|(_, len)| *len == len_of(session))
+                .map(|(part, _)| *part)
+                .collect();
+            at += parts.len();
+            let first = if session == 0 { parts.first().copied().unwrap_or(0) } else { 0 };
+            let wanted: Vec<u64> = (first..first + parts.len() as u64).collect();
+            assert!(parts == wanted, "{file}: session {session}: not whole from {first} in order: {} parts, first {:?}", parts.len(), parts.first());
+            if session == 1 {
+                assert_eq!(parts.len() as u64, PARTS, "{file}: the second session whole");
+            }
+            if session == 0 {
+                assert_eq!(parts.last().copied(), Some(PARTS - 1), "{file}");
+            }
+        }
+        assert_eq!(at, lines.len(), "{file}: the sessions one after the other");
+    }
+}

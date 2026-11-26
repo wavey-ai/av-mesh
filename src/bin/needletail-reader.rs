@@ -1378,6 +1378,10 @@ impl Reader {
                                 pending.handle.abort();
                             }
                             self.report.session_restarts += 1;
+                            // The new session's parts alone: the old
+                            // session's durations under the same numbers
+                            // would time the new session's schedule (cmpd9).
+                            durations = loaded.parts.iter().copied().collect();
                             next = target;
                             request_next = next;
                             part_started = Instant::now();
@@ -1710,6 +1714,11 @@ impl Reader {
                         )
                     }) {
                         self.report.session_restarts += 1;
+                        // The new session's parts alone (see above).
+                        durations = loaded
+                            .as_ref()
+                            .map(|loaded| loaded.parts.iter().copied().collect())
+                            .unwrap_or_default();
                         next = target;
                         request_next = next;
                         part_started = Instant::now();
