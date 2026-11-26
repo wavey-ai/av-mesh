@@ -413,6 +413,9 @@ struct Leg {
     loss_estimate: Option<f64>,
     compact_estimate: Option<f64>,
     burst_estimate: Option<f64>,
+    /// The mean burst of a small-part RaptorQ lane's losses (teeperf2): a
+    /// lane with no NACK sizes its repair to the loss times it.
+    raptorq_burst: Option<f64>,
     loss_samples: u32,
     /// The path counts as bursty (from [`BURSTY`] until under
     /// [`BURSTY_UNTIL`]).
@@ -1052,6 +1055,7 @@ impl UdpSession {
             loss_estimate: None,
             compact_estimate: None,
             burst_estimate: None,
+            raptorq_burst: None,
             loss_samples: 0,
             bursty: false,
             plan_at: now,
@@ -1547,6 +1551,7 @@ impl UdpSession {
                 continue;
             };
             let burst = self.receiver.compact.take_burst(id);
+            let raptorq_burst = self.receiver.take_raptorq_burst(id);
             self.loss_max = Some(self.loss_max.map_or(loss, |max| max.max(loss)));
             if let Some(burst) = burst {
                 self.burst_max = Some(self.burst_max.map_or(burst, |max| max.max(burst)));
@@ -1571,12 +1576,23 @@ impl UdpSession {
                     None => burst,
                 });
             }
+            // A small-part RaptorQ lane's bursts: up at once, down slowly,
+            // back to none with the loss.
+            leg.raptorq_burst = match (raptorq_burst, leg.raptorq_burst) {
+                (Some(now), Some(previous)) if now < previous => Some(previous * 0.8 + now * 0.2),
+                (Some(now), _) => Some(now),
+                (None, Some(previous)) if loss <= 0.0 => {
+                    Some(1.0 + (previous - 1.0) * 0.8).filter(|burst| *burst > 1.05)
+                }
+                (None, previous) => previous,
+            };
             if !self.config.fixed_repair {
-                let wanted = repair_with_hysteresis(
-                    leg.repair,
-                    leg.loss_estimate.unwrap_or(UNMEASURED_LOSS),
-                    leg.base_repair,
-                );
+                // The RaptorQ lane has no NACK: its repair covers the loss
+                // in bursts (teeperf2: the old count's phantom loss had
+                // covered them by accident).
+                let estimate = leg.loss_estimate.unwrap_or(UNMEASURED_LOSS)
+                    * leg.raptorq_burst.unwrap_or(1.0).max(1.0);
+                let wanted = repair_with_hysteresis(leg.repair, estimate, leg.base_repair);
                 if wanted != leg.repair {
                     leg.repair = wanted;
                     self.repair_changes += 1;
