@@ -11,6 +11,7 @@ mod fast_path;
 mod fast_plane;
 mod charge;
 mod heavy;
+mod heavy_cost;
 mod cpu_admit;
 mod hop_journal;
 mod lifecycle;
@@ -22057,6 +22058,10 @@ struct ReaderRequest<'a> {
     /// The edge that holds the leg whose place is asked for (`a=`, `&at=`):
     /// named while under its share of the movers.
     place_at: Option<&'a str>,
+    /// rm/place3: the edges that refused the session for load lately
+    /// (`x=`, `&refused=`): never named while another edge of the region
+    /// is left; once every edge of the region has refused, another region.
+    refused: &'a [String],
 }
 
 impl Default for ReaderRequest<'_> {
@@ -22070,6 +22075,7 @@ impl Default for ReaderRequest<'_> {
             current: None,
             skip: &[],
             hold: &[],
+            refused: &[],
             paths: 1,
             spare: false,
             spare_held: None,
@@ -23576,12 +23582,31 @@ impl AppRouter {
             ..ReaderRequest::default()
         };
         // Place240 rule 2: a new heavy reader beyond this edge's budget.
+        let before_heavy = admission;
         let admission = self
             .heavy_admits_reader(stream_id, session_id, admission)
             .await;
         if admission == PlaybackAdmission::Rejected {
-            let alternatives = self.alternate_cache_urls(reader, path, query).await;
+            let mut alternatives = self.alternate_cache_urls(reader, path, query).await;
             self.edge_load.record_rejection();
+            // rm/place3 (D): refused for its heavy cost while another edge
+            // of the region fits it: sent there (a playlist request is
+            // redirected; any other names it first), never 429.
+            if before_heavy == PlaybackAdmission::Admitted {
+                if let Some(location) = match stream_id {
+                    Some(stream_id) => self.heavy_fitting_reader_edge(stream_id).await,
+                    None => None,
+                }
+                .and_then(|base| playback_request_url(&base, path, query))
+                {
+                    alternatives.retain(|url| *url != location);
+                    alternatives.insert(0, location.clone());
+                    if is_playlist_reload_path(path) {
+                        self.heavy.stats.reader_redirects.fetch_add(1, Ordering::Relaxed);
+                        return Some(drain_redirect_response(&location, &alternatives));
+                    }
+                }
+            }
             return Some(edge_overloaded_response(&alternatives));
         }
         if draining && is_playlist_reload_path(path) {
@@ -24063,10 +24088,31 @@ impl AppRouter {
             without_skipped(candidates_all, reader.skip, &self.node.region)
         };
         candidates.retain(|cache| !held(&cache.node_id));
+        // rm/place3 (A, C): an edge that refused the session for load in the
+        // last 30 s (the client says which: entries share no state) is not
+        // named again; once every edge of the region has refused, the
+        // session goes to another region.
+        if !reader.refused.is_empty() {
+            candidates.retain(|cache| !reader.refused.iter().any(|name| *name == cache.node_id));
+        }
         let playlist_bps = self.regional_playlist_bps(reader.stream_id).await;
         // Place240: heavy by the region's sustained classes, not a peak.
         let (heavy_session, two_path_bps) =
             self.heavy_session(&snapshots, reader.stream_id, reader.udp);
+        // rm/place3 (C): a heavy UDP session stays in its region while an
+        // edge of the region is live and has not refused it: a move for
+        // late or missing parts (lateness upstream of every edge of the
+        // region, cmpd9) never takes it to another region's edge; once every
+        // edge of the region has refused it, the region's failover does.
+        if reader.udp && heavy_session.is_some() {
+            let region = &self.node.region;
+            let live = candidates.iter().any(|cache| {
+                cache.region == *region && cache.serves_readers && cache.fresh && !cache.draining
+            });
+            if live {
+                candidates.retain(|cache| cache.region == *region);
+            }
+        }
         let now_ms = now_unix_ms();
         let key = reader
             .session
@@ -24086,9 +24132,22 @@ impl AppRouter {
         let stickies = if current.is_some() {
             Vec::new()
         } else {
+            // rm/place3 (A): a remembered edge only while it fits the
+            // session by its advertised load (a full one sent both lab
+            // viewers back to it for minutes).
             remembered
                 .iter()
                 .filter(|node_id| !skipped(node_id) && !held(node_id))
+                .filter(|node_id| {
+                    candidates.iter().any(|cache| {
+                        cache.node_id == **node_id
+                            && !cache.overloaded
+                            && cache.load_permille < assignment::FULL_LOAD_PERMILLE
+                            && heavy_session.is_none_or(|session| {
+                                cache.heavy.is_none_or(|room| room.fits(&session))
+                            })
+                    })
+                })
                 .cloned()
                 .collect::<Vec<_>>()
         };
@@ -24923,7 +24982,20 @@ impl AppRouter {
             .map(|assignment| serde_json::to_value(&assignment.caches).unwrap_or_default())
             .unwrap_or(serde_json::Value::Null);
         if reader.pin.is_none() && !self.failover_entries.is_empty() {
-            let entries = self.failover_entries.iter().map(|(name, url)| {
+            // rm/place3 (C, cmpd9's crowd): a listener its region's edges
+            // refused goes only to a region whose edges hold the stream and
+            // have room, as this entry sees them (a region it has no word
+            // of is offered as before); it keeps probing home.
+            let barred = if reader.udp && !reader.refused.is_empty() {
+                self.regions_without_room(reader.stream_id, reader.udp).await
+            } else {
+                Vec::new()
+            };
+            let entries = self
+                .failover_entries
+                .iter()
+                .filter(|(name, _)| !barred.contains(name))
+                .map(|(name, url)| {
                 serde_json::json!({
                     "node_id": name,
                     "playback_base_url": url,
@@ -24960,6 +25032,7 @@ impl AppRouter {
         spare: bool,
         spare_held: Option<&str>,
         place_at: Option<&str>,
+        refused: &[String],
     ) -> UdpAssignment {
         let (assignment, _, assigned) = self
             .client_assignment(
@@ -24975,6 +25048,7 @@ impl AppRouter {
                     spare,
                     spare_held,
                     place_at,
+                    refused,
                 },
                 false,
             )
@@ -25034,6 +25108,7 @@ impl AppRouter {
         // 2.2: the legs it holds and keeps, the legs it wants and a spare.
         let skip = names("skip");
         let hold = names("hold");
+        let refused = names("refused");
         let paths = parse_query_u64(query, "paths")
             .map_or(1, |paths| paths.min(u64::from(av_mesh::client_udp::MAX_PATHS)) as u8);
         let spare = parse_query_u64(query, "spare") == Some(1);
@@ -25059,6 +25134,7 @@ impl AppRouter {
                     spare,
                     spare_held: spare_held.as_deref(),
                     place_at: place_at.as_deref(),
+                    refused: &refused,
                 },
                 remember,
             )
@@ -39995,6 +40071,7 @@ mod tests {
                 spare_held: None,
                 place_at: None,
                 token: None,
+                refused: Vec::new(),
             }
             .encode()
         };
@@ -40046,6 +40123,7 @@ mod tests {
                 spare_held: None,
                 place_at: None,
                 token: Some(token),
+                refused: Vec::new(),
             }
             .encode()
         };
@@ -40213,6 +40291,7 @@ mod tests {
             spare_held: None,
             place_at: None,
             token: None,
+            refused: Vec::new(),
         }
         .encode();
         client.send_to(&request, edge).await.unwrap();
@@ -40805,6 +40884,7 @@ mod tests {
                 spare_held: None,
                 place_at: None,
                 token: Some(token),
+                refused: Vec::new(),
             }
             .encode()
         };

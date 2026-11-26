@@ -2033,6 +2033,7 @@ pub(crate) async fn run_edge_udp(
                 spare_held,
                 place_at,
                 token,
+                refused,
             } => {
                 edge.on_assign(
                     socket,
@@ -2050,6 +2051,7 @@ pub(crate) async fn run_edge_udp(
                         spare_held,
                         place_at,
                         token,
+                        refused,
                     },
                 );
             }
@@ -2241,6 +2243,7 @@ impl EdgeControl {
                 &Control::Refused {
                     stream_id,
                     reason: "edge-full".into(),
+                    cause: None,
                 },
             )
             .await;
@@ -2362,6 +2365,7 @@ impl EdgeControl {
             spare_held,
             place_at,
             token,
+            refused,
         } = request;
         // Wave 9 review: the client's confirmation of the answer
         // it took, with this node's token for its address (so its
@@ -2445,6 +2449,7 @@ impl EdgeControl {
                     spare,
                     spare_held.as_deref(),
                     place_at.as_deref(),
+                    &refused,
                 )
                 .await;
             if let Some(answer) = assigned_within(stream_id, nonce, answer, budget) {
@@ -2528,6 +2533,8 @@ struct AssignRequest {
     spare_held: Option<String>,
     place_at: Option<String>,
     token: Option<u64>,
+    /// rm/place3: the edges that refused the session lately (`x=`).
+    refused: Vec<String>,
 }
 
 /// Wave 9 B: `ASSIGN` requests answered at once at most; more are dropped
@@ -3153,6 +3160,7 @@ async fn admit(
             &Control::Refused {
                 stream_id,
                 reason: "edge-busy".into(),
+                cause: Some("cpu".into()),
             },
         )
         .await;
@@ -3201,6 +3209,7 @@ async fn admit(
             &Control::Refused {
                 stream_id,
                 reason: "edge-busy".into(),
+                cause: Some("load".into()),
             },
         )
         .await;
@@ -3219,7 +3228,7 @@ async fn admit(
         };
         match router.heavy_reserve(stream_id, lane).await {
             Ok(hold) => _heavy_hold = hold,
-            Err(_) => {
+            Err(refusal) => {
             stats.refusals.fetch_add(1, Ordering::Relaxed);
             send_control(
                 &socket,
@@ -3227,6 +3236,7 @@ async fn admit(
                 &Control::Refused {
                     stream_id,
                     reason: "edge-busy".into(),
+                    cause: Some(refusal.word().into()),
                 },
             )
             .await;
@@ -3242,15 +3252,20 @@ async fn admit(
         let dps = router.leg_datagrams_per_s(stream_id).await;
         if from_part.is_some() && others == NO_OTHER_LEGS {
             cpu.charge_leg(dps);
-        } else if cpu.admit_leg(dps, lone_key).is_err() {
+        } else if let Err(refusal) = cpu.admit_leg(dps, lone_key) {
             stats.refusals.fetch_add(1, Ordering::Relaxed);
             stats.cpu_refusals.fetch_add(1, Ordering::Relaxed);
+            let cause = match refusal {
+                crate::cpu_admit::CpuRefusal::Pending => "pending",
+                crate::cpu_admit::CpuRefusal::Cpus | crate::cpu_admit::CpuRefusal::Thread => "cpu",
+            };
             send_control(
                 &socket,
                 peer,
                 &Control::Refused {
                     stream_id,
                     reason: "edge-busy".into(),
+                    cause: Some(cause.into()),
                 },
             )
             .await;
@@ -3285,6 +3300,7 @@ async fn admit(
             &Control::Refused {
                 stream_id,
                 reason: "no-playlist-slot".into(),
+                cause: None,
             },
         )
         .await;
@@ -3312,6 +3328,7 @@ async fn admit(
             &Control::Refused {
                 stream_id,
                 reason: "no-such-stream".into(),
+                cause: None,
             },
         )
         .await;
@@ -3329,6 +3346,7 @@ async fn admit(
             &Control::Refused {
                 stream_id,
                 reason: "stale-copy".into(),
+                cause: None,
             },
         )
         .await;

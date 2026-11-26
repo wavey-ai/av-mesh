@@ -600,6 +600,48 @@ struct Region {
     /// The audio publisher holds its parts until then (Unix µs).
     audio_hold: Arc<AtomicU64>,
     advertiser: tokio::task::JoinHandle<()>,
+    /// rm/place3: the address block, more entries (each with its own
+    /// state, as a region's entries share none) and more advertisers.
+    base: u8,
+    extra: Vec<ExtraEntry>,
+    extra_advertisers: Vec<tokio::task::JoinHandle<()>>,
+}
+
+/// rm/place3: a second entry of the region.
+struct ExtraEntry {
+    router: AppRouter,
+    mesh: Arc<CacheMeshHandle>,
+    url: String,
+    shutdown: watch::Sender<()>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+/// Feed `targets` the region's edges' advertisements every
+/// [`ADVERTISE_EVERY`], as the mesh's telemetry does.
+fn spawn_advertiser(
+    edges: Arc<StdMutex<Vec<Option<Arc<LaneEdge>>>>>,
+    published: Arc<AtomicU64>,
+    fronts: Vec<(String, SocketAddr)>,
+    targets: Vec<AppRouter>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let head = published.load(Ordering::Relaxed);
+            let running: Vec<Option<Arc<LaneEdge>>> = edges.lock().unwrap().clone();
+            let mut snapshots = Vec::new();
+            for ((node, front), edge) in fronts.iter().zip(running) {
+                if let Some(edge) = edge {
+                    snapshots.push(edge_snapshot(node, *front, &edge, head).await);
+                }
+            }
+            for target in &targets {
+                for snapshot in &snapshots {
+                    target.telemetry.ingest_snapshot(snapshot.clone()).await;
+                }
+            }
+            tokio::time::sleep(ADVERTISE_EVERY).await;
+        }
+    })
 }
 
 fn region_port(base: u8) -> u16 {
@@ -789,6 +831,9 @@ impl Region {
             audio,
             audio_hold,
             advertiser,
+            base,
+            extra: Vec::new(),
+            extra_advertisers: Vec::new(),
         };
         if video {
             let published = Arc::clone(&region.published);
@@ -858,8 +903,82 @@ impl Region {
         self.source.as_ref().unwrap()
     }
 
+    fn fronts(&self) -> Vec<(String, SocketAddr)> {
+        self.slots.iter().map(|slot| (slot.node.clone(), slot.front)).collect()
+    }
+
+    /// rm/place3: another entry of the region, with its own state, fed the
+    /// same advertisements; its URL.
+    async fn add_entry(&mut self) -> String {
+        let ip = loopback(self.base + ENTRY_OFFSET + 1 + self.extra.len() as u8);
+        let cache = LiveTsCache::new(STREAM, Duration::from_millis(50), 2, 6, 64).await;
+        let mesh = mesh_handle_for_tests(Arc::clone(&cache.chunk_cache)).await;
+        let mut router = app_router_for_tests_with_telemetry(
+            cache,
+            Arc::clone(&mesh),
+            TelemetryAggregator::default(),
+        )
+        .with_client_udp_port(Some(self.port))
+        .with_heavy(self.entry.heavy.config);
+        router.cache_mesh_role = CacheMeshRole::Distributor;
+        router.node = mesh_node_for_tests(
+            &format!("entry-{}", self.extra.len() + 2),
+            REGION,
+            "test-continent",
+            51.6,
+            -0.2,
+        );
+        let socket = UdpSocket::bind((ip, self.port)).await.unwrap();
+        let mut udp_config = edge_udp::EdgeUdpConfig::with_defaults(1_200, 16);
+        udp_config.assign = true;
+        udp_config.assign_confirms_per_source = 4_096;
+        let (shutdown, shutdown_rx) = watch::channel(());
+        let task = tokio::spawn(edge_udp::run_edge_udp(
+            edge_udp::EdgeSockets::single(socket),
+            router.clone(),
+            udp_config,
+            Arc::clone(&router.edge_udp_stats),
+            Vec::new(),
+            shutdown_rx,
+        ));
+        self.extra_advertisers.push(spawn_advertiser(
+            Arc::clone(&self.edges),
+            Arc::clone(&self.published),
+            self.fronts(),
+            vec![router.clone()],
+        ));
+        let url = format!("https://{ip}:19444");
+        self.extra.push(ExtraEntry {
+            router,
+            mesh,
+            url: url.clone(),
+            shutdown,
+            task,
+        });
+        tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+        url
+    }
+
+    /// rm/place3: the edges see each other's advertisements (as the mesh's
+    /// telemetry gives them), for the reader path's redirect.
+    fn feed_edges(&mut self) {
+        let targets: Vec<AppRouter> = (0..self.slots.len())
+            .map(|index| self.edge(index).router.clone())
+            .collect();
+        self.extra_advertisers.push(spawn_advertiser(
+            Arc::clone(&self.edges),
+            Arc::clone(&self.published),
+            self.fronts(),
+            targets,
+        ));
+    }
+
     async fn shutdown(mut self) {
         self.advertiser.abort();
+        for advertiser in self.extra_advertisers.drain(..) {
+            advertiser.abort();
+            let _ = advertiser.await;
+        }
         if let Some(source) = self.source.take() {
             let _ = tokio::task::spawn_blocking(move || source.stop()).await;
         }
@@ -886,6 +1005,12 @@ impl Region {
         let _ = self.entry_shutdown.send(());
         let _ = (&mut self.entry_task).await;
         self.entry_mesh.shutdown();
+        for extra in self.extra.drain(..) {
+            let _ = extra.shutdown.send(());
+            let _ = extra.task.await;
+            extra.mesh.shutdown();
+            drop(extra.router);
+        }
         drop(self.slots);
     }
 }
@@ -1886,4 +2011,365 @@ async fn heavy_viewers_are_admitted_in_every_session_with_the_rate_known() {
             assert_eq!(viewer["missing"], 0, "{line:#}");
         }
     }
+}
+
+// ------------------------------------------------------------- rm/place3
+
+impl Crowd {
+    /// Viewers, each `(sid, entry URL)`, `spacing` apart (none after the
+    /// last).
+    async fn join_via(region: &Region, viewers: &[(String, String)], stream: u64, spacing: Duration) -> Self {
+        let mut lives = Vec::new();
+        let mut tasks = Vec::new();
+        for (index, (sid, entry)) in viewers.iter().enumerate() {
+            if index > 0 {
+                tokio::time::sleep(spacing).await;
+            }
+            let live = Arc::new(Live::default());
+            tasks.push(tokio::spawn(view(
+                region.port,
+                entry.clone(),
+                sid.clone(),
+                stream,
+                true,
+                Arc::clone(&live),
+            )));
+            lives.push(live);
+        }
+        Self { lives, tasks }
+    }
+}
+
+/// rm/place3: an edge's measured busy time, thousandths of one CPU summed
+/// over its two CPUs (what its process sampler would read).
+fn inject_measured(edge: &LaneEdge, permille: u32) {
+    edge.router
+        .node_status
+        .cpu_permille
+        .store(permille / 2, Ordering::Relaxed);
+}
+
+/// Sessions whose hash puts edge 1 first, so that two entries with the
+/// same view both choose edge 1 (the lab's packing).
+fn sids_preferring_edge_1(prefix: &str, count: usize) -> Vec<String> {
+    (0..)
+        .map(|index| format!("{prefix}-{index}"))
+        .filter(|sid| {
+            crate::assignment::fnv1a64(sid.as_bytes(), b"edge-1")
+                > crate::assignment::fnv1a64(sid.as_bytes(), b"edge-2")
+        })
+        .take(count)
+        .collect()
+}
+
+/// A 2-vCPU edge's heavy budget.
+fn budget(region: &Region) -> u32 {
+    region.edge(0).router.heavy.config.heavy_budget(2)
+}
+
+/// The parts missing between a viewer's first and last.
+fn missing_after_first(run: &Run) -> u64 {
+    match (run.parts.keys().next(), run.parts.keys().next_back()) {
+        (Some(first), Some(last)) => (last - first + 1).saturating_sub(run.parts.len() as u64),
+        _ => 0,
+    }
+}
+
+async fn wait_baselines(region: &Region) {
+    until("the edges learn their baseline", Duration::from_secs(20), || {
+        (0..region.slots.len()).all(|index| {
+            region
+                .edge(index)
+                .router
+                .heavy
+                .learner
+                .lock()
+                .unwrap()
+                .baseline()
+                .is_some()
+        })
+    })
+    .await;
+}
+
+/// rm/place3 proof (1), cmpd9's packing: two entries (no shared state),
+/// two edges, each fitting one more viewer by its measured load (24 under
+/// its budget, a viewer 16 at 40 Mbit/s), and two viewers whose session
+/// hashes put edge 1 first at both entries. Joined in the same 100 ms
+/// through different entries, they end one per edge within a second with
+/// at most one refusal (the second, `heavy-cpu`, redirected by its next
+/// ask) and no part missing after each one's first. Joined 20 s apart (the
+/// referee's stagger), the second goes to edge 2 at once: the first
+/// viewer's cost is on edge 1's advertisement whether or not the measured
+/// reading shows it. On 74d0c04 both packed on edge 1 both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn two_entries_place_heavy_viewers_one_per_edge_at_once_and_staggered() {
+    let _turn = SERIAL.lock().await;
+    RATE_BPS.store(40_000_000, Ordering::Relaxed);
+    let mut region = Region::start_with(180, 2, true, 600_000_000, None, true).await;
+    let second_entry = region.add_entry().await;
+    for index in 0..2 {
+        inject_measured(&region.edge(index), budget(&region) - 24);
+    }
+    wait_heavy_and_rate(&region).await;
+    wait_baselines(&region).await;
+    let mut report = Vec::new();
+    for (phase, spacing) in [("at-once", Duration::from_millis(50)), ("stagger", Duration::from_secs(20))] {
+        let sids = sids_preferring_edge_1(&format!("p3-{phase}"), 2);
+        let viewers = vec![
+            (sids[0].clone(), region.entry_url.clone()),
+            (sids[1].clone(), second_entry.clone()),
+        ];
+        let crowd = Crowd::join_via(&region, &viewers, STREAM, spacing).await;
+        let second_joined = Instant::now();
+        let mut apart = None;
+        while second_joined.elapsed() < Duration::from_secs(5) {
+            let nodes = crowd.nodes();
+            if nodes.iter().all(Option::is_some) && nodes[0] != nodes[1] {
+                apart = Some(second_joined.elapsed());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let nodes = crowd.nodes();
+        let runs = crowd.finish().await;
+        let refused: Vec<String> = runs.iter().flat_map(|run| run.refused.clone()).collect();
+        let missing: Vec<u64> = runs.iter().map(missing_after_first).collect();
+        report.push(format!(
+            "{phase}: apart after {apart:?}, nodes {nodes:?}, refused {refused:?}, missing {missing:?}, parts {:?}",
+            runs.iter().map(|run| run.parts.len()).collect::<Vec<_>>()
+        ));
+        eprintln!("rm/place3 (1) {}", report.last().unwrap());
+        assert!(nodes.iter().all(Option::is_some) && nodes[0] != nodes[1], "{report:?}");
+        assert!(apart.is_some_and(|apart| apart <= Duration::from_secs(1)), "{report:?}");
+        assert!(refused.len() <= 1, "{report:?}");
+        assert!(missing.iter().all(|missing| *missing == 0), "{report:?}");
+        assert!(runs.iter().all(|run| run.parts.len() > 24), "{report:?}");
+        until("the viewers have left", Duration::from_secs(10), || {
+            region.legs_at(0, STREAM) + region.legs_at(1, STREAM) == 0
+        })
+        .await;
+        tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    }
+    region.shutdown().await;
+    RATE_BPS.store(0, Ordering::Relaxed);
+}
+
+/// rm/place3 proofs (2) and (3), the entry's side: a session whose
+/// remembered edge is now full is given the other edge on its first ask
+/// again (on 74d0c04 the remembered edge, unchecked); an ask naming the
+/// edge that refused it is given the other one even where that one is
+/// the less empty; one naming both edges of the region is given no edge
+/// of the region (its failover region's turn).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_or_refusing_edge_is_not_named_again_while_another_fits() {
+    let _turn = SERIAL.lock().await;
+    RATE_BPS.store(40_000_000, Ordering::Relaxed);
+    let region = Region::start_with(186, 2, true, 600_000_000, None, true).await;
+    for index in 0..2 {
+        inject_measured(&region.edge(index), 1_000);
+    }
+    wait_heavy_and_rate(&region).await;
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    let ask = |session: &'static str, refused: &'static [String]| {
+        let entry = region.entry.clone();
+        async move {
+            let (assignment, _) = entry
+                .assign_reader(
+                    ReaderRequest {
+                        udp: true,
+                        stream_id: STREAM,
+                        session: Some(session),
+                        refused,
+                        ..ReaderRequest::default()
+                    },
+                    true,
+                )
+                .await;
+            assignment
+                .map(|assignment| {
+                    assignment
+                        .caches
+                        .iter()
+                        .take(usize::from(assignment.legs))
+                        .map(|cache| cache.node_id.clone())
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        }
+    };
+    // (2) The remembered edge fills.
+    let first = ask("p3-remember", &[]).await;
+    assert_eq!(first.len(), 1, "{first:?}");
+    let remembered = first[0].clone();
+    let index = usize::from(remembered == "edge-2");
+    inject_measured(&region.edge(index), budget(&region) + 100);
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    let again = ask("p3-remember", &[]).await;
+    eprintln!("rm/place3 (2): remembered {remembered}, full; asked again: {again:?}");
+    assert_eq!(again.len(), 1);
+    assert_ne!(again[0], remembered, "a full remembered edge was given again");
+    // (3) Refused by the emptier edge: the other, though fuller.
+    inject_measured(&region.edge(index), 1_000);
+    inject_measured(&region.edge(1 - index), 1_300);
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    static REFUSED_ONE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    static REFUSED_BOTH: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let one = REFUSED_ONE.get_or_init(|| vec![format!("edge-{}", index + 1)]);
+    let both = REFUSED_BOTH.get_or_init(|| vec!["edge-1".to_owned(), "edge-2".to_owned()]);
+    let after_one = ask("p3-refused", one).await;
+    let after_both = ask("p3-refused-2", both).await;
+    eprintln!("rm/place3 (3): refused by {one:?}: {after_one:?}; by both: {after_both:?}");
+    assert_eq!(after_one, [format!("edge-{}", 2 - index)]);
+    assert!(
+        after_both.iter().all(|node| !node.starts_with("edge-")),
+        "{after_both:?}"
+    );
+    region.shutdown().await;
+    RATE_BPS.store(0, Ordering::Relaxed);
+}
+
+/// rm/place3 proof (4), the reader path: an LL-HLS reader that its edge
+/// refuses for its heavy cost while the region's other edge fits is
+/// redirected there (307), not 429; with neither fitting, 429. On 74d0c04
+/// it was 429 with the other edge free.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_heavy_reader_is_sent_to_the_edge_that_fits() {
+    let _turn = SERIAL.lock().await;
+    RATE_BPS.store(40_000_000, Ordering::Relaxed);
+    let mut region = Region::start_with(190, 2, true, 600_000_000, None, true).await;
+    region.feed_edges();
+    inject_measured(&region.edge(0), budget(&region) + 100);
+    inject_measured(&region.edge(1), 1_000);
+    wait_heavy_and_rate(&region).await;
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    let path = format!("/live/{STREAM}/stream.m3u8");
+    let edge = region.edge(0);
+    let refused = edge
+        .router
+        .playback_admission_response(&path, None, Some("p3-reader-1"))
+        .await
+        .expect("refused");
+    let location = refused
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("location"))
+        .map(|(_, value)| value.to_string());
+    let other = region.slots[1].front.ip().to_string();
+    eprintln!("rm/place3 (4): {} location {location:?}", refused.status);
+    assert_eq!(refused.status, StatusCode::TEMPORARY_REDIRECT);
+    assert!(location.as_deref().is_some_and(|location| location.contains(&other)), "{location:?}");
+    // Neither fits: 429.
+    inject_measured(&region.edge(1), budget(&region) + 100);
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    let busy = edge
+        .router
+        .playback_admission_response(&path, None, Some("p3-reader-2"))
+        .await
+        .expect("refused");
+    assert_eq!(busy.status, StatusCode::TOO_MANY_REQUESTS);
+    drop(edge);
+    region.shutdown().await;
+    RATE_BPS.store(0, Ordering::Relaxed);
+}
+
+/// rm/place3 proof (5): an edge whose busy time (injected) is 870 holding
+/// the stream, +450 with its first heavy viewer and +250 with each further
+/// one learns both costs from two viewers (each within 10 %; the model is
+/// 16 at this rate, its floor) and advertises the next leg's cost. With
+/// one viewer again, two legs asked at once (no reading shows either) are
+/// judged by that arithmetic: the first fits (1,320 + 250), the second is
+/// refused at once (1,570 + 250 > 1,700). The second viewer was taken: a
+/// further leg's cost not yet seen is the model's, so a cheap second
+/// viewer (cmpd9: +80 at 247) is not refused for the first one's cost. On
+/// 74d0c04 both legs asked at once were taken (1,320 + 16 each).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_learnt_cost_of_a_heavy_leg_refuses_the_next_at_once() {
+    let _turn = SERIAL.lock().await;
+    RATE_BPS.store(40_000_000, Ordering::Relaxed);
+    let region = Region::start_with(194, 2, true, 600_000_000, None, true).await;
+    let running = Arc::new(AtomicBool::new(true));
+    let busy = |legs: u64| match legs {
+        0 => 870,
+        legs => 1_320 + 250 * (legs as u32 - 1),
+    };
+    // An edge forced full (its index + 1; 0: none).
+    let full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let machine = {
+        let edges: Vec<Arc<LaneEdge>> = (0..2).map(|index| region.edge(index)).collect();
+        let (running, full) = (Arc::clone(&running), Arc::clone(&full));
+        tokio::spawn(async move {
+            while running.load(Ordering::Relaxed) {
+                for (index, edge) in edges.iter().enumerate() {
+                    let legs = edge
+                        .stats
+                        .subscribers_by_stream_and_lane()
+                        .get(&STREAM)
+                        .map_or(0, |(fast, cache)| fast + cache);
+                    let forced = full.load(Ordering::Relaxed) == index + 1;
+                    inject_measured(edge, if forced { 1_800 } else { busy(legs) });
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    };
+    wait_heavy_and_rate(&region).await;
+    wait_baselines(&region).await;
+    let first = Crowd::join(&region, &["p3-learn-1".to_owned()], STREAM, true, Duration::ZERO).await;
+    until("the first viewer plays", Duration::from_secs(10), || first.nodes()[0].is_some()).await;
+    let node = first.nodes()[0].clone().unwrap();
+    let index = usize::from(node == "edge-2");
+    let edge = region.edge(index);
+    let (fast, _) = edge
+        .stats
+        .subscribers_by_stream_and_lane()
+        .get(&STREAM)
+        .copied()
+        .unwrap_or((0, 0));
+    let lane = if fast > 0 { heavy::Lane::UdpFast } else { heavy::Lane::UdpCache };
+    let bps = edge.router.heavy_class(STREAM).await.bps.unwrap();
+    let model = heavy::CostModel::default();
+    let learn = |edge: &Arc<LaneEdge>, held: u64| edge.router.heavy.learnt().marginal(&model, lane, held, bps);
+    until("the first leg's cost is learnt", Duration::from_secs(15), || learn(&edge, 0).abs_diff(450) <= 45).await;
+    // The second viewer, at the same edge (the other one is full).
+    full.store(2 - index, Ordering::Relaxed);
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    let second = Crowd::join(&region, &["p3-learn-2".to_owned()], STREAM, true, Duration::ZERO).await;
+    until("the second viewer plays", Duration::from_secs(10), || second.nodes()[0].is_some()).await;
+    let second_node = second.nodes()[0].clone().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && learn(&edge, 1).abs_diff(250) > 25 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (first_cost, further_cost) = (learn(&edge, 0), learn(&edge, 1));
+    // The second viewer leaves; the reading settles at one viewer's.
+    second.finish().await;
+    until("one viewer again", Duration::from_secs(10), || region.legs_at(index, STREAM) == 1).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let advert = edge.router.heavy_advert(vec![STREAM]).await.unwrap();
+    // Two admissions at once, before any reading shows either: the first
+    // takes the room of a further leg, the second is refused by the
+    // arithmetic of the learnt costs.
+    let taken = edge.router.heavy_reserve(STREAM, lane).await;
+    let refused = edge.router.heavy_reserve(STREAM, lane).await.err();
+    let taken = taken.is_ok_and(|hold| hold.is_some());
+    eprintln!(
+        "rm/place3 (5): viewers on {node} and {second_node}, lane {lane:?}, learnt first {first_cost} further {further_cost} at {bps} bit/s (model {}), advert lanes {:?} committed {}, two at once: first taken {taken}, second {refused:?}",
+        model.session(lane, bps),
+        advert.lanes,
+        advert.committed_permille,
+    );
+    assert_eq!(second_node, node, "the second viewer at the same edge");
+    assert!(first_cost.abs_diff(450) <= 45, "first {first_cost}");
+    assert!(further_cost.abs_diff(250) <= 25, "further {further_cost}");
+    assert!(advert.lanes.is_some_and(|lanes| lanes.of(lane) > model.session(lane, heavy::REFERENCE_BPS)));
+    assert!(taken, "a further leg fits");
+    assert_eq!(refused, Some(heavy::HeavyRefusal::Cpu));
+    drop(edge);
+    first.finish().await;
+    running.store(false, Ordering::Relaxed);
+    let _ = machine.await;
+    region.shutdown().await;
+    RATE_BPS.store(0, Ordering::Relaxed);
 }
