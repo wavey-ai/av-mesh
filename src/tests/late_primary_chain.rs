@@ -10,8 +10,9 @@
 //! ```
 //!
 //! The source sends each part (sources, and repair of 5 % of K) to both
-//! first-hop forwarders. F1a sends Ra the stream in full and Rb its repair;
-//! F1b the other way round. Each first-hop forwarder's egress (both its
+//! first-hop forwarders. F1a sends Ra the stream's sources and Rb its
+//! repair; F1b the other way round (the deploy's `source` and `repair`
+//! lanes, part repair off; LP_FULL_LANE=all for a full lane with repair). Each first-hop forwarder's egress (both its
 //! lanes) goes through one shaper: unlimited, or for a dip a token bucket
 //! at a share of the egress's own offered rate (the last 2 s), with a 200 ms
 //! keep (send-defer's) past which a queued datagram is dropped, as the
@@ -829,6 +830,8 @@ pub(super) fn run_case(case: Case, late_rule: bool, scale: usize, repair_pct: u3
             "100".to_owned(),
             "--relay-primary-recovery-ms".to_owned(),
             "500".to_owned(),
+            "--relay-secondary-warm-ms".to_owned(),
+            "300".to_owned(),
             "--relay-failover-heartbeat-ms".to_owned(),
             "25".to_owned(),
             "--relay-failover-lease-ms".to_owned(),
@@ -873,6 +876,16 @@ pub(super) fn run_case(case: Case, late_rule: bool, scale: usize, repair_pct: u3
         Some(Arc::clone(&lease_b)),
         None,
     ));
+    // The deploy's first-hop lanes (int8 lab, rendered: `--relay-forward
+    // ...,source` and `...,repair`, part repair off): a regional forwarder
+    // takes its chain's sources and the other chain's repair, so a repair-
+    // only child's repair comes by the other chain. LP_FULL_LANE=all: the
+    // full lane also carries repair (the bench before, 9b023fb).
+    let full_lane = if std::env::var("LP_FULL_LANE").as_deref() == Ok("all") {
+        RelayForwardRole::All
+    } else {
+        RelayForwardRole::Source
+    };
     let source = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let _ = SockRef::from(&source).set_send_buffer_size(64 << 20);
     let source_addr = source.local_addr().unwrap();
@@ -881,7 +894,7 @@ pub(super) fn run_case(case: Case, late_rule: bool, scale: usize, repair_pct: u3
         dispatch_of("lp-f1a", &[source_addr]),
         bind_one_path(Ipv4Addr::LOCALHOST),
         vec![
-            (egress_a.target(0), RelayForwardRole::All),
+            (egress_a.target(0), full_lane),
             (egress_a.target(1), RelayForwardRole::Repair),
         ],
         None,
@@ -892,7 +905,7 @@ pub(super) fn run_case(case: Case, late_rule: bool, scale: usize, repair_pct: u3
         dispatch_of("lp-f1b", &[source_addr]),
         bind_one_path(Ipv4Addr::LOCALHOST),
         vec![
-            (egress_b.target(0), RelayForwardRole::All),
+            (egress_b.target(0), full_lane),
             (egress_b.target(1), RelayForwardRole::Repair),
         ],
         None,

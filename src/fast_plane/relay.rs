@@ -3812,6 +3812,10 @@ pub async fn run_relay_class_ingest(
     }
     cache.set_fast_plane_stats(Arc::clone(&stats));
     let feeds = crate::memory::touched_arc(ParentFeeds::default());
+    if let Some(lease) = &config.lease {
+        // The head beacon to lease children (rm/latepromote).
+        let _ = lease.feeds.set(Arc::clone(&feeds));
+    }
     cache.set_parent_feeds(Arc::clone(&feeds));
     let admissions = Arc::new(dispatch.peer_admissions());
     let mut demand_peers: Vec<SocketAddr> = admissions
