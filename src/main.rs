@@ -48456,6 +48456,7 @@ mod tests {
     /// forwarder, edge and viewer over impaired links, repaired by asks,
     /// answers and link repair.
     mod part_repair_chain;
+    mod late_primary_chain;
 
     /// Edge capacity (wave 7, item 10): listeners of 1 ms parts per edge,
     /// and an ingest that never drops for the fan-out.
