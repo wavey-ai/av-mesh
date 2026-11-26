@@ -1126,6 +1126,9 @@ struct Report {
     upstream_held: u64,
     upstream_refusals_held: u64,
     late_unsettled: u64,
+    /// rm/place3: answers with no edge of the region at a start-up moment
+    /// that asked the region again instead of a failover.
+    start_retries: u64,
     /// Fix 4 (F5): jumps of the part numbers past the receiver's window
     /// (an outage of the source), `[from, to]` the parts either side, and
     /// the parts they passed over: one gap each, neither expected nor
@@ -2256,6 +2259,7 @@ async fn main() -> Result<()> {
         upstream_held: session.upstream_held,
         upstream_refusals_held: session.upstream_refusals_held,
         late_unsettled: session.quality.unsettled,
+        start_retries: director.stats.start_retries,
         jumps: accounted.jumps,
         jump_parts: accounted.jump_parts,
         output,
