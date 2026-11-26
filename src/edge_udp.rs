@@ -205,7 +205,23 @@ pub(crate) struct EdgeUdpConfig {
     /// (`--client-udp-assign-confirms-per-source`, B 2.3): a load host
     /// confirms for every listener it runs from one address.
     pub assign_confirms_per_source: u32,
+    /// rm/smooth: a large part (more than [`CATCHUP_MIN_DATAGRAMS`]) that a
+    /// client is behind on (a new or moved subscriber's backlog, a NACKed
+    /// part) leaves towards it at no more than this many thousandths of
+    /// the stream's rate in all, its datagrams spread evenly over the part's
+    /// share of time, in 1 ms slices from the stream's sender task: no
+    /// qdisc needed (`--client-udp-catchup-rate-permille`; 0: at once, as
+    /// before). A client the fast lane feeds live parts gets its backlog at
+    /// the rest of it (2,000: one part's duration a part, so a second of
+    /// backlog clears in a second); others at all of it.
+    pub catchup_rate_permille: u32,
 }
+
+/// rm/smooth: a part of more datagrams than this is a large part for the
+/// catch-up pacing; a smaller one leaves at once.
+pub const CATCHUP_MIN_DATAGRAMS: usize = 32;
+/// Default of `--client-udp-catchup-rate-permille`: 2 x the stream's rate.
+pub const DEFAULT_CATCHUP_RATE_PERMILLE: u32 = 2_000;
 
 impl EdgeUdpConfig {
     /// The configuration with the defaults of the flags.
@@ -236,6 +252,12 @@ impl EdgeUdpConfig {
             prompt_sender: true,
             assign: true,
             assign_confirms_per_source: DEFAULT_ASSIGN_CONFIRMS_PER_SOURCE,
+            // Tests: EDGE_CATCHUP_PERMILLE=0 sends a backlog at once, as
+            // before rm/smooth (the placement proofs' before arm).
+            catchup_rate_permille: std::env::var("EDGE_CATCHUP_PERMILLE")
+                .ok()
+                .and_then(|value| value.parse().ok())
+                .unwrap_or(DEFAULT_CATCHUP_RATE_PERMILLE),
         }
     }
 }
@@ -356,6 +378,14 @@ pub(crate) struct EdgeUdpStats {
     /// because they were.
     pub playout_skipped_parts: AtomicU64,
     pub holes_past_playout: AtomicU64,
+    /// rm/smooth: large parts a client was behind on sent paced (catch-up,
+    /// NACK answers), their bytes, and the time the latest and the longest
+    /// backlog took to clear (ms, from its first paced part to the newest).
+    pub catchup_parts: AtomicU64,
+    pub catchup_bytes: AtomicU64,
+    pub catchup_nack_parts: AtomicU64,
+    pub catchup_clear_last_ms: AtomicU64,
+    pub catchup_clear_max_ms: AtomicU64,
     /// Subscribers that the stream's new session found ahead of its head
     /// (waiting for a part of the old numbering) and started at the head
     /// (stuck4k).
@@ -2917,7 +2947,26 @@ pub(crate) async fn answer_nack_from_cache(
         let Ok(Ok(datagrams)) = encoded else {
             continue;
         };
-        send_datagrams(out, config, stats, &datagrams, &[peer]).await;
+        // rm/smooth: a large part asked again goes at the catch-up rate.
+        let live_here = {
+            let table = table.lock().unwrap();
+            table
+                .get(&stream_id)
+                .and_then(|entry| entry.subscribers.get(&peer))
+                .is_some_and(|subscriber| subscriber.fast.is_none())
+        };
+        let pace = if datagrams.len() > CATCHUP_MIN_DATAGRAMS {
+            catchup_pace(config, part_duration(router, stream_id, part).await, live_here)
+        } else {
+            None
+        };
+        match pace {
+            Some(pace) => {
+                stats.catchup_nack_parts.fetch_add(1, Ordering::Relaxed);
+                send_datagrams_paced(out, config, stats, &datagrams, &[peer], pace).await;
+            }
+            None => send_datagrams(out, config, stats, &datagrams, &[peer]).await,
+        }
         stats.nack_resent.fetch_add(1, Ordering::Relaxed);
     }
     stats.nack_refused.fetch_add(refused, Ordering::Relaxed);
@@ -3439,6 +3488,7 @@ async fn admit(
                 stream_id,
                 first_part,
                 Some(bytes),
+                None,
             )
             .await;
         }
@@ -3483,6 +3533,19 @@ async fn send_object(
     object: &PartObject,
     targets: &[(SocketAddr, RepairPolicy)],
 ) {
+    send_object_paced(out, config, stats, object, targets, None).await;
+}
+
+/// [`send_object`], a large part's datagrams spread over `pace` (rm/smooth:
+/// a client's backlog).
+async fn send_object_paced(
+    out: ClientOut<'_>,
+    config: EdgeUdpConfig,
+    stats: &EdgeUdpStats,
+    object: &PartObject,
+    targets: &[(SocketAddr, RepairPolicy)],
+    pace: Option<Duration>,
+) {
     let mut groups: HashMap<RepairPolicy, Vec<SocketAddr>> = HashMap::new();
     for (peer, repair) in targets {
         groups.entry(*repair).or_default().push(*peer);
@@ -3496,8 +3559,63 @@ async fn send_object(
                 return;
             }
         };
-        send_datagrams(out, config, stats, &datagrams, &peers).await;
+        match pace.filter(|_| datagrams.len() > CATCHUP_MIN_DATAGRAMS) {
+            Some(pace) => send_datagrams_paced(out, config, stats, &datagrams, &peers, pace).await,
+            None => send_datagrams(out, config, stats, &datagrams, &peers).await,
+        }
     }
+}
+
+/// rm/smooth: the datagrams of a large part each of `peers` is behind on,
+/// spread evenly over `pace` in 1 ms slices (the stream's sender task waits
+/// between them; nothing else does): smooth by construction, no qdisc.
+async fn send_datagrams_paced(
+    out: ClientOut<'_>,
+    config: EdgeUdpConfig,
+    stats: &EdgeUdpStats,
+    datagrams: &[Vec<u8>],
+    peers: &[SocketAddr],
+    pace: Duration,
+) {
+    let slices = usize::try_from(pace.as_millis()).unwrap_or(1).clamp(1, datagrams.len());
+    let per_slice = datagrams.len().div_ceil(slices);
+    let started = tokio::time::Instant::now();
+    for (index, chunk) in datagrams.chunks(per_slice).enumerate() {
+        if index > 0 {
+            tokio::time::sleep_until(started + pace.mul_f64(index as f64 / slices as f64)).await;
+        }
+        send_datagrams(out, config, stats, chunk, peers).await;
+    }
+    let bytes: usize = datagrams.iter().map(Vec::len).sum();
+    stats.catchup_parts.fetch_add(1, Ordering::Relaxed);
+    stats
+        .catchup_bytes
+        .fetch_add((bytes * peers.len()) as u64, Ordering::Relaxed);
+}
+
+/// rm/smooth: how long a large part `duration` long takes towards a client
+/// that is behind on it: its share of the catch-up rate (the rest of it
+/// when the fast lane carries the client's live parts). `None`: at once.
+fn catchup_pace(config: EdgeUdpConfig, duration: Option<Duration>, live_here: bool) -> Option<Duration> {
+    let rate = config.catchup_rate_permille;
+    let duration = duration?;
+    if rate == 0 {
+        return None;
+    }
+    // Live parts come by the fast lane: the backlog has the rest of the
+    // rate; without it they come here, after the backlog, within the rate.
+    let share = if live_here { rate } else { rate.saturating_sub(1_000).max(250) };
+    Some(duration.mul_f64(1_000.0 / f64::from(share)).min(Duration::from_millis(500)))
+}
+
+/// rm/smooth: a part's duration, from its and the next part's publication
+/// (or arrival) times at this edge, 1 ms to 500 ms; `None` unknown.
+async fn part_duration(router: &AppRouter, stream_id: u64, part: u64) -> Option<Duration> {
+    let this = router.cache.part_times_unix_us(stream_id, part).await?;
+    let next = router.cache.part_times_unix_us(stream_id, part + 1).await?;
+    let at = |times: &crate::PartTimes| times.published_unix_us.unwrap_or(times.available_unix_us);
+    let micros = at(&next).checked_sub(at(&this))?;
+    (1_000..=500_000).contains(&micros).then(|| Duration::from_micros(micros))
 }
 
 /// Send the datagrams of one encoded object to each of `peers`.
@@ -3641,6 +3759,9 @@ struct Due {
     /// Those that the fast lane carried the part to: they need only its
     /// init segment.
     on_fast_lane: Targets,
+    /// rm/smooth: some target of the part here has no fast lane (its live
+    /// parts come by this lane too, after its backlog).
+    any_without_fast: bool,
 }
 
 /// The subscribers due for `part`, after the part has been taken for them.
@@ -3675,6 +3796,7 @@ fn take_due(table: &Table, stream_id: u64, part: u64, gap: bool) -> Due {
             due.on_fast_lane.push((*peer, subscriber.repair));
             continue;
         }
+        due.any_without_fast |= subscriber.fast.is_none();
         if !cut || gap {
             match subscriber.compact {
                 // B rule 10: the first part that the edge sends a subscriber
@@ -3884,6 +4006,7 @@ pub(crate) fn window_repair_now(
 /// went to any (a part that the fast lane carried to every subscriber
 /// needs no more here, its window repair included).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn deliver(
     out: ClientOut<'_>,
     store: &CompactStore,
@@ -3894,11 +4017,13 @@ async fn deliver(
     stream_id: u64,
     part: u64,
     bytes: Option<Bytes>,
+    catchup: Option<Duration>,
 ) -> bool {
     let Due {
         blocks: mut targets,
         compact: compact_targets,
         on_fast_lane,
+        any_without_fast,
     } = take_due(table, stream_id, part, bytes.is_none());
     if bytes.is_some() && !on_fast_lane.is_empty() {
         // The fast lane carries parts, never the init segment: it goes on
@@ -3974,7 +4099,9 @@ async fn deliver(
         }
     }
     if !targets.is_empty() {
-        send_object(out, config, stats, &object, &targets).await;
+        // rm/smooth: a part its clients are behind on, paced.
+        let pace = catchup_pace(config, catchup, any_without_fast).filter(|_| is_part);
+        send_object_paced(out, config, stats, &object, &targets, pace).await;
         if is_part {
             out.journal_sent(stream_id, part, targets.first().map(|t| t.0));
         }
@@ -4001,6 +4128,8 @@ async fn run_stream_sender(
         hinted: HashMap::new(),
     };
     let mut last_sent = Instant::now();
+    // rm/smooth: when the backlog being sent paced began.
+    let mut house_catchup: Option<Instant> = None;
     // The stream's session and head as the sender last saw them.
     let mut seen: Option<(u64, u64)> = None;
     loop {
@@ -4228,6 +4357,16 @@ async fn run_stream_sender(
                     }
                 }
             };
+            // rm/smooth: a part the clients are behind on goes at the
+            // catch-up rate (by its duration), not at line rate.
+            let catchup = if bytes.is_some() && config.catchup_rate_permille > 0 {
+                part_duration(&router, stream_id, part).await
+            } else {
+                None
+            };
+            if catchup.is_some() {
+                house_catchup.get_or_insert_with(Instant::now);
+            }
             let sent = deliver(
                 out,
                 sockets.compact(),
@@ -4238,6 +4377,7 @@ async fn run_stream_sender(
                 stream_id,
                 part,
                 bytes,
+                catchup,
             )
             .await;
             // A part that the fast lane carried to every subscriber had its
@@ -4302,6 +4442,12 @@ async fn run_stream_sender(
         };
         match waited {
             Ok(Ok(Some((bytes, _)))) => {
+                // rm/smooth: the backlog cleared (the newest part now).
+                if let Some(since) = house_catchup.take() {
+                    let ms = since.elapsed().as_millis() as u64;
+                    stats.catchup_clear_last_ms.store(ms, Ordering::Relaxed);
+                    stats.catchup_clear_max_ms.fetch_max(ms, Ordering::Relaxed);
+                }
                 let sent = deliver(
                     out,
                     sockets.compact(),
@@ -4312,6 +4458,7 @@ async fn run_stream_sender(
                     stream_id,
                     part,
                     Some(bytes),
+                    None,
                 )
                 .await;
                 if sent {
@@ -7349,6 +7496,24 @@ mod tests {
 
     /// B rule 10: the first part that the edge sends a compact subscriber
     /// is in the long form whatever its plan, the later ones as it asked.
+    /// rm/smooth: a client's backlog goes at the catch-up rate: with its
+    /// live parts on the fast lane at the rest of 2 x (one part's duration
+    /// a part), without at all of it (half a duration); off at 0.
+    #[test]
+    fn a_backlog_part_takes_its_share_of_the_catch_up_rate() {
+        let mut config = EdgeUdpConfig::with_defaults(1_200, 16);
+        config.catchup_rate_permille = 2_000;
+        let part = Duration::from_micros(41_667);
+        assert_eq!(catchup_pace(config, Some(part), false), Some(part));
+        assert_eq!(catchup_pace(config, Some(part), true), Some(part.mul_f64(0.5)));
+        assert_eq!(catchup_pace(config, None, true), None);
+        config.catchup_rate_permille = 0;
+        assert_eq!(catchup_pace(config, Some(part), true), None);
+        // 1.5 x with the fast lane: the backlog at half the stream's rate.
+        config.catchup_rate_permille = 1_500;
+        assert_eq!(catchup_pace(config, Some(part), false), Some(part.mul_f64(2.0)));
+    }
+
     #[test]
     fn the_first_part_of_a_subscription_is_in_the_long_form() {
         let start = Instant::now();
