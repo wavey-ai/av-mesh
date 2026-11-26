@@ -611,10 +611,10 @@ impl Case {
     }
 
     /// The run's length in seconds, and the dips of egress A and B.
-    fn plan(self) -> (u64, Vec<Dip>, Vec<Dip>) {
+    fn plan(self, shift_ms: u64) -> (u64, Vec<Dip>, Vec<Dip>) {
         let dip = |from_s: u64, ms: u64, share: f64| Dip {
-            from_ms: from_s * 1_000,
-            to_ms: from_s * 1_000 + ms,
+            from_ms: from_s * 1_000 + shift_ms,
+            to_ms: from_s * 1_000 + shift_ms + ms,
             share,
         };
         // (A dip from 0 starts before the source: the egress was cut
@@ -755,7 +755,13 @@ fn lease_at(ip: Ipv4Addr, ports: [u16; 2], primary: &[Ipv4Addr], warm_mb: usize)
 /// One run of `case`, with the late rule (and the lease children's deep
 /// warm ring) on or off.
 pub(super) fn run_case(case: Case, late_rule: bool, scale: usize, repair_pct: u32) -> Run {
-    let (seconds, dips_a, dips_b) = case.plan();
+    run_case_shifted(case, late_rule, scale, repair_pct, 0)
+}
+
+/// [`run_case`] with every dip `shift_ms` later (within a part's 41.7 ms:
+/// where in a part's interval the dip, and so the switch, falls).
+pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair_pct: u32, shift_ms: u64) -> Run {
+    let (seconds, dips_a, dips_b) = case.plan(shift_ms);
     let names = ["lp-f1a", "lp-f1b", "lp-ra", "lp-rb", "lp-edge", "lp-viewer"];
     let runtimes: Vec<tokio::runtime::Runtime> = names.iter().map(|name| runtime(name)).collect();
     let [rt_f1a, rt_f1b, rt_ra, rt_rb, rt_edge, rt_viewer] = &runtimes[..] else {
@@ -980,6 +986,26 @@ pub(super) fn run_case(case: Case, late_rule: bool, scale: usize, repair_pct: u3
         }
         by_seq
     };
+    // LP_HOPS: every hop event of the edge and the viewer for the parts
+    // the viewer lacks (stage, ms from the run's start, peer, n).
+    if std::env::var_os("LP_HOPS").is_some() {
+        for (name, cache) in [("edge", &edge.cache), ("viewer", &viewer.cache), ("rb", &rb.cache), ("ra", &ra.cache)] {
+            if let Some(journal) = cache.hops() {
+                for event in journal.events(hop_journal::HopQuery { since_us: None, stream: Some(STREAM) }) {
+                    if (194..=199).contains(&event.seq) {
+                        eprintln!(
+                            "hop {name} part {} {:?} at {:.1} ms peer {:?} n {:?}",
+                            event.seq,
+                            event.stage,
+                            (event.t_us as f64 - start_us as f64) / 1e3,
+                            event.peer,
+                            event.n
+                        );
+                    }
+                }
+            }
+        }
+    }
     let at_viewer = decoded(&viewer.cache);
     let at_edge = decoded(&edge.cache);
     let lookup = |map: &HashMap<u64, Vec<u64>>, (part, first): (&Part, u64)| {
@@ -1121,8 +1147,8 @@ impl Run {
             .iter()
             .map(|(at, s)| {
                 format!(
-                    "t={:.0} ticks {} trail {:.0} | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} | trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms",
-                    ms(*at), s.measured_ticks, s.trail_us as f64 / 1e3, s.late_detected, s.promoted, s.caught_up, s.demoted, s.reverted, s.held_off, s.both_late, s.restored,
+                    "t={:.0} ticks {}/{} trail {:.0} other late {:.0} (max {:.0}) | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} | trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms",
+                    ms(*at), s.continuous_ticks, s.measured_ticks, s.trail_us as f64 / 1e3, s.other_late_us as f64 / 1e3, s.max_other_late_us as f64 / 1e3, s.late_detected, s.promoted, s.caught_up, s.demoted, s.reverted, s.held_off, s.both_late, s.restored,
                     ms(s.last_trail_began_us), ms(s.last_detected_us), ms(s.last_first_source_us), ms(s.last_caught_up_us),
                     s.last_trail_at_detection_us as f64 / 1e3
                 )
@@ -1263,13 +1289,46 @@ fn late_primary_chain_bench() {
     }
 }
 
+/// (a), swept: the dip's start moved across a part's interval in 5 ms
+/// steps (0..40 ms), so that the beacon, the promotion, the replay and the
+/// demotion fall at every phase of a part. Every step: none missing, none
+/// more than 250 ms late, one switch. LP_SCALE (6: 41 Mbit/s; 1: 251).
+#[test]
+#[ignore = "nine runs of 20 s: run it alone, in release"]
+fn a_switch_loses_no_part_wherever_in_a_part_the_dip_starts() {
+    let scale: usize = std::env::var("LP_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let mut failures = Vec::new();
+    for shift_ms in (0..=40).step_by(5) {
+        let run = run_case_shifted(Case::Dip50, true, scale, 5, shift_ms);
+        let score = run.score();
+        let last = run.late.last().map(|(_, s)| *s).unwrap_or_default();
+        eprintln!(
+            "shift {shift_ms} ms: whole {}/{}, worst {:.0} ms, gap {:.0} ms, promoted {} caught up {} replay from {}",
+            score.measured - score.missing.len(),
+            score.measured,
+            score.worst_late_ms,
+            score.worst_gap_ms,
+            last.promoted,
+            last.caught_up,
+            last.last_replay_from,
+        );
+        if !score.missing.is_empty() || score.worst_late_ms > 150.0 || score.worst_gap_ms > 500.0 || last.promoted != 1 {
+            failures.push((shift_ms, score.missing.clone(), score.worst_late_ms));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 /// (a) in the suite, at a sixth of the rate (41 Mbit/s): chain A's
 /// first-hop egress at 50 % for 6 s. The edge leaves its late primary: no
 /// part at the viewer more than 250 ms late against its median, no gap
-/// over 500 ms, none missing; one switch, made before the break.
+/// over 500 ms, none missing, none more than 150 ms late (the target); one
+/// switch, made before the break.
 #[test]
 fn a_late_first_hop_is_left_for_the_secondary_chain_without_a_late_part() {
-    let run = run_case(Case::Dip50, true, 6, 5);
+    // LP_SCALE=1: the same at 251 Mbit/s (alone, in release).
+    let scale: usize = std::env::var("LP_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let run = run_case(Case::Dip50, true, scale, 5);
     let score = run.score();
     let last = run.late.last().map(|(_, s)| *s).unwrap_or_default();
     eprintln!("{}", run.row());
@@ -1277,7 +1336,7 @@ fn a_late_first_hop_is_left_for_the_secondary_chain_without_a_late_part() {
         eprintln!("    {line}");
     }
     assert!(score.missing.is_empty(), "missing {:?}", score.missing);
-    assert!(score.worst_late_ms <= 250.0, "worst part {:.0} ms late", score.worst_late_ms);
+    assert!(score.worst_late_ms <= 150.0, "worst part {:.0} ms late", score.worst_late_ms);
     assert!(score.worst_gap_ms <= 500.0, "gap {:.0} ms", score.worst_gap_ms);
     assert_eq!((last.promoted, last.caught_up, last.reverted), (1, 1, 0), "{last:?}");
     assert_eq!(run.lease[0].primary_demotions, 1, "Ra demoted to repair");

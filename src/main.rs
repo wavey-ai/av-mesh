@@ -2063,13 +2063,21 @@ struct Args {
     #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
     late_primary_forwarders: bool,
 
-    #[arg(long, default_value_t = 80)]
+    /// The lateness measure (each parent's newest source part against how
+    /// early parts come when nothing is late; the other parent's from its
+    /// head beacon): the full parent later than the other by more than
+    /// this, for --late-primary-sustain-ms, while the other moved on
+    /// --late-primary-min-parts parts in 250 ms and is not late itself
+    /// (more than half this). cmpd9's two chains differ by p99 22 ms per
+    /// part. Without beacons the part measure decides, at 80 ms for 150 ms
+    /// and 3 parts.
+    #[arg(long, default_value_t = 40)]
     late_primary_trail_ms: u64,
 
-    #[arg(long, default_value_t = 150)]
+    #[arg(long, default_value_t = 75)]
     late_primary_sustain_ms: u64,
 
-    #[arg(long, default_value_t = 3)]
+    #[arg(long, default_value_t = 2)]
     late_primary_min_parts: u64,
 
     #[arg(long, default_value_t = 1_000)]
@@ -6810,6 +6818,28 @@ impl WarmSourceReplayBuffer {
         self.take_live(now_us.max(oldest_expiry_us.saturating_sub(1)))
     }
 
+    /// [`Self::take_live`] of the live datagrams that `keep` (given each
+    /// one's expiry and bytes) keeps; the others count as expired.
+    fn take_live_kept(
+        &mut self,
+        now_us: u64,
+        keep: impl Fn(u64, &[u8]) -> bool,
+    ) -> WarmSourceReplayBatch {
+        let mut batch = WarmSourceReplayBatch::default();
+        for datagram in self.datagrams.drain(..) {
+            if datagram.expires_at_us <= now_us || !keep(datagram.expires_at_us, &datagram.wire) {
+                batch.expired_datagrams = batch.expired_datagrams.saturating_add(1);
+                batch.expired_bytes = batch.expired_bytes.saturating_add(datagram.wire.len());
+            } else {
+                batch.bytes = batch.bytes.saturating_add(datagram.wire.len());
+                batch.datagrams.push(datagram.wire);
+            }
+        }
+        self.object_order.clear();
+        self.bytes = 0;
+        batch
+    }
+
     /// Drop the expired datagrams at the front. One that expires behind a
     /// live one waits for it to leave (or for a replay, which skips it).
     fn remove_expired(&mut self, now_us: u64, mutation: &mut WarmSourceBufferMutation) {
@@ -8047,6 +8077,11 @@ struct LateControl {
     /// The parents' head beacons (RLHB, their answer to each command): by
     /// (parent address, stream), the newest source part and when heard.
     adverts: Vec<(std::net::IpAddr, fast_plane::parent_feeds::SourceHead, u64)>,
+    /// The node's cache (set when the class threads run).
+    cache: Option<Arc<LiveTsCache>>,
+    /// When a command last left for each parent (primary, secondary):
+    /// what a beacon's ages count back from.
+    last_sent_us: [u64; 2],
     switch: Option<late_primary::LateSwitch>,
     ips: Option<[std::net::IpAddr; 2]>,
     feeds: Option<Arc<fast_plane::parent_feeds::ParentFeeds>>,
@@ -8118,6 +8153,8 @@ impl RelayFailoverController {
                 silence_window_us: None,
                 secondary_first_seen: None,
                 adverts: Vec::new(),
+                cache: None,
+                last_sent_us: [0; 2],
                 switch: late,
                 ips: late_ips,
                 feeds: None,
@@ -8203,6 +8240,59 @@ impl RelayFailoverController {
         self.late.feeds = Some(feeds);
     }
 
+    /// The node's cache: which parts it holds whole (rm/latepromote).
+    fn set_cache(&mut self, cache: Arc<LiveTsCache>) {
+        self.late.cache = Some(cache);
+    }
+
+    /// Tell `target` (the parent about to send in full) the oldest part
+    /// of each stream this node lacks, so that its replay starts there
+    /// (`ReplayFrom`): for each stream the parent `from` sent sources of,
+    /// the oldest part not held whole here among the 32 up to `from`'s
+    /// newest source part (from that part on whatever the window says).
+    /// A part that the old parent had begun when the switch was decided
+    /// is never left out of the replay by a heartbeat-old lag.
+    async fn send_replay_from(&mut self, from: late_primary::Parent, target: SocketAddr) {
+        let (Some(feeds), Some(ips), Some(cache)) =
+            (self.late.feeds.clone(), self.late.ips, self.late.cache.clone())
+        else {
+            return;
+        };
+        let mut pairs = Vec::new();
+        feeds.pair_heads(ips, &mut pairs);
+        let now_us = now_unix_us();
+        for pair in pairs {
+            let head = pair.heads[from.index()];
+            let Some(stream_id) = pair.stream_id else {
+                continue;
+            };
+            if !head.has_source_head || now_us.saturating_sub(head.last_source_us) > 2_000_000 {
+                continue;
+            }
+            let mut oldest = head.source_head.saturating_add(1);
+            for part in head.source_head.saturating_sub(32)..=head.source_head {
+                if cache
+                    .chunk_cache
+                    .get_for_stream_id(stream_id, part as usize)
+                    .await
+                    .is_none()
+                {
+                    oldest = part;
+                    break;
+                }
+            }
+            let message = fast_plane::lease::ReplayFrom {
+                generation: self.generation.get(),
+                subscription_id: self.subscription_id.get(),
+                stream_id,
+                epoch: head.source_epoch,
+                object: oldest,
+            };
+            let _ = self.socket.send_to(&message.encode(), target).await;
+            self.snapshot.late.last_replay_from = oldest;
+        }
+    }
+
     /// rm/latepromote: run the late-primary rule; `true` when it holds the
     /// parents now (a switch made or under way), and has sent the commands.
     async fn late_tick(&mut self, now: Instant) -> bool {
@@ -8217,12 +8307,20 @@ impl RelayFailoverController {
         // The parents' head beacons, answers to the commands sent.
         let mut buffer = [0_u8; 2_048];
         while let Ok((len, peer)) = self.socket.try_recv_from(&mut buffer) {
-            let Some(beacon) = fast_plane::lease::HeadBeacon::decode(&buffer[..len]) else {
+            let Some(side) = ips.iter().position(|ip| *ip == peer.ip()) else {
+                continue;
+            };
+            // Dated against when the command it answers left (a VLAN round
+            // trip later), not when this tick read it.
+            let sent_us = match late.last_sent_us[side] {
+                0 => now_us,
+                sent => sent,
+            };
+            let Some(beacon) = fast_plane::lease::HeadBeacon::decode(&buffer[..len], sent_us) else {
                 continue;
             };
             if beacon.generation != self.generation.get()
                 || beacon.subscription_id != self.subscription_id.get()
-                || !ips.contains(&peer.ip())
             {
                 continue;
             }
@@ -8244,6 +8342,7 @@ impl RelayFailoverController {
                         feed.advert_object = head.object;
                         feed.advert_deadline_us = head.deadline_us;
                         feed.advert_at_us = *at_us;
+                        feed.advert_rx_us = head.rx_us;
                     }
                 }
             }
@@ -8254,7 +8353,9 @@ impl RelayFailoverController {
         let window = switch.take_window();
         let snapshot = switch.snapshot();
         let was_engaged = std::mem::replace(&mut late.engaged, engaged);
+        let replay_from = self.snapshot.late.last_replay_from;
         self.snapshot.late = snapshot;
+        self.snapshot.late.last_replay_from = replay_from;
         if engaged || was_engaged {
             let mode = if desired.secondary_full {
                 FailoverForwardMode::SourceAndRepair
@@ -8285,6 +8386,7 @@ impl RelayFailoverController {
                 late_primary::Parent::Secondary => Some(self.target),
             };
             if let Some(target) = target {
+                self.send_replay_from(parent.other(), target).await;
                 send_replay_window(&self.socket, target, self.generation, self.subscription_id, window_us)
                     .await;
             }
@@ -8319,7 +8421,10 @@ impl RelayFailoverController {
             demoted: desired.primary_demoted,
         };
         match self.socket.send_to(&demotion.encode(), target).await {
-            Ok(_) => self.snapshot.commands_sent = self.snapshot.commands_sent.saturating_add(1),
+            Ok(_) => {
+                self.late.last_sent_us[0] = now_unix_us();
+                self.snapshot.commands_sent = self.snapshot.commands_sent.saturating_add(1);
+            }
             Err(_) => {
                 self.snapshot.command_send_errors = self.snapshot.command_send_errors.saturating_add(1);
             }
@@ -8378,6 +8483,7 @@ impl RelayFailoverController {
         }
         self.refresh_ages(now);
         if let Some(window_us) = self.late.silence_window_us.take() {
+            self.send_replay_from(late_primary::Parent::Primary, self.target).await;
             send_replay_window(&self.socket, self.target, self.generation, self.subscription_id, window_us)
                 .await;
         }
@@ -8535,6 +8641,7 @@ impl RelayFailoverController {
         };
         match self.socket.send_to(&command.encode(), self.target).await {
             Ok(sent) if sent == FAILOVER_CONTROL_WIRE_LEN => {
+                self.late.last_sent_us[1] = issued_at;
                 self.snapshot.commands_sent = self.snapshot.commands_sent.saturating_add(1);
             }
             Ok(_) | Err(_) => {

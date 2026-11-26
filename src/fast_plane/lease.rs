@@ -781,6 +781,20 @@ impl LeaseChildren {
     /// only (rm/latepromote: the child said how far back it lacks parts,
     /// `ReplayWindow`); `None`: all that are live.
     pub fn take_warm_within(&self, child: &LeaseChild, window_us: Option<u64>) -> Vec<Vec<u8>> {
+        self.take_warm_from(child, window_us, &[])
+    }
+
+    /// [`Self::take_warm_within`], and of a stream that `from` names, every
+    /// part from the one it names on, whenever it came (rm/latepromote:
+    /// the child said which is the oldest part it lacks; a window in
+    /// receipt time, from a lag read off a heartbeat-old beacon, could
+    /// start one part late and lose that part).
+    pub fn take_warm_from(
+        &self,
+        child: &LeaseChild,
+        window_us: Option<u64>,
+        from: &[ReplayFrom],
+    ) -> Vec<Vec<u8>> {
         // An empty ring takes its place at once (no allocation before the
         // replay, rm/latepromote: a 12 MiB ring's faults cost tens of ms
         // on the critical path); the child is full now, so the video
@@ -795,12 +809,28 @@ impl LeaseChildren {
         );
         let now_us = now_unix_us();
         // Received at expiry minus the hold.
-        let batch = match window_us {
-            Some(window) => taken.take_live_since(
-                now_us,
-                now_us.saturating_sub(window).saturating_add(self.config.warm_hold_us),
-            ),
-            None => taken.take_live(now_us),
+        let oldest_expiry_us = window_us
+            .map(|window| now_us.saturating_sub(window).saturating_add(self.config.warm_hold_us));
+        let batch = if from.is_empty() {
+            match oldest_expiry_us {
+                Some(oldest) => taken.take_live_since(now_us, oldest),
+                None => taken.take_live(now_us),
+            }
+        } else {
+            taken.take_live_kept(now_us, |expires_at_us, wire| {
+                let in_window = oldest_expiry_us.is_none_or(|oldest| expires_at_us >= oldest);
+                let Ok(view) = super::view::RlsView::parse(wire, relay_session::RelayLimits::default()) else {
+                    return true;
+                };
+                match from
+                    .iter()
+                    .find(|from| Some(from.stream_id) == view.stream_id())
+                {
+                    // Another session than the one named: kept.
+                    Some(from) => view.epoch != from.epoch || view.object >= from.object,
+                    None => in_window,
+                }
+            })
         };
         self.stats
             .warm_dropped
@@ -959,8 +989,10 @@ impl ReplayWindow {
 /// repair: when the first chain is late, the repair is too, and the child
 /// cannot see that its secondary holds the stream on time (int8 lab,
 /// 26 Nov: no trail measured). `RLHB`: magic, the count, three zero
-/// bytes, generation, subscription, then per stream its id, epoch, part
-/// and that part's deadline (big-endian u64 each).
+/// bytes, generation, subscription, then per stream its id, epoch, part,
+/// that part's deadline and how long ago its first source came here
+/// (big-endian u64 each): the child dates it against when its command
+/// left, so the beacon's own age (up to a heartbeat) does not count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadBeacon {
     pub generation: u64,
@@ -972,29 +1004,36 @@ pub const BEACON_MAGIC: [u8; 4] = *b"RLHB";
 /// Streams a beacon names at most (1,048 bytes).
 pub const BEACON_MAX_STREAMS: usize = 32;
 
+/// Bytes of one stream in a beacon: id, epoch, part, deadline, age.
+const BEACON_ENTRY: usize = 40;
+
 impl HeadBeacon {
-    pub fn encode(&self) -> Vec<u8> {
+    /// The wire, each part's arrival given as its age at `now_us`.
+    pub fn encode(&self, now_us: u64) -> Vec<u8> {
         let heads = &self.heads[..self.heads.len().min(BEACON_MAX_STREAMS)];
-        let mut wire = Vec::with_capacity(24 + 32 * heads.len());
+        let mut wire = Vec::with_capacity(24 + BEACON_ENTRY * heads.len());
         wire.extend_from_slice(&BEACON_MAGIC);
         wire.push(heads.len() as u8);
         wire.extend_from_slice(&[0; 3]);
         wire.extend_from_slice(&self.generation.to_be_bytes());
         wire.extend_from_slice(&self.subscription_id.to_be_bytes());
         for head in heads {
-            for value in [head.stream_id, head.epoch, head.object, head.deadline_us] {
+            let age = now_us.saturating_sub(head.rx_us);
+            for value in [head.stream_id, head.epoch, head.object, head.deadline_us, age] {
                 wire.extend_from_slice(&value.to_be_bytes());
             }
         }
         wire
     }
 
-    pub fn decode(wire: &[u8]) -> Option<Self> {
+    /// The beacon, each part's `rx_us` its age back from `sent_us` (when
+    /// the command it answers left, on this node's clock).
+    pub fn decode(wire: &[u8], sent_us: u64) -> Option<Self> {
         if wire.len() < 24 || wire[..4] != BEACON_MAGIC || wire[5..8] != [0; 3] {
             return None;
         }
         let count = usize::from(wire[4]);
-        if count > BEACON_MAX_STREAMS || wire.len() != 24 + 32 * count {
+        if count > BEACON_MAX_STREAMS || wire.len() != 24 + BEACON_ENTRY * count {
             return None;
         }
         let read = |at: usize| u64::from_be_bytes(wire[at..at + 8].try_into().unwrap_or_default());
@@ -1003,15 +1042,63 @@ impl HeadBeacon {
             subscription_id: read(16),
             heads: (0..count)
                 .map(|index| {
-                    let at = 24 + 32 * index;
+                    let at = 24 + BEACON_ENTRY * index;
                     super::parent_feeds::SourceHead {
                         stream_id: read(at),
                         epoch: read(at + 8),
                         object: read(at + 16),
                         deadline_us: read(at + 24),
+                        rx_us: sent_us.saturating_sub(read(at + 32)),
                     }
                 })
                 .collect(),
+        })
+    }
+}
+
+/// rm/latepromote: the oldest part of a stream a child lacks, sent to
+/// the parent it is about to make full just before the command: the
+/// replay sends every part from it on (`RLRF`, 48 bytes: magic, four zero
+/// bytes, generation, subscription, stream, epoch, part; big-endian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayFrom {
+    pub generation: u64,
+    pub subscription_id: u64,
+    pub stream_id: u64,
+    pub epoch: u64,
+    pub object: u64,
+}
+
+pub const REPLAY_FROM_MAGIC: [u8; 4] = *b"RLRF";
+pub const REPLAY_FROM_WIRE_LEN: usize = 48;
+
+impl ReplayFrom {
+    pub fn encode(self) -> [u8; REPLAY_FROM_WIRE_LEN] {
+        let mut wire = [0_u8; REPLAY_FROM_WIRE_LEN];
+        wire[..4].copy_from_slice(&REPLAY_FROM_MAGIC);
+        for (at, value) in [
+            (8, self.generation),
+            (16, self.subscription_id),
+            (24, self.stream_id),
+            (32, self.epoch),
+            (40, self.object),
+        ] {
+            wire[at..at + 8].copy_from_slice(&value.to_be_bytes());
+        }
+        wire
+    }
+
+    pub fn decode(wire: &[u8]) -> Option<Self> {
+        if wire.len() != REPLAY_FROM_WIRE_LEN || wire[..4] != REPLAY_FROM_MAGIC || wire[4..8] != [0; 4] {
+            return None;
+        }
+        let read = |at: usize| u64::from_be_bytes(wire[at..at + 8].try_into().unwrap_or_default());
+        Some(Self {
+            generation: read(8),
+            subscription_id: read(16),
+            stream_id: read(24),
+            epoch: read(32),
+            object: read(40),
         })
     }
 }

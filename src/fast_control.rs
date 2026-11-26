@@ -139,7 +139,18 @@ pub(crate) async fn replay_warm_within(
     child: &LeaseChild,
     window_us: Option<u64>,
 ) -> usize {
-    let datagrams = lease.take_warm_within(child, window_us);
+    replay_warm_from(lease, child, window_us, &[]).await
+}
+
+/// [`replay_warm_within`], and of each stream `from` names every part from
+/// the one it names on.
+pub(crate) async fn replay_warm_from(
+    lease: &LeaseChildren,
+    child: &LeaseChild,
+    window_us: Option<u64>,
+    from: &[crate::fast_plane::lease::ReplayFrom],
+) -> usize {
+    let datagrams = lease.take_warm_from(child, window_us, from);
     let target = child.targets[TrafficClass::Video.index()];
     let fd = lease.fd(TrafficClass::Video);
     let mut sent = 0;
@@ -214,6 +225,17 @@ pub(crate) async fn run_lease_failover_listener(
     let mut demotions: HashMap<IpAddr, (u64, bool, Option<Instant>)> = HashMap::new();
     // By child: the replay window it sent last, and when (kept a second).
     let mut windows: HashMap<IpAddr, (u64, Instant)> = HashMap::new();
+    // By child: the oldest part of each stream it lacks, and when it said
+    // so (kept a second).
+    let mut froms: HashMap<IpAddr, (Vec<crate::fast_plane::lease::ReplayFrom>, Instant)> =
+        HashMap::new();
+    let from_of = |froms: &mut HashMap<IpAddr, (Vec<crate::fast_plane::lease::ReplayFrom>, Instant)>, ip: IpAddr| {
+        froms
+            .remove(&ip)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(1))
+            .map(|(from, _)| from)
+            .unwrap_or_default()
+    };
     let mut beacon_heads = Vec::new();
     let window_of = |windows: &mut HashMap<IpAddr, (u64, Instant)>, ip: IpAddr| {
         windows
@@ -245,9 +267,10 @@ pub(crate) async fn run_lease_failover_listener(
                     }
                 }
                 for ip in lapsed {
-                    restore_primary(&lease, ip, None).await;
+                    restore_primary(&lease, ip, None, &[]).await;
                 }
                 windows.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1));
+                froms.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1));
                 demotions.retain(|ip, _| lease.primary_child(*ip).is_some());
             }
             received = socket.recv_from(&mut buffer) => {
@@ -255,6 +278,20 @@ pub(crate) async fn run_lease_failover_listener(
                     lease.stats.commands_rejected.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
+                if let Some(from) = crate::fast_plane::lease::ReplayFrom::decode(&buffer[..len]) {
+                    if from.generation == generation.get() && from.subscription_id == subscription_id.get() {
+                        let entry = froms.entry(peer.ip()).or_insert_with(|| (Vec::new(), Instant::now()));
+                        if entry.1.elapsed() >= Duration::from_secs(1) {
+                            entry.0.clear();
+                        }
+                        entry.0.retain(|known| known.stream_id != from.stream_id);
+                        entry.0.push(from);
+                        entry.1 = Instant::now();
+                    } else {
+                        lease.stats.demotions_rejected.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
                 if let Some(window) = crate::fast_plane::lease::ReplayWindow::decode(&buffer[..len]) {
                     if window.generation == generation.get()
                         && window.subscription_id == subscription_id.get()
@@ -286,7 +323,8 @@ pub(crate) async fn run_lease_failover_listener(
                         let _ = lease.apply_demotion(ip, true);
                     } else {
                         let window = window_of(&mut windows, ip);
-                        restore_primary(&lease, ip, window).await;
+                        let from = from_of(&mut froms, ip);
+                        restore_primary(&lease, ip, window, &from).await;
                     }
                     continue;
                 }
@@ -320,8 +358,9 @@ pub(crate) async fn run_lease_failover_listener(
                 transitions.insert(ip, (command.transition_id, command.mode, deadline));
                 if promoted_now {
                     let window = window_of(&mut windows, ip);
+                    let from = from_of(&mut froms, ip);
                     if let Some(child) = lease.child(ip) {
-                        let replayed = replay_warm_within(&lease, &child, window).await;
+                        let replayed = replay_warm_from(&lease, &child, window, &from).await;
                         debug!(child = %ip, replayed, "replayed a promoted lease child's warm sources");
                     }
                 }
@@ -352,7 +391,7 @@ async fn send_head_beacon(
         subscription_id: subscription_id.get(),
         heads: std::mem::take(heads),
     };
-    if socket.send_to(&beacon.encode(), peer).await.is_ok() {
+    if socket.send_to(&beacon.encode(crate::now_unix_us()), peer).await.is_ok() {
         lease.stats.beacons.fetch_add(1, Ordering::Relaxed);
     }
     *heads = beacon.heads;
@@ -360,10 +399,15 @@ async fn send_head_beacon(
 
 /// Restore a child's primary entry here after a demotion (RLDP, or its
 /// lease lapsed), and replay what its warm ring kept meanwhile.
-async fn restore_primary(lease: &LeaseChildren, ip: IpAddr, window_us: Option<u64>) {
+async fn restore_primary(
+    lease: &LeaseChildren,
+    ip: IpAddr,
+    window_us: Option<u64>,
+    from: &[crate::fast_plane::lease::ReplayFrom],
+) {
     if lease.apply_demotion(ip, false) == Some(true) {
         if let Some(child) = lease.primary_child(ip) {
-            let replayed = replay_warm_within(lease, &child, window_us).await;
+            let replayed = replay_warm_from(lease, &child, window_us, from).await;
             debug!(child = %ip, replayed, "replayed a restored primary child's warm sources");
         }
     }
@@ -379,6 +423,7 @@ pub(crate) async fn run_failover_controller(
 ) {
     // rm/latepromote: the late-primary rule reads the parents' heads here.
     controller.set_feeds(feeds);
+    controller.set_cache(Arc::clone(&cache));
     let mut tick = interval(heartbeat);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut seen = [0_u64; 4];
