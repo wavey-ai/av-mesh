@@ -18,6 +18,7 @@ mod lifecycle;
 mod link_telemetry;
 mod node_status;
 mod node_warm;
+mod late_primary;
 mod pull_gate;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -2040,6 +2041,68 @@ struct Args {
 
     #[arg(long, default_value_t = DEFAULT_RELAY_FAILOVER_HEARTBEAT_MS)]
     relay_failover_heartbeat_ms: u64,
+
+    /// rm/latepromote: leave a primary that runs late, not only one that
+    /// goes silent (`late_primary`). On a stream whose secondary sends
+    /// repair only, a primary whose newest part trails the secondary's by
+    /// more than --late-primary-trail-ms for --late-primary-sustain-ms
+    /// (while the secondary moved on --late-primary-min-parts parts) makes
+    /// the failover controller promote the secondary, keep both until the
+    /// secondary has caught up (at most --late-primary-catch-up-ms, else it
+    /// goes back and holds off for --late-primary-revert-hold-ms), then
+    /// demote the primary to repair (RLDP to
+    /// --relay-failover-primary-target). Needs the controller and both
+    /// parents' addresses (--relay-primary-peer, --relay-secondary-peer, at
+    /// different IPs). Edges only unless --late-primary-forwarders.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    late_primary: bool,
+
+    /// Let a node that is not an edge (a regional forwarder) leave a late
+    /// primary too. Off: promoting its other parent makes that parent send
+    /// one more full copy over the long haul, onto an interface that is
+    /// near its limit in the case this is for; an edge's secondary already
+    /// holds the full copy. A forwarder cannot demote its primary (a
+    /// compiled lane), so its switch keeps the primary full and ends
+    /// after --late-primary-hold-ms.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    late_primary_forwarders: bool,
+
+    #[arg(long, default_value_t = 80)]
+    late_primary_trail_ms: u64,
+
+    #[arg(long, default_value_t = 150)]
+    late_primary_sustain_ms: u64,
+
+    #[arg(long, default_value_t = 3)]
+    late_primary_min_parts: u64,
+
+    #[arg(long, default_value_t = 1_000)]
+    late_primary_catch_up_ms: u64,
+
+    /// No switch within this of the last one.
+    #[arg(long, default_value_t = 5_000)]
+    late_primary_hold_ms: u64,
+
+    #[arg(long, default_value_t = 30_000)]
+    late_primary_revert_hold_ms: u64,
+
+    #[arg(long, default_value_t = 4)]
+    late_primary_max_per_minute: u32,
+
+    /// The primary's lease failover listener, where the controller sends
+    /// RLDP. Default: the primary peer's address with the port of the
+    /// controller's target (the deploy binds every forwarder's listener at
+    /// one port).
+    #[arg(long)]
+    relay_failover_primary_target: Option<SocketAddr>,
+
+    /// rm/latepromote: the warm ring of each repair-only lease child, in
+    /// MiB (0: the 3 MB ring of a compiled child). A promotion replays it:
+    /// it must hold the parts that a late primary had not yet delivered
+    /// when the child switched (12 MiB: 390 ms at 247 Mbit/s). Made when
+    /// the child is, and for a primary child when it is demoted.
+    #[arg(long, default_value_t = 12)]
+    relay_lease_warm_mb: usize,
 
     #[arg(long, default_value_t = DEFAULT_RELAY_FAILOVER_LEASE_MS)]
     relay_failover_lease_ms: u64,
@@ -6315,8 +6378,10 @@ async fn start_lease_children(
         },
         args.udp_socket_buffer_bytes,
     )?;
+    lease.set_warm_mb(args.relay_lease_warm_mb);
     info!(
         bind = %lease.local_addr(),
+        warm_mb = args.relay_lease_warm_mb,
         "lease children of the served cache-mesh leases are fed on the fast plane"
     );
     let mut tasks = vec![tokio::spawn(fast_control::run_lease_children(
@@ -6490,9 +6555,6 @@ fn warm_object_id_of_key(key: &media_object::ObjectKey) -> u64 {
 /// The capacity a warm-source buffer is given when first used: a whole RLS1
 /// datagram, so that a reused buffer never grows.
 const WARM_SOURCE_SLOT_BYTES: usize = 1_536;
-/// Buffers a warm-source buffer keeps for its next pushes, at most: one
-/// more than the datagrams it holds.
-const WARM_SOURCE_SPARE_BUFFERS: usize = RELAY_WARM_SOURCE_REPLAY_MAX_DATAGRAMS_PER_CHILD + 1;
 
 #[derive(Debug)]
 struct WarmSourceDatagram {
@@ -6523,6 +6585,41 @@ struct WarmSourceReplayBuffer {
     spare: Vec<Vec<u8>>,
     /// Made with all its room: a push never allocates.
     fixed: bool,
+    /// Bounds other than the defaults (`--relay-lease-warm-mb`): a lease
+    /// child's ring deep enough to fill the gap of a late primary's switch
+    /// (rm/latepromote).
+    limits: Option<WarmLimits>,
+}
+
+/// A warm-source buffer's bounds: datagrams, objects and bytes held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WarmLimits {
+    pub datagrams: usize,
+    pub objects: usize,
+    pub bytes: usize,
+}
+
+impl WarmLimits {
+    const DEFAULT: Self = Self {
+        datagrams: RELAY_WARM_SOURCE_REPLAY_MAX_DATAGRAMS_PER_CHILD,
+        objects: RELAY_WARM_SOURCE_REPLAY_MAX_OBJECTS_PER_CHILD,
+        bytes: RELAY_WARM_SOURCE_REPLAY_MAX_BYTES_PER_CHILD,
+    };
+
+    /// The bounds of a ring of `mb` MiB of datagrams (0: the defaults):
+    /// as many slots, up to 64 objects.
+    pub(crate) fn of_mb(mb: usize) -> Self {
+        if mb == 0 {
+            return Self::DEFAULT;
+        }
+        let bytes = mb << 20;
+        let datagrams = (bytes / WARM_SOURCE_SLOT_BYTES).max(Self::DEFAULT.datagrams);
+        Self {
+            datagrams,
+            objects: (datagrams / 128).clamp(Self::DEFAULT.objects, 64),
+            bytes: bytes.max(Self::DEFAULT.bytes),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -6577,9 +6674,13 @@ impl WarmSourceReplayBuffer {
     /// faulted in: about 3 MB, made off the class thread (with the path,
     /// or before a replay swaps it in).
     fn preallocated() -> Self {
-        let mut datagrams = VecDeque::with_capacity(RELAY_WARM_SOURCE_REPLAY_MAX_DATAGRAMS_PER_CHILD + 1);
-        let mut object_order =
-            VecDeque::with_capacity(RELAY_WARM_SOURCE_REPLAY_MAX_OBJECTS_PER_CHILD + 1);
+        Self::preallocated_with(WarmLimits::DEFAULT)
+    }
+
+    /// [`Self::preallocated`] with other bounds (a lease child's ring).
+    pub(crate) fn preallocated_with(limits: WarmLimits) -> Self {
+        let mut datagrams = VecDeque::with_capacity(limits.datagrams + 1);
+        let mut object_order = VecDeque::with_capacity(limits.objects + 1);
         // Each queue's room, written once.
         for _ in 0..datagrams.capacity() {
             datagrams.push_back(WarmSourceDatagram {
@@ -6595,7 +6696,7 @@ impl WarmSourceReplayBuffer {
         object_order.clear();
         // One buffer more than it keeps: a push takes one before the bound
         // gives the oldest back.
-        let spare = (0..WARM_SOURCE_SPARE_BUFFERS)
+        let spare = (0..limits.datagrams + 1)
             .map(|_| {
                 let mut buffer = Vec::with_capacity(WARM_SOURCE_SLOT_BYTES);
                 memory::touch_spare(&mut buffer);
@@ -6608,7 +6709,17 @@ impl WarmSourceReplayBuffer {
             bytes: 0,
             spare,
             fixed: true,
+            limits: (limits != WarmLimits::DEFAULT).then_some(limits),
         }
+    }
+
+    fn limits(&self) -> WarmLimits {
+        self.limits.unwrap_or(WarmLimits::DEFAULT)
+    }
+
+    /// The bounds a replacement made for a swap keeps.
+    pub(crate) fn warm_limits(&self) -> WarmLimits {
+        self.limits()
     }
 
     /// Made with all its room ([`Self::preallocated`]): a push never
@@ -6627,7 +6738,8 @@ impl WarmSourceReplayBuffer {
     ) -> WarmSourceBufferMutation {
         let mut mutation = WarmSourceBufferMutation::default();
         self.remove_expired(now_us, &mut mutation);
-        if hold_us == 0 || wire.len() > RELAY_WARM_SOURCE_REPLAY_MAX_BYTES_PER_CHILD {
+        let limits = self.limits();
+        if hold_us == 0 || wire.len() > limits.bytes {
             return mutation;
         }
         if self.fixed && (wire.len() > WARM_SOURCE_SLOT_BYTES || self.spare.is_empty()) {
@@ -6661,14 +6773,12 @@ impl WarmSourceReplayBuffer {
         mutation.added_datagrams = 1;
         mutation.added_bytes = wire.len();
 
-        while self.object_order.len() > RELAY_WARM_SOURCE_REPLAY_MAX_OBJECTS_PER_CHILD {
+        while self.object_order.len() > limits.objects {
             if let Some((oldest, count)) = self.object_order.pop_front() {
                 self.remove_object(oldest, count, &mut mutation);
             }
         }
-        while self.datagrams.len() > RELAY_WARM_SOURCE_REPLAY_MAX_DATAGRAMS_PER_CHILD
-            || self.bytes > RELAY_WARM_SOURCE_REPLAY_MAX_BYTES_PER_CHILD
-        {
+        while self.datagrams.len() > limits.datagrams || self.bytes > limits.bytes {
             let Some(evicted) = self.datagrams.pop_front() else {
                 break;
             };
@@ -6693,6 +6803,15 @@ impl WarmSourceReplayBuffer {
         self.object_order.clear();
         self.bytes = 0;
         batch
+    }
+
+    /// [`Self::take_live`] of the datagrams that expire at `oldest_expiry_us`
+    /// or later only: those received within a window (rm/latepromote). A
+    /// child that switches holds the older parts of a deep ring already
+    /// (they came by its other parent) and lacks only the newest; the rest
+    /// would delay them as duplicates. The others count as expired.
+    fn take_live_since(&mut self, now_us: u64, oldest_expiry_us: u64) -> WarmSourceReplayBatch {
+        self.take_live(now_us.max(oldest_expiry_us.saturating_sub(1)))
     }
 
     /// Drop the expired datagrams at the front. One that expires behind a
@@ -6726,7 +6845,7 @@ impl WarmSourceReplayBuffer {
                 self.object_order.remove(index);
             }
         }
-        if self.spare.len() < WARM_SOURCE_SPARE_BUFFERS {
+        if self.spare.len() < self.limits().datagrams + 1 {
             self.spare.push(datagram.wire);
         }
     }
@@ -6743,7 +6862,7 @@ impl WarmSourceReplayBuffer {
             buffer.bytes = buffer.bytes.saturating_sub(datagram.wire.len());
             mutation.retired_datagrams = mutation.retired_datagrams.saturating_add(1);
             mutation.retired_bytes = mutation.retired_bytes.saturating_add(datagram.wire.len());
-            if buffer.spare.len() < WARM_SOURCE_SPARE_BUFFERS {
+            if buffer.spare.len() < buffer.limits().datagrams + 1 {
                 buffer.spare.push(datagram.wire);
             }
         };
@@ -7851,6 +7970,8 @@ struct RelayFailoverControllerSnapshot {
     last_media_gap_us: u64,
     max_media_gap_us: u64,
     last_transition_unix_ms: u64,
+    /// rm/latepromote: the late-primary rule's decisions.
+    late: late_primary::LateSnapshot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7892,6 +8013,49 @@ struct RelayFailoverController {
     /// A promotion waits for the backoff now (counted once).
     deferring: bool,
     snapshot: RelayFailoverControllerSnapshot,
+    /// rm/latepromote: the late-primary rule (off by default here).
+    late: LateControl,
+}
+
+/// rm/latepromote: send a parent's lease listener how far back to replay
+/// (`ReplayWindow`) just before the command that makes it full.
+async fn send_replay_window(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    generation: TopologyGeneration,
+    subscription_id: SubscriptionId,
+    window_us: u64,
+) {
+    let window = fast_plane::lease::ReplayWindow {
+        generation: generation.get(),
+        subscription_id: subscription_id.get(),
+        window_us: window_us.clamp(
+            relay_session::MIN_FAILOVER_LEASE_US,
+            relay_session::MAX_FAILOVER_LEASE_US,
+        ),
+    };
+    let _ = socket.send_to(&window.encode(), target).await;
+}
+
+/// The late-primary rule of a failover controller (rm/latepromote): the
+/// decision, the parents' addresses as the feeds key them (primary,
+/// secondary), the feeds (set when the class threads run), and the
+/// primary's listener and what it was told.
+#[derive(Default)]
+struct LateControl {
+    /// A silence promotion's replay window, sent before its command.
+    silence_window_us: Option<u64>,
+    /// The silence rule's too: when the secondary was first heard (a
+    /// primary never heard by then is silent, `primary_never_heard`).
+    secondary_first_seen: Option<Instant>,
+    switch: Option<late_primary::LateSwitch>,
+    ips: Option<[std::net::IpAddr; 2]>,
+    feeds: Option<Arc<fast_plane::parent_feeds::ParentFeeds>>,
+    pairs: Vec<fast_plane::parent_feeds::PairHeads>,
+    engaged: bool,
+    primary_target: Option<SocketAddr>,
+    primary_transition_id: u64,
+    primary_demoted: bool,
 }
 
 /// Promotions within this window make the next one wait longer.
@@ -7916,7 +8080,53 @@ impl RelayFailoverController {
             "RelaySession warm-secondary failover controller ready"
         );
         let transition_id = now_unix_us().max(1);
+        let edge = matches!(args.cache_mesh_role, CacheMeshRoleArg::Edge);
+        let late_ips = match (args.relay_primary_peer, args.relay_secondary_peer) {
+            (Some(primary), Some(secondary)) if primary.ip() != secondary.ip() => {
+                Some([primary.ip(), secondary.ip()])
+            }
+            _ => None,
+        };
+        let primary_target = args.relay_failover_primary_target.or_else(|| {
+            args.relay_primary_peer
+                .map(|peer| SocketAddr::new(peer.ip(), endpoint.target.port()))
+        });
+        let late = (args.late_primary && (edge || args.late_primary_forwarders) && late_ips.is_some())
+            .then(|| {
+                late_primary::LateSwitch::new(late_primary::LateConfig {
+                    trail_us: args.late_primary_trail_ms.saturating_mul(1_000),
+                    sustain_us: args.late_primary_sustain_ms.saturating_mul(1_000),
+                    min_parts: args.late_primary_min_parts,
+                    catch_up_us: args.late_primary_catch_up_ms.saturating_mul(1_000),
+                    hold_us: args.late_primary_hold_ms.saturating_mul(1_000),
+                    revert_hold_us: args.late_primary_revert_hold_ms.saturating_mul(1_000),
+                    max_per_minute: args.late_primary_max_per_minute,
+                    silence_us: args.relay_primary_silence_ms.saturating_mul(1_000),
+                    demote_primary: edge && primary_target.is_some(),
+                })
+            });
+        if late.is_some() {
+            info!(
+                parents = ?late_ips,
+                primary_target = ?primary_target,
+                trail_ms = args.late_primary_trail_ms,
+                sustain_ms = args.late_primary_sustain_ms,
+                "late-primary rule on"
+            );
+        }
         Ok(Some(Self {
+            late: LateControl {
+                silence_window_us: None,
+                secondary_first_seen: None,
+                switch: late,
+                ips: late_ips,
+                feeds: None,
+                pairs: Vec::new(),
+                engaged: false,
+                primary_target,
+                primary_transition_id: transition_id,
+                primary_demoted: false,
+            },
             socket,
             target: endpoint.target,
             generation: TopologyGeneration::new(args.relay_topology_generation)?,
@@ -7954,6 +8164,9 @@ impl RelayFailoverController {
         observation: RelayDatagramObservation,
         now: Instant,
     ) {
+        if path == RelayIngressParentPath::Secondary && !observation.decoded {
+            self.late.secondary_first_seen.get_or_insert(now);
+        }
         match (path, observation.role) {
             (RelayIngressParentPath::Primary, MediaDatagramRole::Source) => {
                 self.last_primary_source = Some(now);
@@ -7985,7 +8198,109 @@ impl RelayFailoverController {
         }
     }
 
+    /// The parent feeds of the node's class threads (rm/latepromote).
+    fn set_feeds(&mut self, feeds: Arc<fast_plane::parent_feeds::ParentFeeds>) {
+        self.late.feeds = Some(feeds);
+    }
+
+    /// rm/latepromote: run the late-primary rule; `true` when it holds the
+    /// parents now (a switch made or under way), and has sent the commands.
+    async fn late_tick(&mut self, now: Instant) -> bool {
+        let healthy = self.state == RelayFailoverControllerState::Healthy;
+        let late = &mut self.late;
+        let (Some(switch), Some(feeds), Some(ips)) =
+            (late.switch.as_mut(), late.feeds.as_ref(), late.ips)
+        else {
+            return false;
+        };
+        let now_us = now_unix_us();
+        // Only while the silence rule is idle: a silence promotion owns the
+        // secondary until the primary is back.
+        if switch.engaged() || healthy {
+            feeds.pair_heads(ips, &mut late.pairs);
+            switch.tick(&late.pairs, now_us);
+        }
+        let engaged = switch.engaged();
+        let desired = switch.desired(now_us);
+        let window = switch.take_window();
+        let snapshot = switch.snapshot();
+        let was_engaged = std::mem::replace(&mut late.engaged, engaged);
+        self.snapshot.late = snapshot;
+        if engaged || was_engaged {
+            let mode = if desired.secondary_full {
+                FailoverForwardMode::SourceAndRepair
+            } else {
+                FailoverForwardMode::RepairOnly
+            };
+            if mode != self.desired_mode {
+                self.desired_mode = mode;
+                self.advance_transition();
+            }
+        }
+        if engaged {
+            self.set_state(if desired.secondary_full {
+                RelayFailoverControllerState::Promoted
+            } else {
+                RelayFailoverControllerState::Healthy
+            });
+        } else if was_engaged {
+            // Back on the primary: the silence rule resumes from a primary
+            // just restored (its sources come with its warm replay).
+            self.recovered_since = None;
+            self.last_primary_source = Some(now);
+            self.set_state(RelayFailoverControllerState::Healthy);
+        }
+        if let Some((parent, window_us)) = window {
+            let target = match parent {
+                late_primary::Parent::Primary => self.late.primary_target,
+                late_primary::Parent::Secondary => Some(self.target),
+            };
+            if let Some(target) = target {
+                send_replay_window(&self.socket, target, self.generation, self.subscription_id, window_us)
+                    .await;
+            }
+        }
+        self.send_primary(desired).await;
+        if engaged {
+            self.refresh_ages(now);
+            self.send_desired().await;
+        }
+        engaged
+    }
+
+    /// Tell the primary's lease listener it is demoted (leased, every
+    /// tick) or restored (for a while after a restore); nothing otherwise.
+    async fn send_primary(&mut self, desired: late_primary::Desired) {
+        let Some(target) = self.late.primary_target else {
+            return;
+        };
+        if !desired.primary_demoted && !desired.primary_restore {
+            return;
+        }
+        if desired.primary_demoted != self.late.primary_demoted {
+            self.late.primary_demoted = desired.primary_demoted;
+            self.late.primary_transition_id =
+                now_unix_us().max(self.late.primary_transition_id.saturating_add(1));
+        }
+        let demotion = fast_plane::lease::PrimaryDemotion {
+            generation: self.generation.get(),
+            subscription_id: self.subscription_id.get(),
+            transition_id: self.late.primary_transition_id,
+            lease_us: self.lease_duration_us,
+            demoted: desired.primary_demoted,
+        };
+        match self.socket.send_to(&demotion.encode(), target).await {
+            Ok(_) => self.snapshot.commands_sent = self.snapshot.commands_sent.saturating_add(1),
+            Err(_) => {
+                self.snapshot.command_send_errors = self.snapshot.command_send_errors.saturating_add(1);
+            }
+        }
+    }
+
     async fn tick(&mut self, now: Instant) {
+        if self.late_tick(now).await {
+            return;
+        }
         let primary_recent = self
             .last_primary_source
             .is_some_and(|seen| now.saturating_duration_since(seen) < self.silence);
@@ -8003,6 +8318,8 @@ impl RelayFailoverController {
                     self.set_state(RelayFailoverControllerState::Healthy);
                 } else if self.last_primary_source.is_some() && !primary_recent {
                     self.primary_silent(now, secondary_recent);
+                } else if self.primary_never_heard(now, secondary_recent) {
+                    self.primary_silent(now, true);
                 }
             }
             RelayFailoverControllerState::Healthy => {
@@ -8031,7 +8348,27 @@ impl RelayFailoverController {
             }
         }
         self.refresh_ages(now);
+        if let Some(window_us) = self.late.silence_window_us.take() {
+            send_replay_window(&self.socket, self.target, self.generation, self.subscription_id, window_us)
+                .await;
+        }
         self.send_desired().await;
+    }
+
+    /// A primary never heard since this controller started, while the
+    /// secondary has shown the stream is live for at least the silence:
+    /// that primary is silent too (egress-iso lab egr11260339, 26 Nov: a
+    /// far forwarder restarted while its primary's UDP was dropped stayed
+    /// arming for the whole cell and its secondary sent repair only; the
+    /// rule waited for a primary source that never came). Its control
+    /// traffic is no evidence: only media stamps a parent here.
+    fn primary_never_heard(&self, now: Instant, secondary_recent: bool) -> bool {
+        self.last_primary_source.is_none()
+            && secondary_recent
+            && self
+                .late
+                .secondary_first_seen
+                .is_some_and(|first| now.saturating_duration_since(first) >= self.silence)
     }
 
     /// The primary has been silent past `silence`: promote the secondary
@@ -8091,6 +8428,16 @@ impl RelayFailoverController {
     }
 
     fn promote(&mut self, now: Instant) {
+        // The secondary's warm ring holds the parts of the silence: replay
+        // those (rm/latepromote: a deep ring, else megabytes of parts the
+        // node holds come first). Only with the late rule's deep rings.
+        if self.late.switch.is_some() {
+            let silent = self
+                .last_primary_source
+                .map_or(Duration::from_secs(1), |seen| now.saturating_duration_since(seen));
+            self.late.silence_window_us =
+                Some(duration_us(silent.min(Duration::from_secs(1))) + late_primary::REPLAY_MARGIN_US);
+        }
         self.recent_promotions.push_back(now);
         self.desired_mode = FailoverForwardMode::SourceAndRepair;
         self.advance_transition();
@@ -15211,6 +15558,8 @@ struct RelaySessionIngressSnapshot {
     failover_last_media_gap_us: u64,
     failover_max_media_gap_us: u64,
     failover_controller_last_transition_unix_ms: u64,
+    /// rm/latepromote: the late-primary rule's decisions.
+    late_primary: late_primary::LateSnapshot,
     failover_listeners: u64,
     failover_promoted_children: u64,
     failover_commands_received: u64,
@@ -15300,6 +15649,7 @@ impl RelaySessionIngressSnapshot {
         self.failover_last_media_gap_us = snapshot.last_media_gap_us;
         self.failover_max_media_gap_us = snapshot.max_media_gap_us;
         self.failover_controller_last_transition_unix_ms = snapshot.last_transition_unix_ms;
+        self.late_primary = snapshot.late;
     }
 }
 
@@ -23343,6 +23693,7 @@ impl AppRouter {
             send_pacing: fast_plane::send_pacing::NODE.get().map(|pacing| pacing.snapshot()),
             heavy: self.heavy_room_status(),
             cpu_admit: self.cpu_admit_status(),
+            late_primary: Some(ingress.late_primary).filter(|late| late.enabled),
         });
         memory.cached = Some((now, Arc::clone(&status)));
         status
@@ -37603,6 +37954,7 @@ mod tests {
                 enabled: 1,
                 ..RelayFailoverControllerSnapshot::default()
             },
+            late: LateControl::default(),
         };
         let source = RelayDatagramObservation {
             role: MediaDatagramRole::Source,
@@ -48258,6 +48610,7 @@ mod tests {
     /// forwarder, edge and viewer over impaired links, repaired by asks,
     /// answers and link repair.
     mod part_repair_chain;
+    mod late_primary_chain;
 
     /// Edge capacity (wave 7, item 10): listeners of 1 ms parts per edge,
     /// and an ingest that never drops for the fan-out.

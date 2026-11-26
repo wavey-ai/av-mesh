@@ -93,6 +93,16 @@ struct Feed {
     epoch: AtomicU64,
     head: AtomicU64,
     has_head: AtomicU64,
+    /// The deadline the head object carries (rm/latepromote): a point on
+    /// the stream's timeline, the same from every parent for one object.
+    head_deadline_us: AtomicU64,
+    /// The newest object a source datagram came for, plus one (0: none),
+    /// its epoch and its deadline (rm/latepromote). A forwarder that takes
+    /// a stream's sources by one path and its repair by another forwards
+    /// both: its head moves with the repair while its sources run late.
+    source_head: AtomicU64,
+    source_epoch: AtomicU64,
+    source_head_deadline_us: AtomicU64,
     advances: AtomicU64,
     skipped: AtomicU64,
     resets: AtomicU64,
@@ -144,6 +154,10 @@ impl Feed {
             epoch: AtomicU64::new(0),
             head: AtomicU64::new(0),
             has_head: AtomicU64::new(0),
+            head_deadline_us: AtomicU64::new(0),
+            source_head: AtomicU64::new(0),
+            source_epoch: AtomicU64::new(0),
+            source_head_deadline_us: AtomicU64::new(0),
             advances: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
             resets: AtomicU64::new(0),
@@ -174,6 +188,20 @@ impl Feed {
             MediaDatagramRole::Source => {
                 bump(&self.sources, 1);
                 self.last_source_us.store(rx_us, Ordering::Relaxed);
+                // rm/latepromote: the newest object a source of came for,
+                // apart from the head (a parent's repair may come by
+                // another path): a compare per datagram, three stores per
+                // object.
+                let source_head = self.source_head.load(Ordering::Relaxed);
+                if source_head == 0
+                    || view.epoch != self.source_epoch.load(Ordering::Relaxed)
+                    || view.object + 1 > source_head
+                {
+                    self.source_head.store(view.object + 1, Ordering::Relaxed);
+                    self.source_epoch.store(view.epoch, Ordering::Relaxed);
+                    self.source_head_deadline_us
+                        .store(view.deadline_us, Ordering::Relaxed);
+                }
             }
             MediaDatagramRole::Repair => {
                 bump(&self.repairs, 1);
@@ -210,6 +238,9 @@ impl Feed {
             self.epoch.store(view.epoch, Ordering::Relaxed);
             self.head.store(view.object, Ordering::Relaxed);
             self.has_head.store(1, Ordering::Relaxed);
+            // One store per object, on an advance only (rm/latepromote).
+            self.head_deadline_us
+                .store(view.deadline_us, Ordering::Relaxed);
             bump(&self.advances, 1);
             // Slack on an advance only: a compiled lane carries each source
             // again 20 ms later, and a copy is an advance only when the
@@ -1123,6 +1154,97 @@ impl ParentFeeds {
                     .filter(|at_us| *at_us > 0)
                     .is_some_and(|at_us| now_us.saturating_sub(at_us) <= within_us)
         })
+    }
+
+    /// The heads of every (stream, track) that both parents at `ips`
+    /// deliver, as a failover controller compares them (rm/latepromote):
+    /// read off the entries the class threads keep, with no work added on
+    /// those threads but the head's deadline, stored once per object.
+    /// `out` is cleared and reused.
+    pub fn pair_heads(&self, ips: [IpAddr; 2], out: &mut Vec<PairHeads>) {
+        out.clear();
+        if ips[0] == ips[1] {
+            return;
+        }
+        let table = self.table.load();
+        for feed in table.feeds().filter(|feed| feed.ip == ips[0]) {
+            let hash = self.hash(ips[1], &feed.stream, &feed.track);
+            let Some(other) = table.find(hash, ips[1], &feed.stream, &feed.track) else {
+                continue;
+            };
+            out.push(PairHeads {
+                stream_id: feed.stream_id,
+                heads: [feed.read_head(), other.read_head()],
+            });
+        }
+    }
+}
+
+/// One entry's head and counters as a failover controller reads them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeedHead {
+    pub has_head: bool,
+    pub epoch: u64,
+    pub head: u64,
+    /// The head object's deadline (its stream's timeline).
+    pub head_deadline_us: u64,
+    /// The newest object a source came for, its epoch and its deadline
+    /// (`has_source_head` false: none yet).
+    pub has_source_head: bool,
+    pub source_head: u64,
+    pub source_epoch: u64,
+    pub source_head_deadline_us: u64,
+    /// Head advances (objects) so far.
+    pub advances: u64,
+    pub sources: u64,
+    pub repairs: u64,
+    /// Unix µs of the last source and repair datagram (0: none yet).
+    pub last_source_us: u64,
+    pub last_repair_us: u64,
+    /// Deadline minus arrival summed over the advances, and their count.
+    pub slack_sum_us: i64,
+    pub slack_n: u64,
+}
+
+/// The heads of one (stream, track) from two parents, in the order asked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PairHeads {
+    pub stream_id: Option<u64>,
+    pub heads: [FeedHead; 2],
+}
+
+impl Feed {
+    /// A consistent copy of the head and its counters.
+    fn read_head(&self) -> FeedHead {
+        loop {
+            let seq = self.seq.load(Ordering::Acquire);
+            if seq & 1 == 1 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let load = |cell: &AtomicU64| cell.load(Ordering::Relaxed);
+            let head = FeedHead {
+                has_head: load(&self.has_head) != 0,
+                epoch: load(&self.epoch),
+                head: load(&self.head),
+                head_deadline_us: load(&self.head_deadline_us),
+                has_source_head: load(&self.source_head) != 0,
+                source_head: load(&self.source_head).saturating_sub(1),
+                source_epoch: load(&self.source_epoch),
+                source_head_deadline_us: load(&self.source_head_deadline_us),
+                advances: load(&self.advances),
+                sources: load(&self.sources),
+                repairs: load(&self.repairs),
+                last_source_us: load(&self.last_source_us),
+                last_repair_us: load(&self.last_repair_us),
+                slack_sum_us: self.slack_sum_us.load(Ordering::Relaxed),
+                slack_n: load(&self.slack_n),
+            };
+            fence(Ordering::Acquire);
+            if self.seq.load(Ordering::Relaxed) == seq {
+                return head;
+            }
+        }
     }
 }
 

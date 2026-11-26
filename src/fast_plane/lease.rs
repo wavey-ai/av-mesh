@@ -45,7 +45,7 @@
 
 use super::sys;
 use super::{class_addr, TrafficClass};
-use crate::{now_unix_us, WarmSourceReplayBuffer};
+use crate::{now_unix_us, WarmLimits, WarmSourceReplayBuffer};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use playlists::mesh::ServedSubscription;
@@ -54,7 +54,7 @@ use relay_session::FailoverForwardMode;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::{AsRawFd, RawFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tracing::{debug, info, warn};
 
@@ -104,6 +104,10 @@ pub struct LeaseChild {
     /// Where each class goes, by [`TrafficClass::index`].
     pub targets: [SocketAddr; 2],
     promoted: AtomicBool,
+    /// rm/latepromote: the child demoted this forwarder, its primary, to
+    /// repair (RLDP, leased): video sources are kept warm, as for a
+    /// secondary, until the child restores it or the lease lapses.
+    demoted: AtomicBool,
     warm: StdMutex<WarmSourceReplayBuffer>,
     /// Datagrams each class thread handed the kernel for this child, by
     /// [`TrafficClass::index`]: the counts of its ledgers (`RLL1`, 4k-repair
@@ -118,6 +122,17 @@ impl LeaseChild {
         self.promoted.load(Ordering::Relaxed)
     }
 
+    /// The child demoted this forwarder, its primary, to repair.
+    pub fn is_demoted(&self) -> bool {
+        self.demoted.load(Ordering::Relaxed)
+    }
+
+    /// The child takes video sources in full here.
+    fn video_in_full(&self) -> bool {
+        (self.primary && !self.demoted.load(Ordering::Relaxed))
+            || self.promoted.load(Ordering::Relaxed)
+    }
+
     /// The lane rule: audio in full to every child; video in full to the
     /// children this forwarder is primary for (or that promoted it), and
     /// repair only to the others, whose sources are kept warm.
@@ -127,7 +142,7 @@ impl LeaseChild {
                 LeaseTake::Send
             }
             (TrafficClass::Video, MediaDatagramRole::Source) => {
-                if self.primary || self.promoted.load(Ordering::Relaxed) {
+                if self.video_in_full() {
                     LeaseTake::Send
                 } else {
                     LeaseTake::Warm
@@ -287,7 +302,11 @@ pub fn live_push_filter(
         let Some(child) = snapshot.child_feeding(peer.ip(), stream_id) else {
             return false;
         };
-        let in_full = child.primary || (is_video && child.is_promoted());
+        let in_full = if is_video {
+            child.video_in_full()
+        } else {
+            child.primary
+        };
         (mode == LivePush::Nothing || in_full)
             && crate::now_unix_us().saturating_sub(snapshot.fed_us(stream_id))
                 <= FAST_PLANE_FED_WINDOW_US
@@ -322,6 +341,12 @@ pub struct LeaseStats {
     pub warm_refused: AtomicU64,
     pub promotions: AtomicU64,
     pub demotions: AtomicU64,
+    /// rm/latepromote: a child demoted this forwarder (its primary) to
+    /// repair, restored it (or the lease lapsed), and RLDP refused (no
+    /// primary entry for the address, stale, malformed).
+    pub primary_demotions: AtomicU64,
+    pub primary_restores: AtomicU64,
+    pub demotions_rejected: AtomicU64,
     pub commands_rejected: AtomicU64,
     /// Datagrams read (and dropped) from the lease sockets, which only send
     /// (`--relay-lease-drain-inbound`, wave 8 review F-I1).
@@ -345,6 +370,9 @@ pub struct LeaseChildren {
     /// The node's part repair (4k-repair): what children send to the lease
     /// sockets (asks, loss reports) goes to it.
     pub part_repair: std::sync::OnceLock<Arc<super::part_repair::PartRepair>>,
+    /// `--relay-lease-warm-mb` (0: the default ring of a compiled child):
+    /// the warm ring of a repair-only child, made when the child is.
+    warm_mb: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -409,7 +437,20 @@ impl LeaseChildren {
             known: StdMutex::new(Known::default()),
             stats: LeaseStats::default(),
             part_repair: std::sync::OnceLock::new(),
+            warm_mb: AtomicUsize::new(0),
         }))
+    }
+
+    /// `--relay-lease-warm-mb`: the warm ring of each repair-only child made
+    /// from now on (rm/latepromote). A promotion replays the ring, so it
+    /// must hold the parts a late primary had not yet delivered when its
+    /// child switched: 12 MiB is 390 ms at 247 Mbit/s.
+    pub fn set_warm_mb(&self, mb: usize) {
+        self.warm_mb.store(mb, Ordering::Relaxed);
+    }
+
+    fn warm_limits(&self) -> WarmLimits {
+        WarmLimits::of_mb(self.warm_mb.load(Ordering::Relaxed))
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -480,13 +521,15 @@ impl LeaseChildren {
             primary,
             targets: [audio, video],
             promoted: AtomicBool::new(false),
+            demoted: AtomicBool::new(false),
             // A repair-only child's video sources are kept warm by the
             // video thread: in a buffer made whole here, off that thread
-            // (fix4-video). A primary child takes them all and keeps none.
+            // (fix4-video). A primary child takes them all and keeps none
+            // (until it demotes this forwarder: `apply_demotion`).
             warm: StdMutex::new(if primary {
                 WarmSourceReplayBuffer::default()
             } else {
-                WarmSourceReplayBuffer::preallocated()
+                WarmSourceReplayBuffer::preallocated_with(self.warm_limits())
             }),
             sent: [AtomicU64::new(0), AtomicU64::new(0)],
         }))
@@ -661,23 +704,82 @@ impl LeaseChildren {
         Some(!previous && promoted)
     }
 
+    /// rm/latepromote: the child at `ip` demotes this forwarder, its
+    /// primary, to repair (`true`) or restores it (`false`), by RLDP.
+    /// `Some(true)` when a demoted child has just been restored (its warm
+    /// sources are then replayed); `None` when this forwarder is not the
+    /// primary of a child at that address.
+    ///
+    /// A demotion makes the entry's warm ring whole first, here, off the
+    /// class thread: from the moment the flag is seen the video thread
+    /// keeps the sources it no longer sends.
+    pub fn apply_demotion(&self, ip: IpAddr, demoted: bool) -> Option<bool> {
+        let child = {
+            let known = self
+                .known
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            known.children.get(&(ip, true)).cloned()
+        }?;
+        if demoted {
+            let fixed = child
+                .warm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_fixed();
+            if !fixed {
+                let mut ring = WarmSourceReplayBuffer::preallocated_with(self.warm_limits());
+                std::mem::swap(
+                    &mut *child
+                        .warm
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    &mut ring,
+                );
+            }
+        }
+        let previous = child.demoted.swap(demoted, Ordering::Relaxed);
+        if previous != demoted {
+            if demoted {
+                self.stats.primary_demotions.fetch_add(1, Ordering::Relaxed);
+            } else {
+                self.stats.primary_restores.fetch_add(1, Ordering::Relaxed);
+            }
+            info!(child = %ip, demoted, "fast-plane lease child's primary video demotion changed");
+        }
+        Some(previous && !demoted)
+    }
+
+    /// The primary entry of the child at `ip`, if any.
+    pub fn primary_child(&self, ip: IpAddr) -> Option<Arc<LeaseChild>> {
+        self.known
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .children
+            .get(&(ip, true))
+            .cloned()
+    }
+
     /// Take a promoted child's warm video sources that are still live, for
     /// a replay (`fast_control::replay_warm`), and count the expired ones.
     ///
     /// A buffer made whole leaves with its datagrams: a new one, made here
     /// before the lock, takes its place in one swap, so the video thread
     /// never allocates nor finds the lock held for more than the swap.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn take_warm(&self, child: &LeaseChild) -> Vec<Vec<u8>> {
-        let fixed = child
-            .warm
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_fixed();
-        let mut taken = if fixed {
-            WarmSourceReplayBuffer::preallocated()
-        } else {
-            WarmSourceReplayBuffer::default()
-        };
+        self.take_warm_within(child, None)
+    }
+
+    /// [`Self::take_warm`] of the sources received in the last `window_us`
+    /// only (rm/latepromote: the child said how far back it lacks parts,
+    /// `ReplayWindow`); `None`: all that are live.
+    pub fn take_warm_within(&self, child: &LeaseChild, window_us: Option<u64>) -> Vec<Vec<u8>> {
+        // An empty ring takes its place at once (no allocation before the
+        // replay, rm/latepromote: a 12 MiB ring's faults cost tens of ms
+        // on the critical path); the child is full now, so the video
+        // thread keeps nothing warm for it until `rearm_warm`.
+        let mut taken = WarmSourceReplayBuffer::default();
         std::mem::swap(
             &mut *child
                 .warm
@@ -685,11 +787,43 @@ impl LeaseChildren {
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
             &mut taken,
         );
-        let batch = taken.take_live(now_unix_us());
+        let now_us = now_unix_us();
+        // Received at expiry minus the hold.
+        let batch = match window_us {
+            Some(window) => taken.take_live_since(
+                now_us,
+                now_us.saturating_sub(window).saturating_add(self.config.warm_hold_us),
+            ),
+            None => taken.take_live(now_us),
+        };
         self.stats
             .warm_dropped
             .fetch_add(batch.expired_datagrams as u64, Ordering::Relaxed);
         batch.datagrams
+    }
+}
+
+impl LeaseChildren {
+    /// After a replay: give a child that takes sources warm (a secondary,
+    /// or a demoted primary) a whole ring again, made here, off the video
+    /// thread. A ring that is whole already is kept.
+    pub fn rearm_warm(&self, child: &LeaseChild) {
+        let fixed = child
+            .warm
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_fixed();
+        if fixed || (child.primary && !child.is_demoted()) {
+            return;
+        }
+        let mut ring = WarmSourceReplayBuffer::preallocated_with(self.warm_limits());
+        std::mem::swap(
+            &mut *child
+                .warm
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            &mut ring,
+        );
     }
 }
 
@@ -714,6 +848,9 @@ pub struct LeaseSnapshotStats {
     pub warm_refused: u64,
     pub promotions: u64,
     pub demotions: u64,
+    pub primary_demotions: u64,
+    pub primary_restores: u64,
+    pub demotions_rejected: u64,
     pub commands_rejected: u64,
     pub inbound: u64,
 }
@@ -739,9 +876,110 @@ impl LeaseStats {
             warm_refused: load(&self.warm_refused),
             promotions: load(&self.promotions),
             demotions: load(&self.demotions),
+            primary_demotions: load(&self.primary_demotions),
+            primary_restores: load(&self.primary_restores),
+            demotions_rejected: load(&self.demotions_rejected),
             commands_rejected: load(&self.commands_rejected),
             inbound: load(&self.inbound),
         }
+    }
+}
+
+/// rm/latepromote: an edge's demotion of its primary forwarder to repair,
+/// and its restore, on the forwarder's lease failover listener beside RLF1
+/// (`RLDP`, 40 bytes: magic, the demoted flag, three zero bytes, then the
+/// generation, subscription, transition and lease, each big-endian u64).
+/// RLF1 cannot say it: its repair-only mode is what an edge sends its
+/// secondary every heartbeat, and a forwarder ranked first for that edge
+/// would read it as a demotion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrimaryDemotion {
+    pub generation: u64,
+    pub subscription_id: u64,
+    pub transition_id: u64,
+    pub lease_us: u64,
+    pub demoted: bool,
+}
+
+/// rm/latepromote: how far back a child lacks parts, sent to the parent
+/// it is about to promote (or restore) just before the command, so that
+/// the replay of a deep warm ring is the parts it lacks and not megabytes
+/// of duplicates ahead of them. RLDP's wire with flag 2; the lease field
+/// carries the window (50 ms to 60 s). Kept for a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplayWindow {
+    pub generation: u64,
+    pub subscription_id: u64,
+    pub window_us: u64,
+}
+
+impl ReplayWindow {
+    pub fn encode(self) -> [u8; DEMOTION_WIRE_LEN] {
+        let mut wire = PrimaryDemotion {
+            generation: self.generation,
+            subscription_id: self.subscription_id,
+            transition_id: 1,
+            lease_us: self.window_us,
+            demoted: false,
+        }
+        .encode();
+        wire[4] = 2;
+        wire
+    }
+
+    pub fn decode(wire: &[u8]) -> Option<Self> {
+        if wire.len() != DEMOTION_WIRE_LEN || wire[4] != 2 {
+            return None;
+        }
+        let mut as_demotion = [0_u8; DEMOTION_WIRE_LEN];
+        as_demotion.copy_from_slice(wire);
+        as_demotion[4] = 0;
+        let demotion = PrimaryDemotion::decode(&as_demotion)?;
+        Some(Self {
+            generation: demotion.generation,
+            subscription_id: demotion.subscription_id,
+            window_us: demotion.lease_us,
+        })
+    }
+}
+
+pub const DEMOTION_MAGIC: [u8; 4] = *b"RLDP";
+pub const DEMOTION_WIRE_LEN: usize = 40;
+
+impl PrimaryDemotion {
+    pub fn encode(self) -> [u8; DEMOTION_WIRE_LEN] {
+        let mut wire = [0_u8; DEMOTION_WIRE_LEN];
+        wire[..4].copy_from_slice(&DEMOTION_MAGIC);
+        wire[4] = u8::from(self.demoted);
+        wire[8..16].copy_from_slice(&self.generation.to_be_bytes());
+        wire[16..24].copy_from_slice(&self.subscription_id.to_be_bytes());
+        wire[24..32].copy_from_slice(&self.transition_id.to_be_bytes());
+        wire[32..40].copy_from_slice(&self.lease_us.to_be_bytes());
+        wire
+    }
+
+    /// `None` unless `wire` is a whole RLDP with a known flag, zero reserved
+    /// bytes, a transition and a lease within RLF1's bounds.
+    pub fn decode(wire: &[u8]) -> Option<Self> {
+        if wire.len() != DEMOTION_WIRE_LEN || wire[..4] != DEMOTION_MAGIC || wire[5..8] != [0; 3] {
+            return None;
+        }
+        let read = |at: usize| u64::from_be_bytes(wire[at..at + 8].try_into().unwrap_or_default());
+        let demotion = Self {
+            demoted: match wire[4] {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            generation: read(8),
+            subscription_id: read(16),
+            transition_id: read(24),
+            lease_us: read(32),
+        };
+        (demotion.transition_id > 0
+            && (relay_session::MIN_FAILOVER_LEASE_US..=relay_session::MAX_FAILOVER_LEASE_US)
+                .contains(&demotion.lease_us))
+        .then_some(demotion)
     }
 }
 
@@ -1174,6 +1412,74 @@ mod tests {
             lease.apply_failover("10.0.0.9".parse().unwrap(), FailoverForwardMode::RepairOnly),
             None
         );
+    }
+
+    /// rm/latepromote: an edge demotes its primary forwarder to repair
+    /// (RLDP) once its secondary has caught up: video sources are then
+    /// kept warm, not sent, until the edge restores it; audio and repair
+    /// are untouched; a forwarder that is not the address's primary
+    /// refuses it; a promotion of a secondary entry is a separate thing.
+    #[test]
+    fn an_edge_demotes_and_restores_its_primary_forwarder() {
+        let lease = lease(16, &["10.0.0.5"]);
+        lease.rebuild(&[served("10.0.0.5:9101", 1), served("10.0.0.6:9101", 1)]);
+        let five: IpAddr = "10.0.0.5".parse().unwrap();
+        let six: IpAddr = "10.0.0.6".parse().unwrap();
+        let primary = lease.primary_child(five).unwrap();
+        assert!(!primary.is_demoted());
+        assert_eq!(lease.apply_demotion(six, true), None, "not this forwarder's primary child");
+        assert_eq!(lease.apply_demotion(five, true), Some(false));
+        assert!(primary.is_demoted());
+        assert_eq!(primary.takes(TrafficClass::Video, MediaDatagramRole::Source), LeaseTake::Warm);
+        assert_eq!(primary.takes(TrafficClass::Video, MediaDatagramRole::Repair), LeaseTake::Send);
+        assert_eq!(primary.takes(TrafficClass::Audio, MediaDatagramRole::Source), LeaseTake::Send);
+        // Its warm ring was made whole on demotion: the video thread keeps
+        // what it no longer sends, and a restore replays it.
+        lease.buffer_warm(&primary, 7, &[1_u8; 1_200], crate::now_unix_us());
+        assert_eq!(lease.stats.snapshot().warm_buffered, 1);
+        assert_eq!(lease.apply_demotion(five, false), Some(true), "restored: replay");
+        assert_eq!(lease.take_warm(&primary).len(), 1);
+        assert_eq!(primary.takes(TrafficClass::Video, MediaDatagramRole::Source), LeaseTake::Send);
+        let stats = lease.stats.snapshot();
+        assert_eq!((stats.primary_demotions, stats.primary_restores), (1, 1));
+        assert_eq!(lease.apply_demotion(five, false), Some(false));
+        // The wire form.
+        let demotion = PrimaryDemotion {
+            generation: 7,
+            subscription_id: 9,
+            transition_id: 11,
+            lease_us: 300_000,
+            demoted: true,
+        };
+        assert_eq!(PrimaryDemotion::decode(&demotion.encode()), Some(demotion));
+        let mut wire = demotion.encode();
+        wire[4] = 2;
+        assert_eq!(PrimaryDemotion::decode(&wire), None);
+        assert_eq!(PrimaryDemotion::decode(&demotion.encode()[..39]), None);
+        let short_lease = PrimaryDemotion { lease_us: 10, ..demotion };
+        assert_eq!(PrimaryDemotion::decode(&short_lease.encode()), None);
+        // The deep ring of a repair-only child: 12 MiB of slots.
+        let deep = lease_with(16, &[], true);
+        deep.set_warm_mb(12);
+        deep.rebuild(&[served("10.0.0.6:9101", 1)]);
+        let child = deep.child(six).unwrap();
+        for object in 0..12 {
+            for _ in 0..600 {
+                deep.buffer_warm(&child, object, &[0_u8; 1_300], crate::now_unix_us());
+            }
+        }
+        assert_eq!(deep.take_warm(&child).len(), 12 * 600, "12 parts of 600 symbols kept");
+        deep.rearm_warm(&child);
+        // A replay window: only what came within it (the child's gap).
+        let now = crate::now_unix_us();
+        for (object, age_ms) in [(1_u64, 400_u64), (2, 250), (3, 90), (4, 10)] {
+            deep.buffer_warm(&child, object, &[object as u8; 1_300], now - age_ms * 1_000);
+        }
+        let replay = deep.take_warm_within(&child, Some(150_000));
+        assert_eq!(replay.iter().map(|datagram| datagram[0]).collect::<Vec<_>>(), [3, 4]);
+        let replay = ReplayWindow { generation: 7, subscription_id: 9, window_us: 150_000 };
+        assert_eq!(ReplayWindow::decode(&replay.encode()), Some(replay));
+        assert_eq!(PrimaryDemotion::decode(&replay.encode()), None, "not a demotion");
     }
 
     #[test]
