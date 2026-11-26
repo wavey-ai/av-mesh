@@ -17,14 +17,15 @@
 //!   `missing_permille` (20) of the parts due in it, are `missing-parts`.
 //!
 //! - **settle** (rm/place3): `late-parts` is said only once the lateness
-//!   began `settle` (2 s) ago and the rule above still holds. Lateness
+//!   began `settle` (1 s) ago and the rule above still holds. Lateness
 //!   begins at the due time (arrival less lateness) of the first part of a
 //!   late episode later than [`LATE_ONSET_US`] (200 ms); an episode ends
 //!   when a window passes with no such part. The newest part must still be
 //!   later than that. An edge's own switch away from
 //!   a late parent settles in about 0.3 s (rm/latepromote); a lateness it
-//!   cures is never moved for. A part that comes 2 s late has been late for
-//!   2 s: it is moved for at once.
+//!   cures is never moved for, and lateness on both of its chains is held
+//!   by its `u=1` (client_session). A part that comes 1 s late has been late
+//!   for 1 s: it is moved for at once.
 //!
 //! A stream whose source pauses publishes nothing, so nothing is late or
 //! missing: the rules hold while the stream's head advances. The window is
@@ -39,7 +40,7 @@ pub const DEFAULT_LATE_P95_MS: u64 = 500;
 pub const DEFAULT_QUALITY_WINDOW_MS: u64 = 1_000;
 /// rm/place3: `late-parts` only while still late this long after the
 /// lateness began.
-pub const DEFAULT_LATE_SETTLE_MS: u64 = 2_000;
+pub const DEFAULT_LATE_SETTLE_MS: u64 = 1_000;
 /// rm/place3: a part later than this opens (or keeps) a late episode.
 pub const LATE_ONSET_US: u64 = 200_000;
 pub const DEFAULT_PLAYOUT_MS: u64 = 500;
@@ -500,16 +501,16 @@ mod tests {
 
     /// rm/place3 (1): the send side stalls (each part 50 ms later than the
     /// last). The rules hold about 0.6 s in (p95 over 500 ms), but the move
-    /// waits until the lateness began 2 s ago and the parts are still late
-    /// (on b64e6ab it came 0.6 s in, while an edge's own switch from a late
-    /// parent settles in about 0.3 s). The defaults leave more than a
-    /// second: a part later than 1 s, a window of 1 s, a settle of 2 s.
+    /// waits until the lateness began 1 s ago and the parts are still late
+    /// (on b64e6ab it came earlier, while an edge's own switch from a late
+    /// parent settles in about 0.3 s). The defaults leave a second: a part
+    /// later than 1 s, a window of 1 s, a settle of 1 s.
     #[test]
-    fn parts_that_grow_late_are_moved_for_only_if_still_late_2_s_after_the_lateness_began() {
+    fn parts_that_grow_late_are_moved_for_only_if_still_late_1_s_after_the_lateness_began() {
         let config = QualityConfig::default();
         assert!(config.late_part >= Duration::from_secs(1));
         assert_eq!(config.window, Duration::from_secs(1));
-        assert_eq!(config.settle, Duration::from_secs(2));
+        assert_eq!(config.settle, Duration::from_secs(1));
         let mut feed = Feed::new();
         for part in 0..240 {
             assert_eq!(feed.part(part, 30_000), None);
@@ -531,13 +532,33 @@ mod tests {
         let after = at.unwrap() - stall;
         assert!(feed.judge.unsettled > 0, "the rules held before the settle");
         assert!(
-            (Duration::from_millis(2_000)..Duration::from_millis(2_300)).contains(&after),
+            (Duration::from_millis(1_000)..Duration::from_millis(1_300)).contains(&after),
             "judged {after:?} after the stall began"
+        );
+        // A step: every part from 240 comes 630 ms late. The rules hold at
+        // the second such part (0.67 s in); the move waits for the second.
+        let mut feed = Feed::new();
+        for part in 0..240 {
+            feed.part(part, 30_000);
+        }
+        let stall = feed.start + Duration::from_micros(1_000_000 + 240 * PART_US + 30_000);
+        let mut at = None;
+        for part in 240..300 {
+            if feed.part(part, 630_000).is_some() {
+                at = Some(feed.start + Duration::from_micros(1_000_000 + part * PART_US + 630_000));
+                break;
+            }
+        }
+        let after = at.expect("moved for") - stall;
+        assert!(
+            (Duration::from_millis(1_000)..Duration::from_millis(1_100)).contains(&after),
+            "a step judged {after:?} after it began"
         );
     }
 
     /// rm/place3 (1): lateness that the edge's switch cures (it settles in
-    /// about 0.3 s; here 1.4 s, parts up to 1.4 s late) is never moved for.
+    /// about 0.3 s; here 0.25 s of growth, parts up to 0.63 s late, cured
+    /// within the second) is never moved for.
     #[test]
     fn lateness_cured_within_the_settle_is_not_moved_for() {
         let mut feed = Feed::new();
@@ -545,12 +566,12 @@ mod tests {
             feed.part(part, 30_000);
         }
         for (index, part) in (240..400).enumerate() {
-            // 1 s of growing lateness (up to 1.35 s), then the backlog comes
-            // in a burst and the parts are on time again.
-            let delay = if index < 12 {
+            // Growing lateness (up to 0.63 s), then the backlog comes in a
+            // burst and the parts are on time again.
+            let delay = if index < 6 {
                 30_000 + index as u64 * 120_000
             } else {
-                1_350_000_u64.saturating_sub((index as u64 - 11) * 40_000).max(30_000)
+                630_000_u64.saturating_sub((index as u64 - 5) * 40_000).max(30_000)
             };
             assert_eq!(feed.part(part, delay), None, "part {part}");
         }
