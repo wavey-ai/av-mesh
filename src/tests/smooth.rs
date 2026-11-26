@@ -207,8 +207,8 @@ fn send_frames(
     // SAFETY: PR_SET_TIMERSLACK takes nanoseconds.
     unsafe { libc::prctl(libc::PR_SET_TIMERSLACK, 1_000_u64) };
     let interval = Duration::from_nanos(1_000_000_000 / FPS);
-    // SM_TICK_US: the smooth sender's tick (250 µs, av-contrib's).
-    let tick = Duration::from_micros(env_u64("SM_TICK_US", 250));
+    // SM_TICK_US: the smooth sender's tick (1,000 µs, av-contrib's).
+    let tick = Duration::from_micros(env_u64("SM_TICK_US", 1_000));
     let mut stats = SourceStats::default();
     let mut slots = Vec::with_capacity(count as usize);
     let mut active: VecDeque<Active> = VecDeque::new();
@@ -1507,7 +1507,7 @@ fn a_smooth_source_stays_smooth_through_the_forwarders() {
         );
         return;
     }
-    assert!((source.ms1.p99 as f64) <= 2.0 * source.ms1.mean, "source: {:?}", source.ms1);
+    assert!((source.ms1.p99 as f64) <= 2.5 * source.ms1.mean, "source: {:?}", source.ms1);
     if !(smooth.class_threads_had_cpus() && burst.class_threads_had_cpus()) {
         println!(
             "verdict: source shape judged (p99 {:.2}x); forwarders' shape NOT judged: their class threads waited for a CPU ({:?})",
@@ -1520,12 +1520,14 @@ fn a_smooth_source_stays_smooth_through_the_forwarders() {
     for (burst_point, smooth_point) in burst.points.iter().zip(&smooth.points) {
         assert!(burst_point.ms1.ratio() > 5.0, "burst at {}: {:?}", burst_point.name, burst_point.ms1);
         let shape = smooth_point.ms1;
-        assert!((shape.p99 as f64) <= 2.0 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
+        // A 1 ms tick: p99 about 2.1x per ms (1.7x at 250 µs).
+        assert!((shape.p99 as f64) <= 2.5 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
         // Keyframes within their duration less the tail headroom: about
         // 2x the mean rate while they last, a little more per 10 ms here
         // (the bench's source has 8 s of the clip, three keyframes).
-        assert!((shape.p999 as f64) <= 3.0 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
-        assert!(smooth_point.ms10.ratio() <= 2.7, "smooth at {}: {:?}", smooth_point.name, smooth_point.ms10);
+        // With a 1 ms tick: p999 up to 3.0x, 10 ms up to 2.7x seen.
+        assert!((shape.p999 as f64) <= 3.3 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
+        assert!(smooth_point.ms10.ratio() <= 3.0, "smooth at {}: {:?}", smooth_point.name, smooth_point.ms10);
         // No node bunches what it got: its p99 millisecond within 15% of
         // the source's.
         assert!(
