@@ -365,3 +365,189 @@ async fn a_held_viewer_s_record_keeps_every_session_s_parts() {
     problems.extend(run(RAPTORQ, 113).await.1);
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+// ------------------------------------------------- the lanes' hand-over
+
+/// A viewer for [`no_part_is_left_to_neither_lane`]: one leg at `first`
+/// until `move_to` is asked for (`moving` set), then a leg at that edge
+/// from the part after its newest, as a mover's replacement asks, and the
+/// first leg released. What came out, in order: each part's length and
+/// number, and the copies the receiver took twice.
+async fn view_and_move(
+    first: SocketAddr,
+    move_to: Option<SocketAddr>,
+    moving: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> (Vec<(usize, u64)>, u64) {
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(16 << 20);
+    let mut session = UdpSession::new(SessionConfig::new(STREAM), Instant::now());
+    let mut outbox: Vec<(SocketAddr, Vec<u8>)> = Vec::new();
+    let start = LegStart {
+        from: StartFrom::AfterNewest,
+        token: None,
+        token_wait: Duration::from_millis(500),
+    };
+    session.add_leg(LegKey(1), "a", first, start, Instant::now(), &mut |to, datagram| {
+        outbox.push((to, datagram.to_vec()))
+    });
+    let mut moved = false;
+    let mut out = Vec::new();
+    let mut buf = vec![0_u8; 65_536];
+    loop {
+        for (to, datagram) in outbox.drain(..) {
+            let _ = socket.send_to(&datagram, to).await;
+        }
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let now = Instant::now();
+        if let (Some(to), false) = (move_to, moved) {
+            if moving.load(Ordering::Relaxed) {
+                moved = true;
+                session.add_leg(LegKey(2), "b", to, start, now, &mut |to, datagram| {
+                    outbox.push((to, datagram.to_vec()))
+                });
+                session.release_leg(LegKey(1), now, &mut |to, datagram| {
+                    outbox.push((to, datagram.to_vec()))
+                });
+                continue;
+            }
+        }
+        session.poll_legs(now, &mut |to, datagram| outbox.push((to, datagram.to_vec())));
+        while session.next_event().is_some() {}
+        if !outbox.is_empty() {
+            continue;
+        }
+        let wait = session
+            .next_wake()
+            .saturating_duration_since(now)
+            .min(Duration::from_millis(5));
+        let Ok(Ok((len, peer))) = tokio::time::timeout(wait, socket.recv_from(&mut buf)).await
+        else {
+            continue;
+        };
+        session.on_datagram(peer, &buf[..len], Instant::now(), &mut |to, datagram| {
+            outbox.push((to, datagram.to_vec()))
+        });
+        while let Some(object) = session.next_object() {
+            if object.kind == UdpObjectKind::Part {
+                out.push((object.payload.len(), object.part));
+            }
+        }
+    }
+    session.leave(&mut |to, datagram| outbox.push((to, datagram.to_vec())));
+    for (to, datagram) in outbox.drain(..) {
+        let _ = socket.send_to(&datagram, to).await;
+    }
+    (out, session.receiver.duplicate_parts)
+}
+
+/// The integrator's lost part (int8, joins3 + cpuadmit3): every
+/// admission at both edges is held open 30 ms once its client is in the
+/// fast lane's snapshot, while the stream's parts are committed and
+/// forwarded (`LaneEdge::hold_admissions`). A viewer that joins a live
+/// stream, one that moves to the edge (its replacement leg names the part
+/// after its newest), and both held across a session start (numbered from
+/// 0): from the first part each takes, every part of each session comes
+/// out once, none skipped. On 53b739e a live join whose cache-fed lane
+/// sent the committed head during the hold had its position moved to the
+/// fast plane's live part + 1: the parts between went by neither lane.
+async fn no_part_is_left_to_neither_lane(lane: Lane, ip: u8) -> Vec<String> {
+    let hold = Duration::from_millis(30);
+    LaneEdge::hold_admissions(loopback(ip), hold);
+    LaneEdge::hold_admissions(loopback(ip + 1), hold);
+    // The video tee 120 µs a datagram behind (34 ms a 300 kB part): the
+    // commit of the fast plane's live part comes most of a part after it.
+    fn spin(config: &mut fast_plane::relay::RelayClassConfig) {
+        config.test_video_tee_spin_ns = 120_000;
+    }
+    let edge = LaneEdge::start_configured(loopback(ip), Duration::ZERO, 64, true, spin).await;
+    let other = LaneEdge::start_configured(loopback(ip + 1), Duration::ZERO, 64, true, spin).await;
+    let deadline_us = now_unix_us() + 300_000_000;
+    let stop = Arc::new(AtomicBool::new(false));
+    let moving = Arc::new(AtomicBool::new(false));
+    let base = now_unix_us();
+    let mut viewers: Vec<(&str, tokio::task::JoinHandle<(Vec<(usize, u64)>, u64)>)> = Vec::new();
+    let parts = lane.parts;
+    let at = |share: u64| parts * share / 10;
+    for session in 0..2 {
+        let epoch = base + session * 1_000_000;
+        let start = Instant::now();
+        for sequence in 0..parts {
+            tokio::time::sleep_until((start + lane.part * sequence as u32).into()).await;
+            let datagrams = symbols(lane, epoch, sequence, session, deadline_us);
+            edge.send(lane.video, &datagrams, false).await;
+            other.send(lane.video, &datagrams, false).await;
+            if session > 0 {
+                continue;
+            }
+            let (port, other_port) = (edge.client_port, other.client_port);
+            let spawn = |first, move_to| {
+                tokio::spawn(view_and_move(first, move_to, Arc::clone(&moving), Arc::clone(&stop)))
+            };
+            if sequence == at(1) {
+                // Keeps the edge's cache-fed sender running.
+                viewers.push(("early", spawn(port, None)));
+            } else if sequence == at(2) {
+                viewers.push(("mover", spawn(other_port, Some(port))));
+            } else if sequence == at(4) {
+                viewers.push(("join", spawn(port, None)));
+            } else if sequence == at(5) {
+                viewers.push(("join 2", spawn(port, None)));
+            } else if sequence == at(7) {
+                viewers.push(("join 3", spawn(port, None)));
+            } else if sequence == at(6) {
+                moving.store(true, Ordering::Relaxed);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+    }
+    stop.store(true, Ordering::Relaxed);
+    let mut problems = Vec::new();
+    for (name, viewer) in viewers {
+        let (out, receiver_duplicates) = viewer.await.unwrap();
+        for session in 0..2_u64 {
+            let mine: Vec<u64> = out
+                .iter()
+                .filter(|(len, _)| *len == len_of(lane, session))
+                .map(|(_, part)| *part)
+                .collect();
+            let Some(&first) = mine.iter().min() else {
+                problems.push(format!("{}: {name}: session {session}: no part", lane.name));
+                continue;
+            };
+            let from = if session == 0 { first } else { 0 };
+            let mut sorted = mine.clone();
+            sorted.sort_unstable();
+            let twice = sorted.windows(2).filter(|pair| pair[0] == pair[1]).count();
+            sorted.dedup();
+            let missing: Vec<u64> = (from..parts).filter(|part| sorted.binary_search(part).is_err()).collect();
+            if !missing.is_empty() || twice > 0 {
+                problems.push(format!(
+                    "{}: {name}: session {session}: from {from}, {} missing {:?}, {twice} twice (receiver duplicates {receiver_duplicates})",
+                    lane.name,
+                    missing.len(),
+                    &missing[..missing.len().min(12)]
+                ));
+            }
+        }
+    }
+    let joined_behind = edge.stats.admitted_live_behind.load(Ordering::Relaxed);
+    let joined_live = edge.stats.admitted_live.load(Ordering::Relaxed);
+    eprintln!("{}: live joins at the start {joined_live}, behind it {joined_behind}", lane.name);
+    edge.stop().await;
+    other.stop().await;
+    if !problems.is_empty() {
+        problems.push(format!("live joins at the start {joined_live}, behind it {joined_behind}"));
+    }
+    problems
+}
+
+/// See [`no_part_is_left_to_neither_lane`], on both lanes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_admission_leaves_no_part_to_neither_lane() {
+    let mut problems = no_part_is_left_to_neither_lane(COMPACT, 114).await;
+    problems.extend(no_part_is_left_to_neither_lane(RAPTORQ, 116).await);
+    assert!(problems.is_empty(), "{problems:#?}");
+}

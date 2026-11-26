@@ -205,6 +205,11 @@ pub(crate) struct EdgeUdpConfig {
     /// (`--client-udp-assign-confirms-per-source`, B 2.3): a load host
     /// confirms for every listener it runs from one address.
     pub assign_confirms_per_source: u32,
+    /// Tests: an admission waits this long more once the client is in the
+    /// fast lane's snapshot, before its start is chosen (the batched
+    /// rebuild held open while parts are committed and forwarded; 0 in a
+    /// node).
+    pub admission_hold: Duration,
 }
 
 impl EdgeUdpConfig {
@@ -236,6 +241,7 @@ impl EdgeUdpConfig {
             prompt_sender: true,
             assign: true,
             assign_confirms_per_source: DEFAULT_ASSIGN_CONFIRMS_PER_SOURCE,
+            admission_hold: Duration::ZERO,
         }
     }
 }
@@ -366,6 +372,9 @@ pub(crate) struct EdgeUdpStats {
     /// Joins of a live stream started at the fast plane's live part (not at
     /// the committed head behind it).
     pub admitted_live: AtomicU64,
+    /// Live joins whose cache-fed lane had begun before the start was
+    /// chosen: it goes on, and the fast lane takes over at the start.
+    pub admitted_live_behind: AtomicU64,
     /// Those of them that the stream's next part then started.
     pub waiting_anchored: AtomicU64,
     /// Clients kept (or taken back) within the move hold-down although the
@@ -3064,6 +3073,49 @@ fn live_part(router: &AppRouter, stream_id: u64, epoch: u64, committed: u64) -> 
 /// The fast plane's live part is fresh within this long.
 const LIVE_FRESH_US: u64 = 250_000;
 
+/// A live join's hand-over between the lanes, once its start is chosen
+/// (`start`, the part after the fast plane's live part): the fast lane takes
+/// the parts from `start` on, and the cache-fed lane every part before
+/// that it has begun. Its first part is `start` when the cache-fed lane
+/// sent it nothing while the threads' snapshot was rebuilt; otherwise the
+/// cache-fed lane goes on from where it is (the parts the threads forwarded
+/// before `start` were not this client's on the fast lane), and its first
+/// part stays `committed`, the one that lane sent first. Under the table's
+/// lock, so that the cache-fed sender cannot move it between the look and
+/// the change. Before (joins3 53b739e), the cache-fed position was moved to
+/// `start` whatever it had sent: a sender that took the committed head
+/// during the rebuild left the part after it to neither lane (the
+/// integrator's lost part 131, 3 of 40 with cpuadmit3's admission work).
+/// Returns the client's first part, for its `OK`.
+fn live_start(
+    table: &Table,
+    stream_id: u64,
+    peer: SocketAddr,
+    fast: &FastClient,
+    committed: u64,
+    start: u64,
+    stats: &EdgeUdpStats,
+) -> u64 {
+    let mut table = table.lock().unwrap();
+    let Some(subscriber) = table
+        .get_mut(&stream_id)
+        .and_then(|entry| entry.subscribers.get_mut(&peer))
+    else {
+        fast.set_fast_from(start);
+        return start;
+    };
+    fast.set_fast_from(start);
+    if subscriber.next_part == committed {
+        subscriber.next_part = start;
+        subscriber.first_part = start;
+        stats.admitted_live.fetch_add(1, Ordering::Relaxed);
+        start
+    } else {
+        stats.admitted_live_behind.fetch_add(1, Ordering::Relaxed);
+        subscriber.first_part
+    }
+}
+
 /// The newest part of the stream's current session, never a late copy of
 /// an older session's part that the cache holds above it (stuck4k), and
 /// the session's source epoch (0 unknown).
@@ -3532,21 +3584,13 @@ async fn admit(
     if fast.is_some() && config.batched_admission {
         rebuilds.after_change(&sockets, &table).await;
     }
+    if !config.admission_hold.is_zero() {
+        tokio::time::sleep(config.admission_hold).await;
+    }
     let first_part = match fast.as_ref().filter(|_| at_live) {
         Some(fast) => {
             let start = live_part(&router, stream_id, epoch, first_part).unwrap_or(first_part);
-            fast.set_fast_from(start);
-            if let Some(subscriber) = table
-                .lock()
-                .unwrap()
-                .get_mut(&stream_id)
-                .and_then(|entry| entry.subscribers.get_mut(&peer))
-            {
-                subscriber.next_part = start;
-                subscriber.first_part = start;
-            }
-            stats.admitted_live.fetch_add(1, Ordering::Relaxed);
-            start
+            live_start(&table, stream_id, peer, fast, first_part, start, &stats)
         }
         None => first_part,
     };
