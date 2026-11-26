@@ -1366,7 +1366,12 @@ fn counts(nodes: &[Option<String>], edges: usize) -> Vec<usize> {
 /// (a) and (b): four viewers join within 100 ms on three edges; the edge
 /// with the most is throttled to 35 % of the stream's rate for 3 s.
 async fn join_and_throttle(base: u8, rules: bool) -> (Vec<usize>, usize, Vec<Figures>) {
-    let region = Region::start(base, 3, rules, heavy::HeavyConfig::default().egress_max_bps, false).await;
+    // rm/place3: heavy egress is counted at each leg's wire rate (about
+    // 1.3 times the media at the RaptorQ lane's repair); 750 Mbit/s, the
+    // deploy's figure outside London, keeps two 247 Mbit/s viewers an edge,
+    // as the 600 at the media rate did (at 600 a mover was refused
+    // `heavy-bytes` by an edge with one viewer and moved 0.3 s later).
+    let region = Region::start(base, 3, rules, 750_000_000, false).await;
     let sids: Vec<String> = (1..=4).map(|index| format!("viewer-{index}")).collect();
     let crowd = Crowd::join(&region, &sids, STREAM, rules, Duration::from_millis(25)).await;
     for _ in 0..30 {
