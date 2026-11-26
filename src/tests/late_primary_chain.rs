@@ -347,6 +347,19 @@ async fn start_node(
     lease: Option<Arc<LeaseChildren>>,
     controller: Option<RelayFailoverController>,
 ) -> Node {
+    start_node_with_lane(name, dispatch, sockets, forwards, lease, controller, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_node_with_lane(
+    name: &str,
+    dispatch: RelayUdpDispatch,
+    sockets: Vec<fast_plane::relay::ClassSocket>,
+    forwards: Vec<(SocketAddr, RelayForwardRole)>,
+    lease: Option<Arc<LeaseChildren>>,
+    controller: Option<RelayFailoverController>,
+    edge_clients: Option<Arc<fast_plane::edge_clients::EdgeFastLane>>,
+) -> Node {
     let endpoints: Vec<RelayForwardEndpoint> = forwards
         .into_iter()
         .map(|(target, role)| RelayForwardEndpoint {
@@ -403,6 +416,7 @@ async fn start_node(
             video_socket_buffer_ms: 0,
             trim_forwarded_repair: false,
             lease,
+            edge_clients,
             ..Default::default()
         },
     ));
@@ -453,6 +467,115 @@ fn bind_one_path(ip: Ipv4Addr) -> Vec<fast_plane::relay::ClassSocket> {
         }
     }
     panic!("no free ports");
+}
+
+// ------------------------------------------------------------------ clients
+
+/// An edge's UDP client service on its fast lane (as `fast_lane::LaneEdge`
+/// runs one): returns where clients subscribe, and its task.
+async fn client_service(
+    cache: &Arc<LiveTsCache>,
+    lane: &Arc<fast_plane::edge_clients::EdgeFastLane>,
+    ip: Ipv4Addr,
+    shutdown_rx: watch::Receiver<()>,
+) -> (SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>) {
+    let mesh = Arc::new(
+        playlists::mesh::CacheMesh::new(
+            Arc::clone(&cache.chunk_cache),
+            playlists::mesh::CacheMeshConfig::new("lp-edge-lane", "us", unused_loopback_addr())
+                .with_role(playlists::mesh::CacheMeshRole::Edge),
+        )
+        .start()
+        .await
+        .unwrap(),
+    );
+    let router = app_router_for_tests(Arc::clone(cache), mesh);
+    let sockets = bind_edge_class_sockets_with(SocketAddr::from((ip, 0)), 8 << 20, cache.stream_classes(), true)
+        .unwrap()
+        .with_fast_lane(Some(Arc::clone(lane)));
+    let addr = sockets
+        .class_socket(fast_plane::TrafficClass::Audio)
+        .local_addr()
+        .unwrap();
+    let stats = Arc::clone(&router.edge_udp_stats);
+    let mut config = edge_udp::EdgeUdpConfig::with_defaults(1_200, 8);
+    config.playout = Duration::from_millis(500);
+    let task = tokio::spawn(edge_udp::run_edge_udp(sockets, router, config, stats, Vec::new(), shutdown_rx));
+    (addr, task)
+}
+
+/// A UDP 4K viewer on an edge's fast lane (send_stall's client): when each
+/// part became whole at it.
+fn udp_viewer(edge: SocketAddr, stream_id: u64, stop: Arc<AtomicBool>) -> HashMap<u64, u64> {
+    use av_mesh::client_udp::{Control, ObjectKind as UdpObjectKind, ObjectReceiver, RepairPolicy};
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _ = SockRef::from(&socket).set_recv_buffer_size(64 << 20);
+    socket.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+    let subscribe = |token| {
+        Control::Subscribe {
+            stream_id,
+            from_part: None,
+            repair: RepairPolicy::default(),
+            token,
+            fast_lane: true,
+            compact: None,
+            others: Vec::new(),
+            resume: false,
+        }
+        .encode()
+    };
+    let mut buf = vec![0_u8; 65_536];
+    let mut complete = HashMap::new();
+    let token = loop {
+        let _ = socket.send_to(&subscribe(None), edge);
+        match socket.recv_from(&mut buf) {
+            Ok((len, _)) => {
+                if let Some(Control::Token { token, .. }) = Control::decode(&buf[..len]) {
+                    break token;
+                }
+            }
+            Err(_) if stop.load(Ordering::Relaxed) => return complete,
+            Err(_) => {}
+        }
+    };
+    let _ = socket.send_to(&subscribe(Some(token)), edge);
+    socket.set_nonblocking(true).unwrap();
+    let mut receiver = ObjectReceiver::new();
+    let mut batch = fast_plane::sys::RecvBatch::new();
+    let fd = socket.as_raw_fd();
+    let mut last_keep = Instant::now();
+    loop {
+        if fast_plane::sys::wait_readable(&[fd], 20).unwrap_or(0) == 0 {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        if last_keep.elapsed() > Duration::from_millis(500) {
+            // Keep the subscription (a client renews it).
+            let _ = socket.send_to(&subscribe(Some(token)), edge);
+            last_keep = Instant::now();
+        }
+        loop {
+            let count = batch.recv(&socket).unwrap_or(0);
+            let now = now_unix_us();
+            for index in 0..count {
+                let data = batch.data(index);
+                if Control::decode(data).is_some() {
+                    continue;
+                }
+                if let Some(object) = receiver.push(av_mesh::client_compact::LegId::FIRST, data) {
+                    if object.kind == UdpObjectKind::Part {
+                        complete.entry(object.part).or_insert(now);
+                    }
+                }
+            }
+            if count < fast_plane::sys::RECV_BATCH {
+                break;
+            }
+        }
+    }
+    let _ = socket.send_to(&Control::Unsubscribe { stream_id, token }.encode(), edge);
+    complete
 }
 
 // ------------------------------------------------------------------ parts
@@ -645,6 +768,12 @@ pub(super) enum Case {
     Short600,
     /// Chain A at 50 % for 500 ms every 2 s for a minute.
     Repeat,
+    /// int8 b3: chain A at 50 % for 6 s, then 25 s later chain B (the
+    /// switched edge's new chain, the other edge's primary), two edges.
+    Alt2,
+    /// int8 b3: an edge with no subscriber for the 4K stream (it leases the
+    /// audio only), no dip: it must not switch.
+    NoSub,
 }
 
 impl Case {
@@ -660,6 +789,8 @@ impl Case {
             "short300" => Self::Short300,
             "short600" => Self::Short600,
             "repeat" => Self::Repeat,
+            "alt2" => Self::Alt2,
+            "nosub" => Self::NoSub,
             other => panic!("unknown case {other}"),
         }
     }
@@ -676,6 +807,8 @@ impl Case {
             Self::Short300 => "short300",
             Self::Short600 => "short600",
             Self::Repeat => "repeat",
+            Self::Alt2 => "alt2",
+            Self::NoSub => "nosub",
         }
     }
 
@@ -700,6 +833,8 @@ impl Case {
             Self::Pause | Self::Clean => (20, vec![], vec![]),
             Self::Dead => (12, vec![dip(0, 12_000, 0.0)], vec![]),
             Self::Short300 => (16, vec![dip(8, 300, 0.5)], vec![]),
+            Self::Alt2 => (42, vec![dip(8, 6_000, 0.5)], vec![dip(33, 6_000, 0.5)]),
+            Self::NoSub => (20, vec![], vec![]),
             Self::Short600 => (16, vec![dip(8, 600, 0.5)], vec![]),
             Self::Repeat => (
                 70,
@@ -781,6 +916,10 @@ pub(super) struct Run {
     pub(super) media_mbit: f64,
     pub(super) kernel_dropped: u64,
     pub(super) tee_dropped: u64,
+    /// Each UDP viewer's completion of each part (two-edge cases).
+    pub(super) udp_viewers: Vec<(String, Vec<Option<u64>>)>,
+    /// The second edge's late rule at the end.
+    pub(super) edge2_late: Option<late_primary::LateSnapshot>,
 }
 
 /// CPU seconds of this process's threads whose name starts with `prefix`.
@@ -871,9 +1010,23 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
     let edge_ip = loopback(2);
     let (ra_ip, rb_ip) = (loopback(1), loopback(3));
     let (edge_ports, edge_sockets) = bind_edge_class_ports(edge_ip);
-    let warm_mb = if late_rule { 12 } else { 0 };
+    // A second edge (int8 b3's new-edge-2: chain B its primary, and a UDP
+    // viewer on each edge): for alt2 and nosub, or LP_EDGE2.
+    let two_edges = matches!(case, Case::Alt2 | Case::NoSub) || std::env::var_os("LP_EDGE2").is_some();
+    let edge2_ip = loopback(4);
+    let edge2_sockets = two_edges.then(|| {
+        fast_plane::relay::bind_class_sockets(
+            SocketAddr::from((edge2_ip, edge_ports[0])),
+            Some(SocketAddr::from((edge2_ip, edge_ports[1]))),
+            OFFSET,
+            4 << 20,
+        )
+        .expect("the second edge's ports")
+    });
+    let warm_mb = if late_rule { 16 } else { 0 };
     let lease_a = lease_at(ra_ip, edge_ports, &[edge_ip], warm_mb);
-    let lease_b = lease_at(rb_ip, edge_ports, &[], warm_mb);
+    let edge2_primary = [edge2_ip];
+    let lease_b = lease_at(rb_ip, edge_ports, if two_edges { &edge2_primary[..] } else { &[][..] }, warm_mb);
     let served = ServedSubscription {
         child: SocketAddr::from((edge_ip, 9_101)),
         stream_id: STREAM,
@@ -887,9 +1040,30 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
         stream_id: AUDIO_STREAM,
         ..served
     };
-    let leased: Vec<ServedSubscription> = if audio { vec![served, served_audio] } else { vec![served] };
+    let mut leased: Vec<ServedSubscription> = if audio { vec![served, served_audio] } else { vec![served] };
+    if two_edges {
+        let child = SocketAddr::from((edge2_ip, 9_101));
+        leased.push(ServedSubscription { child, ..served });
+        leased.push(ServedSubscription { child, ..served_audio });
+    }
     lease_a.rebuild(&leased);
     lease_b.rebuild(&leased);
+    // nosub (int8 b3's new-edge-3): the second edge takes the 4K stream for
+    // its first seconds and then has no viewer of it: both forwarders drop
+    // its lease of it (its audio stays).
+    let unlease = (case == Case::NoSub).then(|| {
+        let (lease_a, lease_b) = (Arc::clone(&lease_a), Arc::clone(&lease_b));
+        let kept: Vec<ServedSubscription> = leased
+            .iter()
+            .copied()
+            .filter(|lease| !(lease.child.ip() == std::net::IpAddr::V4(edge2_ip) && lease.stream_id == STREAM))
+            .collect();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(6));
+            lease_a.rebuild(&kept);
+            lease_b.rebuild(&kept);
+        })
+    });
     let (shutdown_tx, shutdown_rx) = watch::channel(());
     // The regional forwarders' lease failover listeners.
     let listen = |rt: &tokio::runtime::Runtime, ip: Ipv4Addr, lease: &Arc<LeaseChildren>| {
@@ -956,14 +1130,75 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
         .unwrap();
         RelayFailoverController::bind(&args).await.unwrap().unwrap()
     });
-    let edge = rt_edge.block_on(start_node(
+    let lane1 = two_edges.then(|| fast_plane::edge_clients::EdgeFastLane::new(0));
+    let edge = rt_edge.block_on(start_node_with_lane(
         "lp-edge",
         edge_dispatch(lease_addr(&lease_a), lease_addr(&lease_b)),
         edge_sockets,
         vec![(viewer_link.parent_target(), RelayForwardRole::All)],
         None,
         Some(controller),
+        lane1.clone(),
     ));
+    // The second edge: chain B's forwarder its primary, its own controller.
+    let rt_edge2 = runtime("lp-edge2");
+    let edge2 = edge2_sockets.map(|sockets| {
+        let controller = rt_edge2.block_on(async {
+            let args = Args::try_parse_from([
+                "av-mesh".to_owned(),
+                "--relay-failover-controller".to_owned(),
+                format!("{edge2_ip}:0={listener_a}"),
+                "--relay-topology-generation".to_owned(),
+                FAST_GENERATION.to_string(),
+                "--relay-subscription-id".to_owned(),
+                FAST_SUBSCRIPTION.to_string(),
+                "--relay-primary-silence-ms".to_owned(),
+                "100".to_owned(),
+                "--relay-primary-recovery-ms".to_owned(),
+                "500".to_owned(),
+                "--relay-secondary-warm-ms".to_owned(),
+                "300".to_owned(),
+                "--relay-failover-heartbeat-ms".to_owned(),
+                "25".to_owned(),
+                "--relay-failover-lease-ms".to_owned(),
+                "300".to_owned(),
+                "--relay-primary-peer".to_owned(),
+                lease_addr(&lease_b).to_string(),
+                "--relay-secondary-peer".to_owned(),
+                lease_addr(&lease_a).to_string(),
+                "--relay-failover-primary-target".to_owned(),
+                listener_b.to_string(),
+                "--late-primary".to_owned(),
+                late_rule.to_string(),
+            ])
+            .unwrap();
+            RelayFailoverController::bind(&args).await.unwrap().unwrap()
+        });
+        let lane = fast_plane::edge_clients::EdgeFastLane::new(1);
+        let node = rt_edge2.block_on(start_node_with_lane(
+            "lp-edge2",
+            edge_dispatch(lease_addr(&lease_b), lease_addr(&lease_a)),
+            sockets,
+            Vec::new(),
+            None,
+            Some(controller),
+            Some(Arc::clone(&lane)),
+        ));
+        (node, lane)
+    });
+    // A UDP viewer on each edge's fast lane (two-edge cases).
+    let mut services = Vec::new();
+    let mut viewer_addrs: Vec<(String, SocketAddr)> = Vec::new();
+    if let (Some(lane1), Some((edge2, lane2))) = (&lane1, &edge2) {
+        for (name, rt, cache, lane, ip) in [
+            ("viewer-edge1", rt_edge, &edge.cache, lane1, edge_ip),
+            ("viewer-edge2", &rt_edge2, &edge2.cache, lane2, edge2_ip),
+        ] {
+            let (addr, task) = rt.block_on(client_service(cache, lane, ip, shutdown_rx.clone()));
+            services.push(task);
+            viewer_addrs.push((name.to_string(), addr));
+        }
+    }
 
     // The first hop's egress shapers, then the regional forwarders.
     let mut egress_a = Egress::bind(2);
@@ -1079,6 +1314,15 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
             (late, bytes)
         })
     };
+    let viewers_stop = Arc::new(AtomicBool::new(false));
+    let viewer_threads: Vec<(String, std::thread::JoinHandle<HashMap<u64, u64>>)> = viewer_addrs
+        .iter()
+        .filter(|(name, _)| !(case == Case::NoSub && name == "viewer-edge2"))
+        .map(|(name, addr)| {
+            let (addr, stop) = (*addr, Arc::clone(&viewers_stop));
+            (name.clone(), std::thread::spawn(move || udp_viewer(addr, STREAM, stop)))
+        })
+        .collect();
     let edge_cpu_before = thread_cpu_s("lp-edge");
     let process_cpu_before = process_cpu_s();
     let audio_thread = audio.then(|| {
@@ -1111,6 +1355,17 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
     let process_cpu_s = process_cpu_s() - process_cpu_before;
     sampling.store(false, Ordering::Relaxed);
     let (late, bytes) = sampler.join().unwrap();
+    viewers_stop.store(true, Ordering::Relaxed);
+    if let Some(thread) = unlease {
+        let _ = thread.join();
+    }
+    let udp_seen: Vec<(String, HashMap<u64, u64>)> = viewer_threads
+        .into_iter()
+        .map(|(name, thread)| (name, thread.join().unwrap_or_default()))
+        .collect();
+    let edge2_late = edge2
+        .as_ref()
+        .map(|(node, _)| node.cache.relay_ingress_snapshot().late_primary);
 
     // Every decode of each part number (a new session numbers from 0
     // again): a part's is the first at or after its send.
@@ -1205,6 +1460,12 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
         rt.block_on(node.stop());
     }
     rt_viewer.block_on(viewer.stop());
+    if let Some((node, _)) = edge2 {
+        rt_edge2.block_on(node.stop());
+    }
+    for task in services {
+        task.abort();
+    }
     let mut dips: Vec<(char, Dip)> = dips_a.into_iter().map(|dip| ('A', dip)).collect();
     dips.extend(dips_b.into_iter().map(|dip| ('B', dip)));
     dips.sort_by_key(|(_, dip)| dip.from_ms);
@@ -1230,6 +1491,17 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
         media_mbit,
         kernel_dropped,
         tee_dropped,
+        udp_viewers: udp_seen
+            .into_iter()
+            .map(|(name, seen)| {
+                let decoded = parts
+                    .iter()
+                    .map(|part| (part.epoch == 0).then(|| seen.get(&part.number).copied()).flatten())
+                    .collect();
+                (name, decoded)
+            })
+            .collect(),
+        edge2_late,
     }
 }
 
@@ -1302,10 +1574,12 @@ impl Run {
             .iter()
             .map(|(at, s)| {
                 format!(
-                    "t={:.0} ticks {}/{} trail {:.0} other late {:.0} (max {:.0}) | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} | trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms",
+                    "t={:.0} ticks {}/{} trail {:.0} other late {:.0} (max {:.0}) | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} | late rose {:.0} trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms (here {:.0} there {:.0})",
                     ms(*at), s.continuous_ticks, s.measured_ticks, s.trail_us as f64 / 1e3, s.other_late_us as f64 / 1e3, s.max_other_late_us as f64 / 1e3, s.late_detected, s.promoted, s.caught_up, s.demoted, s.reverted, s.held_off, s.both_late, s.restored,
-                    ms(s.last_trail_began_us), ms(s.last_detected_us), ms(s.last_first_source_us), ms(s.last_caught_up_us),
-                    s.last_trail_at_detection_us as f64 / 1e3
+                    ms(s.last_late_rose_us), ms(s.last_trail_began_us), ms(s.last_detected_us), ms(s.last_first_source_us), ms(s.last_caught_up_us),
+                    s.last_trail_at_detection_us as f64 / 1e3,
+                    s.last_late_here_at_detection_us as f64 / 1e3,
+                    s.last_late_there_at_detection_us as f64 / 1e3
                 )
             })
             .collect()
@@ -1351,7 +1625,37 @@ impl Run {
         })
     }
 
+    /// The UDP viewers' scores (two-edge cases).
+    pub(super) fn viewer_scores(&self) -> Vec<(String, Score)> {
+        self.udp_viewers
+            .iter()
+            .map(|(name, decoded)| (name.clone(), Self::score_of(&self.parts, &self.first_us, decoded, self.measured_from)))
+            .collect()
+    }
+
     pub(super) fn row(&self) -> String {
+        let mut row = self.row_edge();
+        for (name, score) in self.viewer_scores() {
+            row.push_str(&format!(
+                "\n    {name}: whole {}/{}, median {:.0} ms, worst late {:.0} ms, gap {:.0} ms, missing {:?}",
+                score.measured - score.missing.len(),
+                score.measured,
+                score.median_ms,
+                score.worst_late_ms,
+                score.worst_gap_ms,
+                &score.missing[..score.missing.len().min(8)]
+            ));
+        }
+        if let Some(late) = self.edge2_late {
+            row.push_str(&format!(
+                "\n    edge2 late rule: late {} promoted {} caught up {} demoted {} reverted {} held off {} both late {} restored {} max trail {:.0} ms",
+                late.late_detected, late.promoted, late.caught_up, late.demoted, late.reverted, late.held_off, late.both_late, late.restored, late.max_trail_us as f64 / 1e3
+            ));
+        }
+        row
+    }
+
+    fn row_edge(&self) -> String {
         let edge = self.edge_score();
         let last = self.late.last().map(|(_, s)| *s).unwrap_or_default();
         format!(

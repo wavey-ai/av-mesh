@@ -1596,3 +1596,86 @@ async fn a_killed_parent_s_age_grows_and_the_other_s_does_not() {
     );
     edge.stop().await;
 }
+
+/// int8 b3: a lease that lapsed once (the listener held up for longer than
+/// the lease by replays it ran inline) refused every renewal after it: the
+/// lapse recorded the forwarder's own mode (repair) under the child's last
+/// transition, so the child's next command (that transition, sources) was
+/// "stale". new-edge-2 lost 26 parts, its viewer moved. A renewal of the
+/// transition the child still holds applies it again, for a secondary's
+/// promotion (RLF1) and for a primary's demotion (RLDP).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_that_lapsed_once_is_renewed_by_the_child_s_next_command() {
+    let (secondary_ip, primary_ip) = (loopback(2), loopback(3));
+    let (ports, _children) = bind_lease_children(&[secondary_ip, primary_ip]).await;
+    let lease = LeaseChildren::bind(
+        LeaseChildConfig {
+            bind: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            child_ports: ports,
+            class_port_offset: OFFSET,
+            primary_children: vec![IpAddr::V4(primary_ip)],
+            max_children: 4,
+            ranked: true,
+            warm_hold_us: 1_000_000,
+        },
+        4 << 20,
+    )
+    .unwrap();
+    lease.rebuild(&[served(secondary_ip, 4001), served(primary_ip, 4001)]);
+    let listener = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let (shutdown_tx, shutdown_rx) = watch::channel(());
+    tokio::spawn(fast_control::run_lease_failover_listener(
+        listener,
+        Arc::clone(&lease),
+        TopologyGeneration::new(FAST_GENERATION).unwrap(),
+        SubscriptionId::new(FAST_SUBSCRIPTION).unwrap(),
+        shutdown_rx,
+    ));
+    const LEASE_US: u64 = 100_000;
+    let promote = FailoverLeaseCommand::new(
+        TopologyGeneration::new(FAST_GENERATION).unwrap(),
+        SubscriptionId::new(FAST_SUBSCRIPTION).unwrap(),
+        7,
+        now_unix_us(),
+        LEASE_US,
+        FailoverForwardMode::SourceAndRepair,
+    )
+    .unwrap()
+    .encode();
+    let demote = fast_plane::lease::PrimaryDemotion {
+        generation: FAST_GENERATION,
+        subscription_id: FAST_SUBSCRIPTION,
+        transition_id: 9,
+        lease_us: LEASE_US,
+        demoted: true,
+    }
+    .encode();
+    let secondary = UdpSocket::bind((secondary_ip, 0)).await.unwrap();
+    let primary = UdpSocket::bind((primary_ip, 0)).await.unwrap();
+    secondary.send_to(&promote, listener_addr).await.unwrap();
+    primary.send_to(&demote, listener_addr).await.unwrap();
+    wait_until("promoted and demoted", || {
+        let stats = lease.stats.snapshot();
+        stats.promotions == 1 && stats.primary_demotions == 1
+    })
+    .await;
+    // No renewal for three leases: both lapse.
+    tokio::time::sleep(Duration::from_micros(3 * LEASE_US)).await;
+    wait_until("both lapsed", || {
+        let stats = lease.stats.snapshot();
+        stats.demotions == 1 && stats.primary_restores == 1
+    })
+    .await;
+    // The children renew the transitions they hold.
+    secondary.send_to(&promote, listener_addr).await.unwrap();
+    primary.send_to(&demote, listener_addr).await.unwrap();
+    wait_until("renewed", || {
+        let stats = lease.stats.snapshot();
+        stats.promotions == 2 && stats.primary_demotions == 2
+    })
+    .await;
+    let stats = lease.stats.snapshot();
+    assert_eq!((stats.commands_rejected, stats.demotions_rejected), (0, 0), "{stats:?}");
+    let _ = shutdown_tx.send(());
+}

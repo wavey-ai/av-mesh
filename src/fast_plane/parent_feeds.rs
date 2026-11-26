@@ -1223,7 +1223,15 @@ impl ParentFeeds {
                 rx_us: head.source_head_rx_us,
             };
             match out.iter_mut().find(|known| known.stream_id == stream_id) {
-                Some(known) if entry.deadline_us > known.deadline_us => *known = entry,
+                // The newest part, and of one part come by two parents the
+                // copy that came first: this node's own newest source part,
+                // not a later chain's copy of it.
+                Some(known)
+                    if entry.deadline_us > known.deadline_us
+                        || (entry.deadline_us == known.deadline_us && entry.rx_us < known.rx_us) =>
+                {
+                    *known = entry;
+                }
                 Some(_) => {}
                 None => out.push(entry),
             }
