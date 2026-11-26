@@ -4352,6 +4352,7 @@ mod tests {
                     waiting: false,
                     restarted: false,
                     session: None,
+                    upstream_late: false,
                 }
                 .encode();
                 harness.datagram(from, &ok, 0.2);

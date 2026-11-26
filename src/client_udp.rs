@@ -382,6 +382,13 @@ pub enum Control {
         /// after the data it describes). `None` from an edge older than it,
         /// whose bare `s=1` the client takes as before.
         session: Option<u64>,
+        /// rm/place3: the lateness of the stream is upstream of this edge on
+        /// every chain that feeds it (`u=1`): both its parents run late (the
+        /// edge's late-primary rule, `both_late`), and for 2 s after. Every
+        /// edge of a region shares those chains, so a client does not move
+        /// for late or missing parts while it holds. An edge that does not
+        /// judge its parents never says it; an older client skips the word.
+        upstream_late: bool,
     },
     Waiting {
         stream_id: u64,
@@ -540,15 +547,17 @@ impl Control {
                 waiting,
                 restarted,
                 session,
+                upstream_late,
             } => format!(
-                "{CONTROL_PREFIX}OK {stream_id} {next_part}{}{}{}{}",
+                "{CONTROL_PREFIX}OK {stream_id} {next_part}{}{}{}{}{}",
                 if *compact { " C" } else { "" },
                 if *waiting { " w=1" } else { "" },
                 if *restarted { " s=1" } else { "" },
                 match session {
                     Some(epoch) => format!(" e={epoch}"),
                     None => String::new(),
-                }
+                },
+                if *upstream_late { " u=1" } else { "" },
             ),
             Self::Waiting {
                 stream_id,
@@ -772,11 +781,13 @@ impl Control {
                     words.next();
                 }
                 let (mut waiting, mut restarted, mut session) = (None, None, None);
+                let mut upstream_late = None;
                 for word in words.by_ref() {
                     match field(word)? {
                         ("w", value) => once(&mut waiting, flag(value)?)?,
                         ("s", value) => once(&mut restarted, flag(value)?)?,
                         ("e", value) => once(&mut session, value.parse::<u64>().ok()?)?,
+                        ("u", value) => once(&mut upstream_late, flag(value)?)?,
                         _ => {}
                     }
                 }
@@ -787,6 +798,7 @@ impl Control {
                     waiting: waiting.unwrap_or(false),
                     restarted: restarted.unwrap_or(false),
                     session,
+                    upstream_late: upstream_late.unwrap_or(false),
                 }
             }
             "WAIT" => {
@@ -2288,6 +2300,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             },
             Control::Subscribed {
                 stream_id: 9,
@@ -2296,6 +2309,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             },
             Control::Waiting {
                 stream_id: 9,
@@ -2341,6 +2355,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             })
         );
         // The compact word comes after F1, once.
@@ -2926,6 +2941,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             },
             Control::Subscribed {
                 stream_id: 9,
@@ -2934,6 +2950,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             },
             Control::Waiting {
                 stream_id: 9,
@@ -3056,6 +3073,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             })
         );
         // An unknown field stands among the known ones.

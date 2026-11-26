@@ -314,8 +314,53 @@ impl EdgeNackBudget {
     }
 }
 
+/// rm/place3: whether the lateness of this edge's streams is upstream of it
+/// on every chain (both its parents late: the late-primary rule's
+/// `both_late`), held [`UPSTREAM_LATE_HOLD`] after it ends. Set only by a
+/// build that judges its parents; otherwise never, and the edge's `OK`s
+/// say nothing.
+#[derive(Debug, Default)]
+pub(crate) struct UpstreamLate {
+    state: std::sync::Mutex<(bool, Option<Instant>)>,
+    /// `OK`s that said so (`u=1`).
+    pub answers: AtomicU64,
+}
+
+/// rm/place3: the upstream lateness is said this long after it ends.
+pub(crate) const UPSTREAM_LATE_HOLD: Duration = Duration::from_secs(2);
+
+impl UpstreamLate {
+    /// The parents' state now: both late or not.
+    pub(crate) fn set(&self, both_late: bool, now: Instant) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.0 && !both_late {
+            state.1 = Some(now);
+        }
+        state.0 = both_late;
+    }
+
+    /// Whether an `OK` sent now says `u=1`.
+    pub(crate) fn now(&self, now: Instant) -> bool {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.0
+            || state
+                .1
+                .is_some_and(|ended| now.saturating_duration_since(ended) < UPSTREAM_LATE_HOLD)
+    }
+
+    fn answer(&self) -> bool {
+        let late = self.now(Instant::now());
+        if late {
+            self.answers.fetch_add(1, Ordering::Relaxed);
+        }
+        late
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct EdgeUdpStats {
+    /// rm/place3: the lateness upstream of this edge on every chain.
+    pub upstream_late: UpstreamLate,
     pub subscriptions: AtomicU64,
     pub refusals: AtomicU64,
     pub moves: AtomicU64,
@@ -2275,6 +2320,7 @@ impl EdgeControl {
                     waiting: false,
                     restarted: false,
                     session: None,
+                    upstream_late: self.stats.upstream_late.answer(),
                 },
                 RefreshAnswer::Move(reason) => Control::Move {
                     stream_id,
@@ -3605,6 +3651,7 @@ async fn admit(
             waiting: waiting_past.is_some(),
             restarted: false,
             session: None,
+            upstream_late: stats.upstream_late.answer(),
         },
     )
     .await;
@@ -4356,6 +4403,7 @@ async fn run_stream_sender(
                     // flow of it that the new parts opened already (the fast
                     // lane forwards them before this edge's commit).
                     session: (epoch != 0).then_some(epoch),
+                    upstream_late: false,
                 },
             )
             .await;
@@ -6541,6 +6589,22 @@ fn new_route(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// rm/place3: the edge says the lateness is upstream of it while both
+    /// its parents are late, and 2 s after; never otherwise.
+    #[test]
+    fn upstream_lateness_is_said_while_both_parents_are_late_and_2_s_after() {
+        let late = UpstreamLate::default();
+        let t0 = Instant::now();
+        assert!(!late.now(t0), "never said by an edge that does not judge its parents");
+        late.set(true, t0);
+        assert!(late.now(t0 + Duration::from_secs(10)));
+        let ended = t0 + Duration::from_secs(10);
+        late.set(false, ended);
+        late.set(false, ended + Duration::from_millis(500));
+        assert!(late.now(ended + Duration::from_millis(1_999)));
+        assert!(!late.now(ended + UPSTREAM_LATE_HOLD));
+    }
     use av_mesh::client_udp::AssignedCache;
 
     #[test]

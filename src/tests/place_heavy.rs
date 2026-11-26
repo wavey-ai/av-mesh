@@ -1457,8 +1457,10 @@ async fn join_and_throttle(base: u8, rules: bool) -> (Vec<usize>, usize, Vec<Fig
 /// spread 2+1+1 over three 2-vCPU edges by committed cost (cmpd8 b: both
 /// of a region's viewers and a reader on one edge, the other healthy).
 /// (b) The edge with two of them has its send side throttled for 3 s: its
-/// viewers move (`late-parts`) within about 1.5 s and hold under about
-/// 2 s, where without the rules they hold the stall and seconds more;
+/// viewers move (`late-parts`) 1 to 1.6 s in (rm/place3: only if still
+/// late 1 s after the lateness began; place240 moved 0.89-0.97 s in) and
+/// are never 2 s late, where without the rules they hold the stall and
+/// seconds more;
 /// the viewers of the other edges see nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 #[ignore = "247 Mbit/s in process: run alone, in release, on a quiet box"]
@@ -1492,7 +1494,13 @@ async fn heavy_viewers_spread_and_move_off_a_stalled_edge() {
             let (from, to, reason, at_ms) = &figure.moves[0];
             assert_eq!((from.as_str(), reason.as_str()), (throttled.as_str(), "late-parts"));
             assert_ne!(to, &throttled);
-            assert!(*at_ms < 2_000.0, "moved {at_ms} ms after the stall began: {figure:?}");
+            // rm/place3: a move only if still late 1 s after the lateness
+            // began (an edge's own switch from a late parent settles in
+            // about 0.3 s); place240 had it at 0.89-0.97 s.
+            assert!(
+                (1_000.0..1_600.0).contains(at_ms),
+                "moved {at_ms} ms after the stall began: {figure:?}"
+            );
             assert!(figure.worst_late_ms < 2_000.0, "{figure:?}");
             // 0 to 1 part was lost at the hand-over in the runs so far
             // (open: see place240.md).

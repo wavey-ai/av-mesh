@@ -392,6 +392,13 @@ struct Leg {
     /// When a datagram of this leg last delivered a part first.
     last_first: Option<Instant>,
     next_refresh: Instant,
+    /// rm/place3: the edge's last `OK` said the lateness is upstream of it on
+    /// every chain (`u=1`): since when it has said so without a break, and
+    /// when it last said it; and when a late episode last asked it again.
+    upstream_late: Option<(Instant, Instant)>,
+    upstream_asked_at: Option<Instant>,
+    /// A `refused-1s` of parts never whole held now for its `u=1`.
+    refusal_held: bool,
     passed_over: bool,
     hedge_due: bool,
     suspect: bool,
@@ -632,6 +639,7 @@ pub struct UdpSession {
     pub quality: QualityJudge,
     judged_leg: Option<LegId>,
     degraded_at: Option<Instant>,
+    upstream_held_at: Option<Instant>,
     quality_flows: u64,
     /// The slot of the leg whose datagram came last, and when.
     media_from: Option<(usize, Instant)>,
@@ -640,9 +648,21 @@ pub struct UdpSession {
     pub degraded_late: u64,
     pub degraded_missing: u64,
     pub distress_hints: u64,
+    /// rm/place3: verdicts (late or missing parts) and `refused-1s` failures
+    /// of parts never whole not acted on, because the leg's edge said the
+    /// lateness is upstream of it on every chain (`u=1`).
+    pub upstream_held: u64,
+    pub upstream_refusals_held: u64,
     /// The lateness of the last part [`Self::next_object`] gave, µs.
     pub last_lateness_us: Option<u64>,
 }
+
+/// rm/place3: an edge's `u=1` stands this long after its `OK`.
+pub const UPSTREAM_SAID_FOR: Duration = Duration::from_secs(3);
+/// rm/place3: at most this long of `u=1` without a break holds the rules.
+pub const UPSTREAM_HOLD_MAX: Duration = Duration::from_secs(30);
+/// rm/place3: a late episode asks the lone leg's edge again this often.
+pub const UPSTREAM_ASK_EVERY: Duration = Duration::from_millis(500);
 
 /// A released leg's second `UNSUB` goes this long after the first.
 const SECOND_UNSUB_AFTER: Duration = Duration::from_millis(20);
@@ -735,13 +755,27 @@ impl UdpSession {
             quality: QualityJudge::new(config.quality),
             judged_leg: None,
             degraded_at: None,
+            upstream_held_at: None,
             quality_flows: 1,
             media_from: None,
             degraded_late: 0,
             degraded_missing: 0,
             distress_hints: 0,
+            upstream_held: 0,
+            upstream_refusals_held: 0,
             last_lateness_us: None,
         }
+    }
+
+    /// rm/place3: whether the leg's edge says the lateness is upstream of
+    /// it on every chain now: its last `OK` said so, within
+    /// [`UPSTREAM_SAID_FOR`], and not for longer than [`UPSTREAM_HOLD_MAX`]
+    /// without a break (then the rules apply again).
+    fn upstream_late(leg: &Leg, now: Instant) -> bool {
+        leg.upstream_late.is_some_and(|(since, said)| {
+            now.saturating_duration_since(said) <= UPSTREAM_SAID_FOR
+                && now.saturating_duration_since(since) < UPSTREAM_HOLD_MAX
+        })
     }
 
     fn legs_iter(&self) -> impl Iterator<Item = &Leg> {
@@ -1042,6 +1076,9 @@ impl UdpSession {
             last_media: None,
             last_first: None,
             next_refresh: now,
+            upstream_late: None,
+            upstream_asked_at: None,
+            refusal_held: false,
             passed_over: false,
             hedge_due: false,
             suspect: false,
@@ -1299,6 +1336,7 @@ impl UdpSession {
         if !self.hold && !self.queued {
             let suspect_after = self.suspect_after();
             let live = self.legs_iter().filter(|leg| leg.is_live()).count();
+            let (mut refusals_held, mut refusals_ended) = (Vec::new(), Vec::new());
             for index in 0..MAX_LEGS {
                 let Some(leg) = self.legs[index].as_ref().filter(|leg| leg.is_live()) else {
                     continue;
@@ -1331,8 +1369,18 @@ impl UdpSession {
                         _ => false,
                     };
                 }
-                // Refusing: datagrams at the stream's rate, none taken.
-                if self.refusing(id, leg.ok_at.unwrap_or(leg.added_at), now) {
+                // Refusing: datagrams at the stream's rate, none taken (parts
+                // never whole are not counted while the edge says the
+                // lateness is upstream of it on every chain: rm/place3).
+                let upstream = Self::upstream_late(leg, now);
+                let (refusing, held) =
+                    self.refusing(id, leg.ok_at.unwrap_or(leg.added_at), now, upstream);
+                if held {
+                    refusals_held.push(index);
+                } else if leg.refusal_held {
+                    refusals_ended.push(index);
+                }
+                if refusing {
                     failed.push((index, LegFailure::Refusing, LegFailure::Refusing.reason().to_owned()));
                     continue;
                 }
@@ -1372,6 +1420,21 @@ impl UdpSession {
                 if suspect {
                     // The plans without it, at once.
                     self.plan_legs(now);
+                }
+            }
+            // rm/place3: refusals of parts never whole held for the edge's
+            // `u=1`, counted once a hold.
+            for index in refusals_held {
+                if let Some(leg) = self.legs[index].as_mut() {
+                    if !leg.refusal_held {
+                        leg.refusal_held = true;
+                        self.upstream_refusals_held += 1;
+                    }
+                }
+            }
+            for index in refusals_ended {
+                if let Some(leg) = self.legs[index].as_mut() {
+                    leg.refusal_held = false;
                 }
             }
             // Every leg silent: the silence says nothing about any one edge,
@@ -1441,6 +1504,25 @@ impl UdpSession {
             self.judged_leg = None;
             return;
         };
+        // rm/place3: in a late episode the lone leg's edge is asked again
+        // (a refresh, its `OK` says whether the lateness is upstream of it)
+        // every UPSTREAM_ASK_EVERY, so its word is known before the settle.
+        if self.quality.late_onset().is_some() {
+            if let Some(leg) = self
+                .legs
+                .iter_mut()
+                .flatten()
+                .find(|leg| leg.id == id && leg.state == State::Live)
+            {
+                if leg
+                    .upstream_asked_at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= UPSTREAM_ASK_EVERY)
+                {
+                    leg.upstream_asked_at = Some(now);
+                    leg.next_refresh = leg.next_refresh.min(now);
+                }
+            }
+        }
         if self.judged_leg != Some(id) {
             // A new lone leg: the window starts again.
             self.judged_leg = Some(id);
@@ -1457,6 +1539,23 @@ impl UdpSession {
             return;
         };
         let again = self.config.quality.window * 2;
+        // rm/place3: the edge says the lateness is upstream of it on every
+        // chain, which every edge of the region shares: no move, within the
+        // region or out of it (counted once a two windows).
+        let upstream = self
+            .legs_iter()
+            .find(|leg| leg.id == id)
+            .is_some_and(|leg| Self::upstream_late(leg, now));
+        if upstream {
+            if self
+                .upstream_held_at
+                .is_none_or(|at| now.saturating_duration_since(at) >= again)
+            {
+                self.upstream_held_at = Some(now);
+                self.upstream_held += 1;
+            }
+            return;
+        }
         if self
             .degraded_at
             .is_some_and(|at| now.saturating_duration_since(at) < again)
@@ -1508,7 +1607,9 @@ impl UdpSession {
     /// [`REFUSING_FOR`] (from its last taken, else from `since`), at least
     /// [`REFUSING_MIN_DATAGRAMS`] of them. (A leg whose datagrams stop is
     /// judged by the silence rules.)
-    fn refusing(&self, id: LegId, since: Instant, now: Instant) -> bool {
+    /// Whether the leg refuses (and whether a refusal of parts never whole
+    /// was held for the edge's `u=1`).
+    fn refusing(&self, id: LegId, since: Instant, now: Instant, upstream: bool) -> (bool, bool) {
         let (run, accepted) = self.receiver.compact.leg_refused(id);
         // The RaptorQ lane (stuck4k): its datagrams since a part of it was
         // last taken, whether refused or never whole.
@@ -1524,7 +1625,14 @@ impl UdpSession {
         let raptorq = untaken >= REFUSING_MIN_DATAGRAMS
             && untaken_since.is_some_and(|first| now.saturating_duration_since(first) >= REFUSING_FOR)
             && now.saturating_duration_since(last.unwrap_or(since)) >= REFUSING_FOR;
-        compact || raptorq
+        // rm/place3 (cmpd int8 r3): a leg added while both chains of the
+        // region ran capped got part of each part, never enough; it was
+        // failed `refused-1s` and moved, at the cap's end, though it refused
+        // nothing. Its edge says so: held.
+        if raptorq && !compact && upstream {
+            return (false, true);
+        }
+        (compact || raptorq, false)
     }
 
     /// Whether a live leg has stalled: its edge's `WAIT`s have shown the
@@ -2031,8 +2139,14 @@ impl UdpSession {
                 waiting,
                 restarted,
                 session,
+                upstream_late,
                 ..
             } => {
+                leg.upstream_late = if upstream_late {
+                    Some((leg.upstream_late.map_or(now, |(since, _)| since), now))
+                } else {
+                    None
+                };
                 if restarted && leg.is_live() {
                     // The edge started the leg again at a new session
                     // (joins). Named (`e=`): what is older than it goes,
@@ -2662,6 +2776,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         assert_eq!(
@@ -2775,6 +2890,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         session.on_datagram(edge(), &ok, at, &mut send);
@@ -2817,6 +2933,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         session.on_datagram(next, &ok, moved_at, &mut send);
@@ -2882,6 +2999,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             }
             .encode();
             session.on_datagram(edge(), &ok, now, &mut send);
@@ -2921,6 +3039,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             }
             .encode();
             session.on_datagram(edge(), &ok, now, &mut send);
@@ -2973,6 +3092,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         assert!(matches!(
@@ -3094,6 +3214,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         session.on_datagram(edge(), &ok, at, &mut send);
@@ -3241,6 +3362,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         assert_eq!(
@@ -3292,6 +3414,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         session.on_datagram(edge(), &ok, now, &mut send);
@@ -3359,6 +3482,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         session.on_datagram(edge(), &ok, now, &mut send);
@@ -3502,6 +3626,7 @@ mod tests {
             waiting: false,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode()
     }
@@ -4218,6 +4343,7 @@ mod tests {
                 waiting: false,
                 restarted: true,
                 session: Some(epoch),
+                upstream_late: false,
             }
             .encode()
         };
@@ -4293,6 +4419,7 @@ mod tests {
             waiting: true,
             restarted: false,
             session: None,
+            upstream_late: false,
         }
         .encode();
         assert!(String::from_utf8_lossy(&waiting).ends_with(" C w=1"));
@@ -5395,6 +5522,96 @@ mod tests {
         // On time throughout: nothing.
         let (_, events, first) = feed_lone_leg(|_| Some(30_000), 96);
         assert_eq!(first, None, "{events:?}");
+    }
+
+    /// An `OK` that says the lateness is upstream of the edge on every
+    /// chain (`u=1`), as raw text (an older client skips the word).
+    fn ok_upstream(next_part: u64) -> Vec<u8> {
+        format!("NTU/1 OK 1 {next_part} C u=1").into_bytes()
+    }
+
+    /// rm/place3 (2): parts 2 s late on a lone 4K leg whose edge says, in
+    /// its `OK`s every 500 ms, that the lateness is upstream of it on every
+    /// chain (both its parents late; every edge of the region shares them):
+    /// no `late-parts`, counted as held. Once the edge stops saying it (3 s
+    /// after its last such `OK`) and the parts are still late: `late-parts`.
+    /// On b64e6ab it was `late-parts` at once.
+    #[test]
+    fn a_lone_leg_late_upstream_of_its_edge_is_not_moved_until_the_edge_stops_saying_so() {
+        let t0 = Instant::now();
+        let mut session = lone_4k_leg(t0);
+        let mut send = |_: SocketAddr, _: &[u8]| {};
+        let mut degraded_at = None;
+        for index in 0..240_usize {
+            let now = t0 + Duration::from_micros(41_667 * (index as u64 + 1));
+            // The edge says so from part 40 to part 120 (5 s).
+            if (40..=120).contains(&index) && index % 12 == 4 {
+                session.on_datagram(edge(), &ok_upstream(1_234 + index as u64), now, &mut send);
+            }
+            let late_us = if index < 48 { 30_000 } else { 2_030_000 };
+            let published = unix_us().saturating_sub(late_us);
+            for datagram in published_datagrams(1_234 + index as u64, 4_000, published) {
+                session.on_datagram(edge(), &datagram, now, &mut send);
+                while session.next_object().is_some() {}
+            }
+            session.poll_legs(now, &mut send);
+            for event in events(&mut session) {
+                if matches!(event, LegEvent::Degraded { .. }) {
+                    degraded_at.get_or_insert(index);
+                }
+                assert!(!matches!(event, LegEvent::Failed { .. }), "{event:?}");
+            }
+        }
+        // The last `u=1` came at part 112 (4.7 s): it stands 3 s, to part 184.
+        assert!(
+            degraded_at.is_some_and(|at| (184..=190).contains(&at)),
+            "{degraded_at:?}"
+        );
+        assert!(session.upstream_held >= 1, "{}", session.upstream_held);
+        assert!(session.degraded_late >= 1);
+    }
+
+    /// rm/place3 (3), int8 r3's `refused-1s`: a leg that gets part of each
+    /// part, never enough to decode one (its edge starved by both chains'
+    /// caps), while its edge says the lateness is upstream of it: not failed
+    /// `refused-1s` (it refuses nothing; any edge of the region gets the
+    /// same), counted once. When the edge stops saying it, the rule applies
+    /// again. On b64e6ab it failed after a second.
+    #[test]
+    fn a_leg_starved_upstream_of_its_edge_is_not_failed_for_refusing() {
+        let now = Instant::now();
+        let mut session = UdpSession::new(SessionConfig::new(1), now);
+        let mut send = |_: SocketAddr, _: &[u8]| {};
+        session.add_leg(A, "new-edge-3", edge(), start(), now, &mut send);
+        session.on_datagram(edge(), &token(5), now, &mut send);
+        session.on_datagram(edge(), &ok_upstream(197), now, &mut send);
+        let ms = Duration::from_millis(1);
+        let mut failed_at = None;
+        for step in 0..160_u32 {
+            let at = now + ms * (42 * step);
+            // The edge says so for the first 2.5 s (an OK every 500 ms).
+            if step % 12 == 0 && step <= 60 {
+                session.on_datagram(edge(), &ok_upstream(197 + u64::from(step)), at, &mut send);
+            }
+            let datagrams = object_datagrams(197 + u64::from(step), 7, 12_000);
+            for datagram in datagrams.iter().take(datagrams.len().saturating_sub(3)) {
+                session.on_datagram(edge(), datagram, at, &mut send);
+            }
+            assert!(session.next_object().is_none());
+            session.poll_legs(at, &mut send);
+            if events(&mut session).contains(&LegEvent::Failed {
+                leg: A,
+                cause: LegFailure::Refusing,
+            }) {
+                failed_at = Some(42 * step);
+                break;
+            }
+        }
+        // The last `u=1` at 2,520 ms stands to 5,520 ms.
+        let failed_at = failed_at.expect("the leg fails once the edge stops saying so");
+        assert!((5_520..5_600).contains(&failed_at), "{failed_at}");
+        assert_eq!(session.upstream_refusals_held, 1);
+        assert_eq!(session.refusing_legs, 1);
     }
 
     /// Place240 rule 3: a lone leg that skips parts at their playout

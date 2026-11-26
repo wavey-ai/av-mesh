@@ -1315,6 +1315,22 @@ impl AppRouter {
         }))
     }
 
+    /// rm/place3: the edge's parents are both late now (`true`) or not.
+    ///
+    /// Contract: the late-primary rule (rm/latepromote) calls it on every
+    /// tick of `LateSwitch::tick` with its current both-late state, `true`
+    /// or `false` (not only on changes; a repeat is harmless). It is safe to
+    /// call from the thread that runs the tick: it takes one short mutex of
+    /// its own (no await, no other lock, no I/O) and never blocks on the
+    /// UDP send path. The edge's `OK`s say `u=1` while the last call said
+    /// `true` and for 2 s after the first `false` that follows; a client
+    /// does not move for late or missing parts, nor fail a leg for parts
+    /// never whole, while they do. A build that never calls it never says
+    /// `u=1`.
+    pub(crate) fn note_upstream_both_late(&self, both_late: bool) {
+        self.edge_udp_stats.upstream_late.set(both_late, Instant::now());
+    }
+
     /// rm/place3 (C): the other regions this entry has word of whose edges
     /// all lack the stream or room for one more session of it: no edge
     /// there holds the playlist (with a head), is up and not draining, under
@@ -1541,6 +1557,10 @@ impl AppRouter {
             },
             "distress_episodes": load(&stats.distress_episodes),
             "reader_redirects": load(&stats.reader_redirects),
+            "upstream_late": {
+                "now": self.edge_udp_stats.upstream_late.now(Instant::now()),
+                "answers": load(&self.edge_udp_stats.upstream_late.answers),
+            },
             "learnt": learnt,
             "distress_hints": load(&stats.distress_hints),
             "distress": self.heavy_distress(),
