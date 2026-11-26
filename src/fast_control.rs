@@ -41,8 +41,10 @@ use tracing::{debug, warn};
 /// How often the lease children are rebuilt when no lease changes, as a
 /// backstop.
 const REBUILD_BACKSTOP: Duration = Duration::from_secs(1);
-/// How long a warm-source replay waits for a full socket in all.
-const REPLAY_WAIT: Duration = Duration::from_millis(50);
+/// How long a warm-source replay waits for a full socket in all: a lease
+/// child's deep ring (`--relay-lease-warm-mb`, 12 MiB) leaves in about 40 ms
+/// on a 2.5 Gbit/s VLAN (rm/latepromote; was 50 ms for 3 MB).
+const REPLAY_WAIT: Duration = Duration::from_millis(250);
 /// How often the legacy TS cache rotates.
 const ROTATE_EVERY: Duration = Duration::from_millis(10);
 /// How often the tees expire their receive state.
@@ -126,8 +128,18 @@ pub(crate) async fn run_tee_housekeeping(
 /// Replay a promoted child's warm video sources from the video socket,
 /// waiting up to [`REPLAY_WAIT`] in all for a full socket. Returns the
 /// datagrams sent.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn replay_warm(lease: &LeaseChildren, child: &LeaseChild) -> usize {
-    let datagrams = lease.take_warm(child);
+    replay_warm_within(lease, child, None).await
+}
+
+/// [`replay_warm`] of the sources received in the last `window_us` only.
+pub(crate) async fn replay_warm_within(
+    lease: &LeaseChildren,
+    child: &LeaseChild,
+    window_us: Option<u64>,
+) -> usize {
+    let datagrams = lease.take_warm_within(child, window_us);
     let target = child.targets[TrafficClass::Video.index()];
     let fd = lease.fd(TrafficClass::Video);
     let mut sent = 0;
@@ -144,6 +156,8 @@ pub(crate) async fn replay_warm(lease: &LeaseChildren, child: &LeaseChild) -> us
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     }
+    // The ring back, after the replay left (its faults are not in the way).
+    lease.rearm_warm(child);
     lease
         .stats
         .warm_replayed
@@ -195,6 +209,17 @@ pub(crate) async fn run_lease_failover_listener(
     // By child: the last transition taken, and when a promotion lapses.
     let mut transitions: HashMap<IpAddr, (u64, FailoverForwardMode, Option<Instant>)> =
         HashMap::new();
+    // rm/latepromote, by child: the last RLDP transition taken, whether it
+    // demoted this forwarder (its primary), and when that lapses.
+    let mut demotions: HashMap<IpAddr, (u64, bool, Option<Instant>)> = HashMap::new();
+    // By child: the replay window it sent last, and when (kept a second).
+    let mut windows: HashMap<IpAddr, (u64, Instant)> = HashMap::new();
+    let window_of = |windows: &mut HashMap<IpAddr, (u64, Instant)>, ip: IpAddr| {
+        windows
+            .remove(&ip)
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(1))
+            .map(|(window, _)| window)
+    };
     let mut tick = tokio::time::interval(Duration::from_millis(25));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -210,12 +235,59 @@ pub(crate) async fn run_lease_failover_listener(
                     }
                 }
                 transitions.retain(|ip, _| lease.child(*ip).is_some());
+                let mut lapsed = Vec::new();
+                for (ip, (_, demoted, deadline)) in &mut demotions {
+                    if deadline.is_some_and(|deadline| now >= deadline) {
+                        *deadline = None;
+                        *demoted = false;
+                        lapsed.push(*ip);
+                    }
+                }
+                for ip in lapsed {
+                    restore_primary(&lease, ip, None).await;
+                }
+                windows.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(1));
+                demotions.retain(|ip, _| lease.primary_child(*ip).is_some());
             }
             received = socket.recv_from(&mut buffer) => {
                 let Ok((len, peer)) = received else {
                     lease.stats.commands_rejected.fetch_add(1, Ordering::Relaxed);
                     continue;
                 };
+                if let Some(window) = crate::fast_plane::lease::ReplayWindow::decode(&buffer[..len]) {
+                    if window.generation == generation.get()
+                        && window.subscription_id == subscription_id.get()
+                    {
+                        windows.insert(peer.ip(), (window.window_us, Instant::now()));
+                    } else {
+                        lease.stats.demotions_rejected.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                if let Some(demotion) = crate::fast_plane::lease::PrimaryDemotion::decode(&buffer[..len]) {
+                    let ip = peer.ip();
+                    let (last_id, last_demoted, _) =
+                        demotions.get(&ip).copied().unwrap_or((0, false, None));
+                    let stale = demotion.generation != generation.get()
+                        || demotion.subscription_id != subscription_id.get()
+                        || demotion.transition_id < last_id
+                        || (demotion.transition_id == last_id && demotion.demoted != last_demoted);
+                    if stale || lease.primary_child(ip).is_none() {
+                        lease.stats.demotions_rejected.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let deadline = demotion
+                        .demoted
+                        .then(|| Instant::now() + Duration::from_micros(demotion.lease_us));
+                    demotions.insert(ip, (demotion.transition_id, demotion.demoted, deadline));
+                    if demotion.demoted {
+                        let _ = lease.apply_demotion(ip, true);
+                    } else {
+                        let window = window_of(&mut windows, ip);
+                        restore_primary(&lease, ip, window).await;
+                    }
+                    continue;
+                }
                 let Ok(command) = FailoverLeaseCommand::decode(&buffer[..len]) else {
                     lease.stats.commands_rejected.fetch_add(1, Ordering::Relaxed);
                     continue;
@@ -242,8 +314,9 @@ pub(crate) async fn run_lease_failover_listener(
                     .then(|| Instant::now() + Duration::from_micros(command.lease_duration_us));
                 transitions.insert(ip, (command.transition_id, command.mode, deadline));
                 if promoted_now {
+                    let window = window_of(&mut windows, ip);
                     if let Some(child) = lease.child(ip) {
-                        let replayed = replay_warm(&lease, &child).await;
+                        let replayed = replay_warm_within(&lease, &child, window).await;
                         debug!(child = %ip, replayed, "replayed a promoted lease child's warm sources");
                     }
                 }
@@ -252,13 +325,27 @@ pub(crate) async fn run_lease_failover_listener(
     }
 }
 
+/// Restore a child's primary entry here after a demotion (RLDP, or its
+/// lease lapsed), and replay what its warm ring kept meanwhile.
+async fn restore_primary(lease: &LeaseChildren, ip: IpAddr, window_us: Option<u64>) {
+    if lease.apply_demotion(ip, false) == Some(true) {
+        if let Some(child) = lease.primary_child(ip) {
+            let replayed = replay_warm_within(lease, &child, window_us).await;
+            debug!(child = %ip, replayed, "replayed a restored primary child's warm sources");
+        }
+    }
+}
+
 pub(crate) async fn run_failover_controller(
     mut controller: RelayFailoverController,
     inputs: Arc<FailoverInputs>,
+    feeds: Arc<ParentFeeds>,
     heartbeat: Duration,
     cache: Arc<LiveTsCache>,
     mut shutdown_rx: watch::Receiver<()>,
 ) {
+    // rm/latepromote: the late-primary rule reads the parents' heads here.
+    controller.set_feeds(feeds);
     let mut tick = interval(heartbeat);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut seen = [0_u64; 4];

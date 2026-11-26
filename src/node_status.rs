@@ -420,6 +420,11 @@ pub struct NodeStatus {
     /// its decisions (refused by reason, admitted, shed, spilled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_admit: Option<serde_json::Value>,
+    /// rm/latepromote: the failover controller's late-primary rule (an
+    /// edge with two parents): late detected, promoted, caught up, demoted,
+    /// reverted, held off, both late, restored, and the last switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub late_primary: Option<crate::late_primary::LateSnapshot>,
 }
 
 /// [`NodeStatus::heavy`].
@@ -1495,6 +1500,7 @@ mod tests {
             }),
             memory: None,
             pulls: None,
+            late_primary: None,
             send_pacing: None,
             heavy: None,
             cpu_admit: None,

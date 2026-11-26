@@ -4089,7 +4089,7 @@ pub async fn run_relay_class_ingest(
         ))
     });
     let sampler = tokio::spawn(crate::fast_control::run_parent_feeds_sampler(
-        feeds,
+        Arc::clone(&feeds),
         Arc::clone(&stats),
         shutdown_rx.clone(),
     ));
@@ -4115,6 +4115,7 @@ pub async fn run_relay_class_ingest(
         tokio::spawn(crate::fast_control::run_failover_controller(
             controller,
             Arc::clone(&failover),
+            Arc::clone(&feeds),
             failover_heartbeat,
             Arc::clone(&cache),
             shutdown_rx.clone(),
