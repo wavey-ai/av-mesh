@@ -4999,6 +4999,7 @@ async fn main() -> Result<()> {
                 prompt_sender: args.client_udp_prompt_sender,
                 assign: args.client_udp_assign,
                 assign_confirms_per_source: args.client_udp_assign_confirms_per_source,
+                admission_hold: Duration::ZERO,
             },
             Arc::clone(&router.edge_udp_stats),
             edge_cut_through.clone(),

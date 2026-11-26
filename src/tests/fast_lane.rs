@@ -53,6 +53,14 @@ fn media_bytes(sequence: u64, len: usize) -> Vec<u8> {
 
 /// A canonical envelope as av-contrib builds it for `packaging`, and the
 /// LL-HLS part bytes it should become.
+/// [`LaneEdge::hold_admissions`], by the edge's address.
+static ADMISSION_HOLDS: std::sync::Mutex<BTreeMap<Ipv4Addr, Duration>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn admission_hold(ip: Ipv4Addr) -> Duration {
+    ADMISSION_HOLDS.lock().unwrap().get(&ip).copied().unwrap_or_default()
+}
+
 pub(super) fn packaged_envelope(
     packaging: Packaging,
     stream_id: u64,
@@ -394,6 +402,13 @@ impl LaneEdge {
     }
 
     #[allow(clippy::too_many_arguments)]
+    /// Every admission at the edge at `ip` started from now on waits
+    /// `hold` more once its client is in the fast lane's snapshot (the
+    /// batched rebuild held open: joins3's lane hand-over).
+    pub(super) fn hold_admissions(ip: Ipv4Addr, hold: Duration) {
+        ADMISSION_HOLDS.lock().unwrap().insert(ip, hold);
+    }
+
     pub(super) async fn start_full(
         ip: Ipv4Addr,
         client: SocketAddr,
@@ -477,6 +492,7 @@ impl LaneEdge {
         // The edge's counters are its router's, as a node's are.
         let stats = Arc::clone(&router.edge_udp_stats);
         let mut config = edge_udp::EdgeUdpConfig::with_defaults(1_200, max_subscribers);
+        config.admission_hold = admission_hold(ip);
         // A host stall must not make the cache-fed lane skip a part it owes
         // (5 s, unless the test runs the node's own).
         config.playout = playout;
