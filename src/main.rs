@@ -2492,9 +2492,9 @@ struct Args {
     /// part) leaves towards it at no more than this many thousandths of the
     /// stream's rate in all, spread over 1 ms slices by the stream's sender
     /// task (no qdisc needed); a client the fast lane feeds live gets its
-    /// backlog at the rest of it. 2,000: a second of backlog clears in a
-    /// second, the viewer late for it, nothing lost to a 25 MB burst. 0: at
-    /// once, as before.
+    /// backlog at the rest of it. 3,000: a second of backlog clears in half
+    /// a second at 2 x the stream's rate, nothing lost to a 25 MB burst. 0:
+    /// at once, as before.
     #[arg(
         long,
         env = "NEEDLETAIL_CLIENT_UDP_CATCHUP_RATE_PERMILLE",

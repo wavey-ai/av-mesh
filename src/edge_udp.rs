@@ -212,16 +212,20 @@ pub(crate) struct EdgeUdpConfig {
     /// share of time, in 1 ms slices from the stream's sender task: no
     /// qdisc needed (`--client-udp-catchup-rate-permille`; 0: at once, as
     /// before). A client the fast lane feeds live parts gets its backlog at
-    /// the rest of it (2,000: one part's duration a part, so a second of
-    /// backlog clears in a second); others at all of it.
+    /// the rest of it (3,000: half a part's duration a part, so a second of
+    /// backlog clears in half a second); others at all of it.
     pub catchup_rate_permille: u32,
 }
 
 /// rm/smooth: a part of more datagrams than this is a large part for the
 /// catch-up pacing; a smaller one leaves at once.
 pub const CATCHUP_MIN_DATAGRAMS: usize = 32;
-/// Default of `--client-udp-catchup-rate-permille`: 2 x the stream's rate.
-pub const DEFAULT_CATCHUP_RATE_PERMILLE: u32 = 2_000;
+/// Default of `--client-udp-catchup-rate-permille`: 3 x the stream's rate
+/// in all, so a fast-lane client's backlog goes at 2 x and clears in half
+/// its own length. At 2 x (the backlog at 1 x) proof (a,b) passed 4 of 6
+/// with movers 0.93-1.42 s late; at 3 x 3 of 3 at 0.75-0.79 s, 0 missing;
+/// unpaced 2 of 5 at up to 3.4 s, 1-4 missing (rm/place3, 26 Nov).
+pub const DEFAULT_CATCHUP_RATE_PERMILLE: u32 = 3_000;
 
 impl EdgeUdpConfig {
     /// The configuration with the defaults of the flags.
@@ -7496,6 +7500,79 @@ mod tests {
 
     /// B rule 10: the first part that the edge sends a compact subscriber
     /// is in the long form whatever its plan, the later ones as it asked.
+    /// rm/smooth: the shape a client sees of a 19-part backlog (1.3 MB
+    /// parts, 247 Mbit/s) at the default 3 x with its live parts on the
+    /// fast lane: half a part's duration a part (2 x the stream's rate),
+    /// bytes per 1 ms within 2x their mean, clear in ~0.4 s; at once
+    /// (before), the whole backlog in a few ms. Prints both.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_paced_backlog_reaches_its_client_at_the_catch_up_rate() {
+        use std::os::fd::AsRawFd;
+        let mut config = EdgeUdpConfig::with_defaults(1_200, 16);
+        config.catchup_rate_permille = DEFAULT_CATCHUP_RATE_PERMILLE;
+        let stats = EdgeUdpStats::default();
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let _ = socket2::SockRef::from(&receiver).set_recv_buffer_size(256 << 20);
+        let peer = receiver.local_addr().unwrap();
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let out = ClientOut { socket: &socket, queue: None, journal: None };
+        let part: Vec<Vec<u8>> = (0..1_000).map(|_| vec![7_u8; 1_300]).collect();
+        let duration = Duration::from_micros(41_667);
+        let mut shapes = Vec::new();
+        for paced in [false, true] {
+            let stop = Arc::new(AtomicBool::new(false));
+            let reader = {
+                let receiver = receiver.try_clone().unwrap();
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    receiver.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+                    let _ = receiver.as_raw_fd();
+                    let mut buf = [0_u8; 2_048];
+                    let mut got = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        if let Ok(len) = receiver.recv(&mut buf) {
+                            got.push((Instant::now(), len));
+                        }
+                    }
+                    got
+                })
+            };
+            let started = Instant::now();
+            for _ in 0..19 {
+                let pace = paced.then(|| catchup_pace(config, Some(duration), false)).flatten();
+                match pace {
+                    Some(pace) => send_datagrams_paced(out, config, &stats, &part, &[peer], pace).await,
+                    None => send_datagrams(out, config, &stats, &part, &[peer]).await,
+                }
+            }
+            let took = started.elapsed();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            stop.store(true, Ordering::Relaxed);
+            let got = reader.join().unwrap();
+            let mut bins: HashMap<u128, u64> = HashMap::new();
+            for (at, len) in &got {
+                *bins.entry(at.duration_since(started).as_millis()).or_default() += *len as u64;
+            }
+            let span_ms = took.as_millis().max(1) as f64;
+            let total: u64 = bins.values().sum();
+            let peak = bins.values().copied().max().unwrap_or(0);
+            let mean = total as f64 / span_ms;
+            println!(
+                "backlog of 19 parts, paced {paced}: {} datagrams in {took:?}, bytes per 1 ms peak {peak}, mean {mean:.0} ({:.2}x)",
+                got.len(),
+                peak as f64 / mean.max(1.0)
+            );
+            shapes.push((took, peak, mean, got.len()));
+        }
+        let (fast, _, _, _) = shapes[0];
+        let (took, peak, mean, received) = shapes[1];
+        assert!(fast < Duration::from_millis(400), "at once took {fast:?}");
+        assert_eq!(received, 19_000, "the paced backlog arrived whole");
+        assert!(took >= Duration::from_millis(380) && took < Duration::from_millis(480), "{took:?}");
+        assert!((peak as f64) < 2.0 * mean, "peak {peak} mean {mean}");
+        assert_eq!(stats.catchup_parts.load(Ordering::Relaxed), 19);
+    }
+
     /// rm/smooth: a client's backlog goes at the catch-up rate: with its
     /// live parts on the fast lane at the rest of 2 x (one part's duration
     /// a part), without at all of it (half a duration); off at 0.
