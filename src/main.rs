@@ -4669,7 +4669,14 @@ async fn main() -> Result<()> {
         ingest_shutdown_rx.clone(),
     )
     .await?;
-    let relay_failover_controller = RelayFailoverController::bind(&args).await?;
+    let mut relay_failover_controller = RelayFailoverController::bind(&args).await?;
+    // rm/place3 x rm/latepromote: every late tick tells the router whether
+    // both parents are late (the edge's OKs say u=1 while they are). The
+    // router is built further down; until then the hook does nothing.
+    let upstream_router: Arc<std::sync::OnceLock<AppRouter>> = Arc::default();
+    if let Some(controller) = relay_failover_controller.as_mut() {
+        controller.set_both_late_hook(upstream_late_hook(Arc::clone(&upstream_router)));
+    }
     cache.update_relay_failover_controller(
         relay_failover_controller
             .as_ref()
@@ -4933,6 +4940,7 @@ async fn main() -> Result<()> {
                 && cache_mesh_role == CacheMeshRole::Edge)
                 .then_some(rebalance_config),
         );
+    let _ = upstream_router.set(router.clone());
     // C 3.1: a node that starts drained takes its place once warm.
     let start_task = if cache_mesh_role == CacheMeshRole::Edge {
         tokio::spawn(lifecycle::start_edge(
@@ -8089,6 +8097,17 @@ struct RelayFailoverController {
     late: LateControl,
 }
 
+/// rm/place3 x rm/latepromote: the late rule's both-late hook for the
+/// router that `router` will hold once it is built: each tick's state goes
+/// to `AppRouter::note_upstream_both_late` (nothing before the router is set).
+fn upstream_late_hook(router: Arc<std::sync::OnceLock<AppRouter>>) -> Arc<dyn Fn(bool) + Send + Sync> {
+    Arc::new(move |both_late| {
+        if let Some(router) = router.get() {
+            router.note_upstream_both_late(both_late);
+        }
+    })
+}
+
 /// rm/latepromote: send a parent's lease listener how far back to replay
 /// (`ReplayWindow`) just before the command that makes it full.
 async fn send_replay_window(
@@ -8294,8 +8313,8 @@ impl RelayFailoverController {
 
     /// Called every tick with whether both parents are late
     /// (`LateSwitch::upstream_both_late`; rm/place3 wires its
-    /// `AppRouter::note_upstream_both_late` here at the merge).
-    #[allow(dead_code)]
+    /// `AppRouter::note_upstream_both_late` here at the merge: main's
+    /// startup sets it once the router is built).
     fn set_both_late_hook(&mut self, hook: Arc<dyn Fn(bool) + Send + Sync>) {
         self.late.both_late_hook = Some(hook);
     }
@@ -29964,6 +29983,29 @@ mod tests {
         let second = cache.playlist().await;
         assert!(second.contains("#EXT-X-PART:DURATION=0.500,URI=\"part1.ts\""));
         assert!(second.contains("seg0.ts"));
+    }
+
+    /// rm/place3 x rm/latepromote: the late rule's hook reaches the router's
+    /// upstream-late state once the router is set, and does nothing before.
+    #[tokio::test]
+    async fn the_late_rule_s_both_late_hook_reaches_the_edge_s_answers() {
+        let cache = LiveTsCache::new(1, Duration::from_millis(500), 2, 6, 64).await;
+        let mesh = mesh_handle_for_tests(Arc::clone(&cache.chunk_cache)).await;
+        let slot: Arc<std::sync::OnceLock<AppRouter>> = Arc::default();
+        let hook = upstream_late_hook(Arc::clone(&slot));
+        hook(true);
+        let router = app_router_for_tests(Arc::clone(&cache), Arc::clone(&mesh));
+        assert!(!router.edge_udp_stats.upstream_late.now(Instant::now()), "no router yet");
+        assert!(slot.set(router.clone()).is_ok());
+        hook(true);
+        assert!(router.edge_udp_stats.upstream_late.now(Instant::now()));
+        hook(false);
+        // Held UPSTREAM_LATE_HOLD after it ends, then cleared.
+        assert!(router.edge_udp_stats.upstream_late.now(Instant::now()));
+        assert!(!router
+            .edge_udp_stats
+            .upstream_late
+            .now(Instant::now() + edge_udp::UPSTREAM_LATE_HOLD + Duration::from_millis(10)));
     }
 
     #[tokio::test]
