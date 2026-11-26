@@ -42143,6 +42143,104 @@ mod tests {
     /// third of the datagrams lost; a new part follows live; a drain sends
     /// the client away. Before the client UDP port existed an edge had no
     /// way to send its cache to a UDP client at all.
+    /// rm/place3 (2): an edge whose parents are both late (the late-primary
+    /// rule's `both_late`, rm/latepromote) says so in its `OK`s (`u=1`),
+    /// to a new subscriber and in its answers to refreshes, and 2 s after
+    /// it ends; an edge that never judges its parents never says it.
+    #[tokio::test]
+    async fn an_edge_says_in_its_oks_that_the_lateness_is_upstream_of_it() {
+        use av_mesh::client_udp::{Control, RepairPolicy};
+        use tokio::time::timeout;
+
+        let cache = LiveTsCache::new(1, Duration::from_millis(250), 4, 32, 64).await;
+        for sequence in 0..3_u64 {
+            cache
+                .commit_stream_payload(
+                    77,
+                    encode_test_canonical_fmp4_bundle_with_duration(
+                        77,
+                        sequence,
+                        (sequence == 0).then_some(b"ftyp-fLaC-moov".as_slice()),
+                        &vec![sequence as u8; 3_000],
+                        Some(250),
+                        true,
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        let mesh = mesh_handle_for_tests(Arc::clone(&cache.chunk_cache)).await;
+        let router = app_router_for_tests(Arc::clone(&cache), Arc::clone(&mesh));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let edge = socket.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(());
+        let task = tokio::spawn(edge_udp::run_edge_udp(
+            edge_udp::EdgeSockets::single(socket),
+            router.clone(),
+            edge_udp::EdgeUdpConfig::with_defaults(1_200, 16),
+            Arc::clone(&router.edge_udp_stats),
+            Vec::new(),
+            shutdown_rx,
+        ));
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let subscribe = |token| Control::Subscribe {
+            stream_id: 77,
+            from_part: None,
+            repair: RepairPolicy {
+                permille: 500,
+                min_symbols: 4,
+                loss_ppm: 0,
+            },
+            token,
+            fast_lane: false,
+            compact: None,
+            others: Vec::new(),
+            resume: false,
+        };
+        // The next OK (or TOKEN) the edge sends this client, for `request`.
+        async fn answer(
+            client: &UdpSocket,
+            edge: std::net::SocketAddr,
+            request: Vec<u8>,
+        ) -> Result<Control, u64> {
+            let mut buf = vec![0_u8; 65_536];
+            client.send_to(&request, edge).await.unwrap();
+            loop {
+                let (len, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+                    .await
+                    .expect("an answer")
+                    .unwrap();
+                match Control::decode(&buf[..len]) {
+                    Some(Control::Token { token, .. }) => return Err(token),
+                    Some(ok @ Control::Subscribed { .. }) => return Ok(ok),
+                    _ => {}
+                }
+            }
+        }
+        let ok_for = |request: Vec<u8>| answer(&client, edge, request);
+        let token = ok_for(subscribe(None).encode()).await.expect_err("a token first");
+        let said = |ok: Control| matches!(ok, Control::Subscribed { upstream_late: true, .. });
+        // Not judged: never said.
+        let first = ok_for(subscribe(Some(token)).encode()).await.unwrap();
+        assert!(!said(first.clone()), "{first:?}");
+        // Both parents late: the refresh's OK says so.
+        router.note_upstream_both_late(true);
+        let late = ok_for(subscribe(Some(token)).encode()).await.unwrap();
+        assert!(said(late.clone()), "{late:?}");
+        assert!(String::from_utf8_lossy(&late.encode()).ends_with(" u=1"));
+        // Ended: said 2 s more, then not.
+        router.note_upstream_both_late(false);
+        let after = ok_for(subscribe(Some(token)).encode()).await.unwrap();
+        assert!(said(after), "held 2 s after it ends");
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        let cleared = ok_for(subscribe(Some(token)).encode()).await.unwrap();
+        assert!(!said(cleared.clone()), "{cleared:?}");
+        assert!(router.edge_udp_stats.upstream_late.answers.load(Ordering::Relaxed) >= 2);
+        let _ = shutdown_tx.send(());
+        let _ = task.await;
+        mesh.shutdown();
+    }
+
     #[tokio::test]
     async fn an_edge_sends_its_cached_parts_to_a_udp_client_bit_for_bit() {
         use av_mesh::client_udp::{
@@ -42283,6 +42381,7 @@ mod tests {
                 waiting: false,
                 restarted: false,
                 session: None,
+                upstream_late: false,
             })
         );
         assert!(receiver.recovered_objects > 0);

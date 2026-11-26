@@ -628,6 +628,7 @@ fn synthetic_sender(
                         waiting: false,
                         restarted: false,
                         session: None,
+                        upstream_late: false,
                     };
                     let _ = socket.send_to(&ok.encode(), peer);
                 }

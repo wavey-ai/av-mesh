@@ -1115,6 +1115,13 @@ struct Report {
     /// `heavy-bytes`, `cpu`, `pending`, `load`; `-`: an edge that names
     /// none).
     busy_causes: std::collections::BTreeMap<String, u64>,
+    /// rm/place3: late or missing parts not moved for, and `refused-1s` of
+    /// parts never whole not failed, because the edge said the lateness was
+    /// upstream of it on every chain (`u=1`); `late-parts` withheld while
+    /// the lateness was younger than `--late-settle-ms`.
+    upstream_held: u64,
+    upstream_refusals_held: u64,
+    late_unsettled: u64,
     /// Fix 4 (F5): jumps of the part numbers past the receiver's window
     /// (an outage of the source), `[from, to]` the parts either side, and
     /// the parts they passed over: one gap each, neither expected nor
@@ -2237,6 +2244,9 @@ async fn main() -> Result<()> {
         busy_reasks: director.stats.busy_reasks,
         backoff_ms: director.stats.backoff_ms,
         busy_causes: director.stats.busy_causes.clone(),
+        upstream_held: session.upstream_held,
+        upstream_refusals_held: session.upstream_refusals_held,
+        late_unsettled: session.quality.unsettled,
         jumps: accounted.jumps,
         jump_parts: accounted.jump_parts,
         output,

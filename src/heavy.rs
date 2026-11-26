@@ -1315,6 +1315,14 @@ impl AppRouter {
         }))
     }
 
+    /// rm/place3: the edge's parents are both late now (`true`) or not:
+    /// the late-primary rule's `both_late` (rm/latepromote), called each
+    /// time it judges. The edge's `OK`s then say `u=1` (and 2 s after), and
+    /// a client does not move for late or missing parts while they do.
+    pub(crate) fn note_upstream_both_late(&self, both_late: bool) {
+        self.edge_udp_stats.upstream_late.set(both_late, Instant::now());
+    }
+
     /// rm/place3 (C): the other regions this entry has word of whose edges
     /// all lack the stream or room for one more session of it: no edge
     /// there holds the playlist (with a head), is up and not draining, under
@@ -1541,6 +1549,10 @@ impl AppRouter {
             },
             "distress_episodes": load(&stats.distress_episodes),
             "reader_redirects": load(&stats.reader_redirects),
+            "upstream_late": {
+                "now": self.edge_udp_stats.upstream_late.now(Instant::now()),
+                "answers": load(&self.edge_udp_stats.upstream_late.answers),
+            },
             "learnt": learnt,
             "distress_hints": load(&stats.distress_hints),
             "distress": self.heavy_distress(),
