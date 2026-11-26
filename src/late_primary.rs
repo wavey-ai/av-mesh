@@ -301,6 +301,8 @@ const SETTLE_US: u64 = 2_000_000;
 const PARTS_TRAIL_US: i64 = 80_000;
 const PARTS_SUSTAIN_US: u64 = 150_000;
 const PARTS_MIN: u64 = 3;
+/// The trail of a stream the full parent is silent for.
+const SILENT_TRAIL_US: i64 = 10_000_000;
 /// The sustain of a lag past twice the threshold.
 const STEEP_SUSTAIN_US: u64 = 25_000;
 /// The window in which the other parent must have moved on.
@@ -389,6 +391,37 @@ impl LateSwitch {
         let mut measured = false;
         for pair in pairs {
             let (f, o): (&FeedHead, &FeedHead) = (&pair.heads[full], &pair.heads[other]);
+            // A stream the primary sends no source of (for the silence, or
+            // never) while the other shows it moving on: the primary is
+            // silent for it, though its other streams (audio, which comes in
+            // full by both chains) keep it heard and the node's silence rule
+            // quiet. As late as can be, at once, no settling: a primary
+            // whose chain is cut for one stream.
+            if self.full == Parent::Primary
+                && !recent(f.last_source_us, self.config.silence_us)
+                && !recent(o.last_source_us, REPAIR_ONLY_AFTER_US)
+            {
+                let advert = recent(o.advert_at_us, ADVERT_RECENT_US);
+                let shows = recent(o.last_repair_us, REPAIR_RECENT_US) || advert;
+                let other_part = if advert { o.advert_object.max(o.head) } else { o.head };
+                let other_epoch = if advert { o.advert_epoch } else { o.epoch };
+                // The other has parts the primary never sent (a pause stops
+                // both on one part; a cut chain leaves the primary behind).
+                let ahead = !f.has_source_head
+                    || f.source_epoch != other_epoch
+                    || other_part >= f.source_head + 2;
+                if shows && ahead {
+                    measure.trail_us = Some(SILENT_TRAIL_US);
+                    measure.other_advances += other_part;
+                    measured = true;
+                    if let Some(stream_id) = pair.stream_id {
+                        if !self.measured_streams.contains(&stream_id) {
+                            self.measured_streams.push(stream_id);
+                        }
+                    }
+                }
+                continue;
+            }
             if !recent(f.last_source_us, SOURCES_RECENT_US) {
                 continue;
             }
@@ -702,7 +735,11 @@ impl LateSwitch {
             .map_or(0, |(_, base)| measure.other_advances.saturating_sub(*base));
         // A lag twice the threshold is no jitter: a tick confirms it (a
         // capped link adds lateness at up to real time, int8 r4).
-        let sustain = if measure.continuous && trail > 2 * threshold {
+        let sustain = if trail >= SILENT_TRAIL_US {
+            // Silent for the stream for the silence already: as the node's
+            // silence rule would act, no sustain on top.
+            0
+        } else if measure.continuous && trail > 2 * threshold {
             sustain.min(STEEP_SUSTAIN_US)
         } else {
             sustain
@@ -780,8 +817,19 @@ impl LateSwitch {
         let mut compared = false;
         for pair in pairs {
             let (new, old) = (&pair.heads[t], &pair.heads[f]);
-            // The streams the old parent sent in full.
+            // The streams the switch moves (not those that come in full from
+            // both: their sources say nothing of it).
+            let moved = pair.stream_id.is_some_and(|id| self.switched_streams.contains(&id));
+            if !moved && !self.switched_streams.is_empty() {
+                continue;
+            }
+            // One the old parent was silent for: caught up once the new
+            // one's sources come.
             if old.last_source_us == 0 || now_us.saturating_sub(old.last_source_us) > REPAIR_ONLY_AFTER_US {
+                if moved && new.last_source_us > since_us {
+                    sources_after = sources_after.max(new.last_source_us);
+                    compared = true;
+                }
                 continue;
             }
             if new.last_source_us > since_us {
@@ -1063,6 +1111,45 @@ mod tests {
         // One chain late alone is not upstream of both.
         run_dated(&mut switch, &mut heads, 7_000, 300, |now| [2 + (now - 7_000) / 2, 2], none);
         assert!(!switch.upstream_both_late());
+    }
+
+    /// (g) with audio beside: the primary's chain is cut for the video
+    /// stream before it starts, while its audio comes in full by both
+    /// chains (the node's silence rule hears the primary): switched within
+    /// the silence and a tick, no settling, and caught up.
+    #[test]
+    fn a_primary_silent_for_one_stream_is_left_at_once() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut video = Feeds::new();
+        let mut audio = Feeds::new();
+        let mut now = 0_u64;
+        let mut switched_at = None;
+        while now < 1_000 {
+            now += 5;
+            let now_us = now * 1_000;
+            let desired = switch.desired(now_us);
+            let part = now * 1_000 / PART_US;
+            // Audio in full from both.
+            audio.has(0, now / 20, true, now_us);
+            audio.has(1, now / 20, true, now_us);
+            // Video: nothing from the primary; the secondary's repair, then
+            // its sources once promoted.
+            video.has(1, part, desired.secondary_full, now_us);
+            if now % 25 == 0 {
+                let pairs = [
+                    PairHeads { stream_id: Some(1), heads: video.heads },
+                    PairHeads { stream_id: Some(4_001), heads: audio.heads },
+                ];
+                switch.tick(&pairs, now_us);
+                if switched_at.is_none() && switch.snapshot().switched {
+                    switched_at = Some(now);
+                }
+            }
+        }
+        let snapshot = switch.snapshot();
+        assert_eq!((snapshot.promoted, snapshot.caught_up, snapshot.reverted), (1, 1, 0), "{snapshot:?}");
+        let at = switched_at.expect("switched");
+        assert!(at <= 250, "switched at {at} ms");
     }
 
     #[test]

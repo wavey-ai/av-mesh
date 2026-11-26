@@ -1045,7 +1045,18 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
             let mut tick = 0_u64;
             while sampling.load(Ordering::Relaxed) {
                 let now = now_unix_us();
-                let snapshot = edge_cache.relay_ingress_snapshot().late_primary;
+                let ingress = edge_cache.relay_ingress_snapshot();
+                let snapshot = ingress.late_primary;
+                if std::env::var_os("LP_DEBUG").is_some() && tick % 20 == 0 {
+                    eprintln!(
+                        "t={} failover {} promotions {} primary age {} ms secondary repair age {} ms",
+                        (now as i64 - start_us as i64) / 1_000,
+                        ingress.failover_controller_state.as_str(),
+                        ingress.failover_promotions,
+                        ingress.failover_primary_source_age_ms,
+                        ingress.failover_secondary_repair_age_ms
+                    );
+                }
                 let changed = late.last().is_none_or(|(_, last)| {
                     (last.promoted, last.caught_up, last.demoted, last.reverted, last.held_off, last.both_late, last.restored, last.late_detected, last.last_first_source_us)
                         != (snapshot.promoted, snapshot.caught_up, snapshot.demoted, snapshot.reverted, snapshot.held_off, snapshot.both_late, snapshot.restored, snapshot.late_detected, snapshot.last_first_source_us)

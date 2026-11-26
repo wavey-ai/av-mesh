@@ -8312,7 +8312,14 @@ impl RelayFailoverController {
     /// rm/latepromote: run the late-primary rule; `true` when it holds the
     /// parents now (a switch made or under way), and has sent the commands.
     async fn late_tick(&mut self, now: Instant) -> bool {
-        let healthy = self.state == RelayFailoverControllerState::Healthy;
+        // Not while a silence promotion owns the secondary (promoted,
+        // recovering). Arming too: a secondary known by its beacon alone
+        // (its repair comes by the cut chain, or there is none) never
+        // makes the controller healthy (the `dead` case with audio beside).
+        let healthy = !matches!(
+            self.state,
+            RelayFailoverControllerState::Promoted | RelayFailoverControllerState::Recovering
+        );
         let late = &mut self.late;
         let (Some(switch), Some(feeds), Some(ips)) =
             (late.switch.as_mut(), late.feeds.as_ref(), late.ips)
