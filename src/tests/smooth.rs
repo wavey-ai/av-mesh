@@ -278,7 +278,10 @@ fn send_frames(
                         mean = bytes as f64;
                     }
                     let stretch = (bytes as f64 / before).max(1.0);
-                    let window = interval.mul_f64((0.8 * stretch).min(1.0));
+                    // av-contrib's window_for: stretched, but never past the
+                    // part's duration less MAX_SLIDE and a tick.
+                    let ceiling = interval.saturating_sub(MAX_SLIDE + tick).max(interval.mul_f64(0.8));
+                    let window = interval.mul_f64(0.8 * stretch).min(ceiling);
                     let now = Instant::now();
                     let begin = active
                         .back()
@@ -1518,8 +1521,11 @@ fn a_smooth_source_stays_smooth_through_the_forwarders() {
         assert!(burst_point.ms1.ratio() > 5.0, "burst at {}: {:?}", burst_point.name, burst_point.ms1);
         let shape = smooth_point.ms1;
         assert!((shape.p99 as f64) <= 2.0 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
-        assert!((shape.p999 as f64) <= 2.8 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
-        assert!(smooth_point.ms10.ratio() <= 2.4, "smooth at {}: {:?}", smooth_point.name, smooth_point.ms10);
+        // Keyframes within their duration less the tail headroom: about
+        // 2x the mean rate while they last, a little more per 10 ms here
+        // (the bench's source has 8 s of the clip, three keyframes).
+        assert!((shape.p999 as f64) <= 3.0 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
+        assert!(smooth_point.ms10.ratio() <= 2.7, "smooth at {}: {:?}", smooth_point.name, smooth_point.ms10);
         // No node bunches what it got: its p99 millisecond within 15% of
         // the source's.
         assert!(
