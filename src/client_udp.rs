@@ -395,6 +395,11 @@ pub enum Control {
     Refused {
         stream_id: u64,
         reason: String,
+        /// rm/place3: why, for a refusal for load (`c=`: `heavy-cpu`,
+        /// `heavy-bytes`, `cpu`, `pending`, `load`), so a client counts its
+        /// `edge-busy` refusals by cause. `None` from an older edge; an
+        /// older client skips the word.
+        cause: Option<String>,
     },
     Move {
         stream_id: u64,
@@ -432,6 +437,12 @@ pub enum Control {
         /// place as a mover's and names this edge while it is under its
         /// share (the lead's decision after integration 2).
         place_at: Option<String>,
+        /// rm/place3: the edges that refused the session for load in the
+        /// last 30 s (`x=`): the entry names none of them while another
+        /// edge of the region fits, and moves the session to another
+        /// region only once every edge of its own has refused it. An entry
+        /// older than the field skips it.
+        refused: Vec<String>,
         token: Option<u64>,
     },
     /// A node's answer to `ASSIGN`: the caches in assignment order (none
@@ -547,12 +558,21 @@ impl Control {
                 Some(head) => format!("{CONTROL_PREFIX}WAIT {stream_id} {next_part} h={head}"),
                 None => format!("{CONTROL_PREFIX}WAIT {stream_id} {next_part}"),
             },
-            Self::Refused { stream_id, reason } => {
-                format!(
+            Self::Refused {
+                stream_id,
+                reason,
+                cause,
+            } => match cause {
+                Some(cause) => format!(
+                    "{CONTROL_PREFIX}REFUSED {stream_id} {} c={}",
+                    reason_word(reason),
+                    reason_word(cause)
+                ),
+                None => format!(
                     "{CONTROL_PREFIX}REFUSED {stream_id} {}",
                     reason_word(reason)
-                )
-            }
+                ),
+            },
             Self::Move { stream_id, reason } => {
                 format!("{CONTROL_PREFIX}MOVE {stream_id} {}", reason_word(reason))
             }
@@ -567,6 +587,7 @@ impl Control {
                 hold,
                 spare_held,
                 place_at,
+                refused,
                 token,
             } => {
                 let mut text = format!(
@@ -592,6 +613,10 @@ impl Control {
                 if let Some(place) = place_at {
                     text.push_str(" a=");
                     text.push_str(&list(std::slice::from_ref(place)));
+                }
+                if !refused.is_empty() {
+                    text.push_str(" x=");
+                    text.push_str(&list(refused));
                 }
                 match token {
                     // A confirmation: not answered, so not padded.
@@ -780,10 +805,21 @@ impl Control {
             }
             // A reason has no `=`, so a field after the stream is a later
             // build's field on a datagram that gives no reason.
-            "REFUSED" => Self::Refused {
-                stream_id,
-                reason: list_word(&mut words).unwrap_or("refused").to_owned(),
-            },
+            "REFUSED" => {
+                let reason = list_word(&mut words).unwrap_or("refused").to_owned();
+                // The cause, if given; the rest is checked as for any verb.
+                let cause = words
+                    .clone()
+                    .find_map(|word| match field(word) {
+                        Some(("c", value)) if !value.is_empty() => Some(value.to_owned()),
+                        _ => None,
+                    });
+                Self::Refused {
+                    stream_id,
+                    reason,
+                    cause,
+                }
+            }
             "MOVE" => Self::Move {
                 stream_id,
                 reason: list_word(&mut words).unwrap_or("move").to_owned(),
@@ -794,7 +830,7 @@ impl Control {
                 let skip = names(words.next()?);
                 let current = names(words.next()?);
                 let (mut paths, mut spare, mut hold, mut token_word) = (None, None, None, None);
-                let (mut spare_held, mut place_at) = (None, None);
+                let (mut spare_held, mut place_at, mut refused) = (None, None, None);
                 let mut padded = false;
                 for word in words.by_ref() {
                     match field(word) {
@@ -811,6 +847,7 @@ impl Control {
                         Some(("a", value)) => {
                             once(&mut place_at, names(value).into_iter().next())?;
                         }
+                        Some(("x", value)) => once(&mut refused, names(value))?,
                         Some(("t", value)) => once(&mut token_word, token(value)?)?,
                         Some(_) => {}
                         // The padding of a request.
@@ -829,6 +866,7 @@ impl Control {
                     hold: hold.unwrap_or_default(),
                     spare_held: spare_held.flatten(),
                     place_at: place_at.flatten(),
+                    refused: refused.unwrap_or_default(),
                     token: token_word,
                 }
             }
@@ -2207,6 +2245,7 @@ mod tests {
             Control::Refused {
                 stream_id: 9,
                 reason: "no-playlist-slot".into(),
+                cause: None,
             },
             Control::Move {
                 stream_id: 9,
@@ -2266,6 +2305,7 @@ mod tests {
             spare_held: None,
             place_at: None,
             token: None,
+            refused: Vec::new(),
         };
         let bytes = request.encode();
         assert_eq!(bytes.len(), ASSIGN_REQUEST_BYTES);
@@ -2282,6 +2322,7 @@ mod tests {
             spare_held: None,
             place_at: None,
             token: None,
+            refused: Vec::new(),
         };
         assert_eq!(Control::decode(&bare.encode()), Some(bare));
         // The fields of a request for two legs and a spare come out of its
@@ -2298,6 +2339,7 @@ mod tests {
             spare_held: None,
             place_at: None,
             token: None,
+            refused: Vec::new(),
         };
         let bytes = two_paths.encode();
         assert_eq!(bytes.len(), ASSIGN_REQUEST_BYTES);
@@ -2317,6 +2359,7 @@ mod tests {
             spare_held: None,
             place_at: None,
             token: Some(0xfeed_0000_0000_0001),
+            refused: Vec::new(),
         };
         let bytes = confirm.encode();
         assert!(bytes.len() < 128, "{}", bytes.len());
@@ -2334,6 +2377,7 @@ mod tests {
             spare_held: None,
             place_at: None,
             token: Some(0xfeed_0000_0000_0001),
+            refused: Vec::new(),
         };
         let bytes = confirm.encode();
         assert!(bytes.len() < 128, "{}", bytes.len());
@@ -2425,6 +2469,7 @@ mod tests {
             spare_held: None,
             place_at: None,
             token,
+            refused: Vec::new(),
         }
     }
 
@@ -2833,6 +2878,7 @@ mod tests {
             Control::Refused {
                 stream_id: 9,
                 reason: "edge-busy".into(),
+                cause: None,
             },
             Control::Move {
                 stream_id: 9,
@@ -2911,8 +2957,17 @@ mod tests {
             Some(Control::Refused {
                 stream_id: 9,
                 reason: "refused".into(),
+                cause: None,
             })
         );
+        // rm/place3: a refusal's cause, and an older client's reading.
+        let busy = Control::Refused {
+            stream_id: 9,
+            reason: "edge-busy".into(),
+            cause: Some("heavy-cpu".into()),
+        };
+        assert_eq!(busy.encode(), b"NTU/1 REFUSED 9 edge-busy c=heavy-cpu".to_vec());
+        assert_eq!(Control::decode(&busy.encode()), Some(busy));
         // A reason with `=` is sent as a reason, never as a field.
         let odd = Control::Move {
             stream_id: 9,

@@ -2044,6 +2044,7 @@ impl UdpSession {
                     let refused = LegEvent::Refused {
                         leg: key,
                         reason: reason.clone(),
+                        cause: None,
                     };
                     self.stop_leg(index, refused, reason.clone());
                     return Received::Move(reason);
@@ -2058,10 +2059,11 @@ impl UdpSession {
                 }
                 Received::Move(reason)
             }
-            Control::Refused { reason, .. } => {
+            Control::Refused { reason, cause, .. } => {
                 let refused = LegEvent::Refused {
                     leg: key,
                     reason: reason.clone(),
+                    cause,
                 };
                 self.stop_leg(index, refused, reason.clone());
                 Received::Move(reason)
@@ -4503,6 +4505,7 @@ mod tests {
         let refused = Control::Refused {
             stream_id: 1,
             reason: "edge-busy".into(),
+            cause: None,
         }
         .encode();
         assert_eq!(
@@ -4515,11 +4518,13 @@ mod tests {
                 LegEvent::Tokened(A),
                 LegEvent::Refused {
                     leg: A,
-                    reason: "stale-copy".into()
+                    reason: "stale-copy".into(),
+                    cause: None,
                 },
                 LegEvent::Refused {
                     leg: B,
-                    reason: "edge-busy".into()
+                    reason: "edge-busy".into(),
+                    cause: None,
                 }
             ]
         );

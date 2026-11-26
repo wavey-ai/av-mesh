@@ -254,6 +254,9 @@ pub struct Counters {
     /// rm/cpuadmit: asks put off by the load back-off (a refusal for load,
     /// no edge with room), on the home edge.
     pub busy_reasks: u64,
+    /// rm/place3: `edge-busy` refusals by the edge's cause, on the home
+    /// edge: heavy-cpu, heavy-bytes, cpu, pending, and any other.
+    pub busy_by_cause: [u64; 5],
     /// Each new part's lateness (arrival less publication, less the path's
     /// least over 10 s), µs, on the edge of the leg that brought it.
     pub lateness: Histogram,
@@ -408,6 +411,9 @@ impl Counters {
         self.quality_given_up += other.quality_given_up;
         self.distress_ignored += other.distress_ignored;
         self.busy_reasks += other.busy_reasks;
+        for (sum, add) in self.busy_by_cause.iter_mut().zip(other.busy_by_cause) {
+            *sum += add;
+        }
         self.lateness.merge(&other.lateness);
         self.jumps += other.jumps;
         self.jump_parts += other.jump_parts;
@@ -521,6 +527,13 @@ impl Counters {
                 "distress_ignored": self.distress_ignored,
             },
             "busy_reasks": self.busy_reasks,
+            "busy_by_cause": {
+                "heavy-cpu": self.busy_by_cause[0],
+                "heavy-bytes": self.busy_by_cause[1],
+                "cpu": self.busy_by_cause[2],
+                "pending": self.busy_by_cause[3],
+                "other": self.busy_by_cause[4],
+            },
             "lateness_ms": self.lateness.summary_with_buckets(),
             "jumps": self.jumps,
             "jump_parts": self.jump_parts,
@@ -1501,7 +1514,7 @@ struct Listener {
     /// Its longest silence (µs) and when it ended (Unix µs).
     longest_silence: (u64, u64),
     /// Place240: its counts booked so far ([`quality_marks`]).
-    quality_booked: [u64; 9],
+    quality_booked: [u64; 14],
     /// Time on one path (B 2.8): it has had two delivering legs, until when
     /// two legs delivered (the second newest leg media + the window, µs),
     /// the start of the open span on fewer, and the spans ended so far (µs,
@@ -2398,15 +2411,25 @@ fn service(
         home.quality_given_up += delta(6);
         home.distress_ignored += delta(7);
         home.busy_reasks += delta(8);
+        for cause in 0..5 {
+            home.busy_by_cause[cause] += delta(9 + cause);
+        }
     }
     drive.perform(listener, slot, counters, now);
 }
 
 /// A listener's place240 counts (cumulative): session restarts, lone legs
 /// late and missing, distress hints, and the moves not made.
-fn quality_marks(listener: &Listener) -> [u64; 9] {
+fn quality_marks(listener: &Listener) -> [u64; 14] {
     let session = &listener.session;
     let quality = &listener.director.stats.quality;
+    let causes = &listener.director.stats.busy_causes;
+    let cause = |name: &str| causes.get(name).copied().unwrap_or(0);
+    let other = causes
+        .iter()
+        .filter(|(name, _)| !["heavy-cpu", "heavy-bytes", "cpu", "pending"].contains(&name.as_str()))
+        .map(|(_, count)| *count)
+        .sum::<u64>();
     [
         session.receiver.flows.saturating_sub(1),
         session.degraded_late,
@@ -2417,6 +2440,11 @@ fn quality_marks(listener: &Listener) -> [u64; 9] {
         quality.given_up,
         quality.distress_ignored,
         listener.director.stats.busy_reasks,
+        cause("heavy-cpu"),
+        cause("heavy-bytes"),
+        cause("cpu"),
+        cause("pending"),
+        other,
     ]
 }
 
@@ -2711,7 +2739,7 @@ impl Listener {
             interrupted_now: false,
             ever_interrupted: false,
             longest_silence: (0, 0),
-            quality_booked: [0; 9],
+            quality_booked: [0; 14],
             two_paths_seen: false,
             two_until_us: 0,
             single_since_us: None,

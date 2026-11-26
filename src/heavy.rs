@@ -32,8 +32,10 @@
 //! | the edge's own work | 200 | tokio, cache mesh 0-5 %, softirq |
 //!
 //! An edge's heavy budget is `cpus x 1000 x --heavy-budget-percent` (85)
-//! less `--heavy-reserve-permille-per-cpu` (100 a vCPU) kept for small
-//! sessions, and its heavy egress at most `--heavy-egress-max-mbps` (600:
+//! less `--heavy-reserve-permille-per-cpu` (0 a vCPU since rm/place3: the
+//! measured busy time the cap reads counts the small sessions already, and
+//! the CPU admission term keeps their room at its 80 % line; it was 100)
+//! kept for small sessions, and its heavy egress at most `--heavy-egress-max-mbps` (600:
 //! cmpd8's advice, a guest's heavy egress at most ~600 Mbit/s until the NIC
 //! stalls are explained). The edge advertises its committed cost
 //! ([`HeavyAdvert`]); the entry adds the sessions it placed since
@@ -209,7 +211,7 @@ impl Default for HeavyConfig {
             session_bps: DEFAULT_HEAVY_SESSION_BPS,
             model: CostModel::default(),
             budget_percent: 85,
-            reserve_permille_per_cpu: 100,
+            reserve_permille_per_cpu: 0,
             egress_max_bps: 600_000_000,
             unmeasured_bps: 25_000_000,
             cpus: 0,
@@ -260,6 +262,7 @@ impl HeavyConfig {
             cpu: self.model.session(lane, bps),
             stream_cpu: self.model.stream(bps),
             refuse: measured,
+            lane,
         })
     }
 }
@@ -302,6 +305,11 @@ pub(crate) struct HeavyAdvert {
     /// for heavy sessions at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) distress: Option<String>,
+    /// rm/place3: the cost a leg of each lane that the edge's cap uses
+    /// (learnt from its busy time, the model the floor), at the reference
+    /// rate. The entry's fit check prices a session at this edge by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lanes: Option<crate::heavy_cost::LaneCosts>,
 }
 
 impl HeavyAdvert {
@@ -316,6 +324,21 @@ impl HeavyAdvert {
         let mut cpu_used = self.committed_permille.max(self.measured_permille);
         let mut bps_used = self.committed_bps;
         let mut paid: Vec<u64> = self.streams.iter().map(|stream| stream.stream_id).collect();
+        let sessions = self
+            .streams
+            .iter()
+            .filter(|stream| stream.stream_id == stream_id)
+            .map(|stream| stream.udp_fast + stream.udp_cache + stream.http)
+            .sum::<u64>()
+            .saturating_add(pending.iter().filter(|charge| charge.stream_id == stream_id).count() as u64)
+            .min(u64::from(u32::MAX)) as u32;
+        // rm/place3: the edge's own costs a leg, where it says them.
+        let model = &self.lanes.map_or(*model, |lanes| CostModel {
+            udp_fast_permille: model.udp_fast_permille.max(lanes.udp_fast),
+            udp_cache_permille: model.udp_cache_permille.max(lanes.udp_cache),
+            http_permille: model.http_permille.max(lanes.http),
+            ..*model
+        });
         for charge in pending {
             cpu_used = cpu_used.saturating_add(model.session(charge.lane, charge.bps));
             bps_used = bps_used.saturating_add(charge.bps);
@@ -331,6 +354,8 @@ impl HeavyAdvert {
             bps_used,
             holds: paid.contains(&stream_id),
             distress: self.distress.is_some(),
+            lanes: self.lanes,
+            sessions,
         }
     }
 }
@@ -587,6 +612,9 @@ pub(crate) struct HeavyStats {
     /// to one-leg clients of heavy streams.
     pub(crate) distress_episodes: AtomicU64,
     pub(crate) distress_hints: AtomicU64,
+    /// rm/place3: heavy readers refused here and redirected to another
+    /// edge of the region that fits them.
+    pub(crate) reader_redirects: AtomicU64,
 }
 
 /// Why an edge refuses a new heavy session.
@@ -713,6 +741,14 @@ pub(crate) struct Heavy {
     pub(crate) charges: Mutex<HashMap<u64, crate::charge::ChargeTracker>>,
     pub(crate) compact_mark: Mutex<(u64, u64, f64)>,
     symbol_size: std::sync::atomic::AtomicU16,
+    /// rm/place3: each lane's cost a leg learnt from the measured busy
+    /// time, and the legs admitted since the last measurement.
+    pub(crate) learner: Mutex<crate::heavy_cost::CostLearner>,
+    recent: Mutex<crate::heavy_cost::Recent>,
+    /// rm/place3: the client lanes' wire bytes at the last look and the
+    /// rate since (bits a second): what the edge really sends, repair and
+    /// every lane included.
+    egress_mark: Mutex<Option<(Instant, u64, u64)>>,
 }
 
 impl std::fmt::Debug for Heavy {
@@ -744,7 +780,54 @@ impl Heavy {
             charges: Mutex::default(),
             compact_mark: Mutex::new((0, 0, 0.0)),
             symbol_size: std::sync::atomic::AtomicU16::new(av_mesh::client_udp::DEFAULT_SYMBOL_SIZE),
+            learner: Mutex::default(),
+            recent: Mutex::default(),
+            egress_mark: Mutex::default(),
         }
+    }
+
+    /// rm/place3: the wire bits a second one leg of `stream_id` on `lane`
+    /// sends (the stream's lane charge, repair included; rm/charge), at
+    /// least its media rate `bps`.
+    pub(crate) fn leg_wire_bps(&self, stream_id: u64, lane: Lane, bps: u64) -> u64 {
+        let charges = self.charges.lock().unwrap_or_else(|p| p.into_inner());
+        let wire = charges.get(&stream_id).map_or(0, |tracker| {
+            let value = tracker.value();
+            match lane {
+                Lane::UdpFast | Lane::UdpCache => value.raptorq_bps,
+                Lane::Http => value.http_bps,
+            }
+        });
+        wire.max(bps)
+    }
+
+    /// rm/place3: the client lanes' measured send rate, bits a second.
+    pub(crate) fn measured_egress_bps(&self) -> u64 {
+        self.egress_mark
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .map_or(0, |(_, _, rate)| rate)
+    }
+
+    fn note_egress(&self, wire_bytes: u64, now: Instant) {
+        let mut mark = self.egress_mark.lock().unwrap_or_else(|p| p.into_inner());
+        match *mark {
+            Some((at, bytes, rate)) => {
+                let elapsed = now.saturating_duration_since(at);
+                if elapsed >= Duration::from_millis(500) {
+                    let new = (wire_bytes.saturating_sub(bytes) as f64 * 8.0 / elapsed.as_secs_f64()) as u64;
+                    *mark = Some((now, wire_bytes, new));
+                } else {
+                    *mark = Some((at, bytes, rate));
+                }
+            }
+            None => *mark = Some((now, wire_bytes, 0)),
+        }
+    }
+
+    /// rm/place3: the learner, as it stands.
+    pub(crate) fn learnt(&self) -> crate::heavy_cost::CostLearner {
+        self.learner.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// rm/charge: the client UDP symbol size (`--client-udp-symbol-size`).
@@ -962,14 +1045,35 @@ impl AppRouter {
         reserved: &[Reservation],
     ) -> (Vec<HeavyStream>, u32, u64) {
         let model = self.heavy.config.model;
+        let learnt = self.heavy.learnt();
         let udp = self.edge_udp_stats.subscribers_by_stream_and_lane();
         let http = self.edge_load.egress.sessions_by_playlist();
         let mut committed = model.base_permille;
+        // rm/place3: the sessions' learnt part (a stream's first leg of a
+        // lane, then its further legs), for the learnt baseline.
+        let mut sessions_cost = 0_u32;
         let mut bytes = 0_u64;
         let mut streams = Vec::new();
         for &(stream_id, bps) in held {
-            let (udp_fast, udp_cache) = udp.get(&stream_id).copied().unwrap_or((0, 0));
-            let http = http.get(&stream_id).copied().unwrap_or(0);
+            let (mut udp_fast, mut udp_cache) = udp.get(&stream_id).copied().unwrap_or((0, 0));
+            let mut http = http.get(&stream_id).copied().unwrap_or(0);
+            let shown = (udp_fast, udp_cache, http);
+            for reservation in reserved.iter().filter(|reservation| reservation.stream_id == stream_id) {
+                match reservation.lane {
+                    Lane::UdpFast => udp_fast += 1,
+                    Lane::UdpCache => udp_cache += 1,
+                    Lane::Http => http += 1,
+                }
+            }
+            sessions_cost = sessions_cost
+                .saturating_add(learnt.legs_cost(&model, Lane::UdpFast, udp_fast, bps))
+                .saturating_add(learnt.legs_cost(&model, Lane::UdpCache, udp_cache, bps))
+                .saturating_add(learnt.legs_cost(&model, Lane::Http, http, bps));
+            let (udp_fast, udp_cache, http) = shown;
+            // rm/place3: what each leg sends on the wire (repair included).
+            bytes = bytes
+                .saturating_add(self.heavy.leg_wire_bps(stream_id, Lane::UdpFast, bps).saturating_mul(udp_fast + udp_cache))
+                .saturating_add(self.heavy.leg_wire_bps(stream_id, Lane::Http, bps).saturating_mul(http));
             committed = committed
                 .saturating_add(model.stream(bps))
                 .saturating_add(model.session(Lane::UdpFast, bps).saturating_mul(udp_fast as u32))
@@ -979,7 +1083,6 @@ impl AppRouter {
                         .saturating_mul(udp_cache as u32),
                 )
                 .saturating_add(model.session(Lane::Http, bps).saturating_mul(http as u32));
-            bytes = bytes.saturating_add(bps.saturating_mul(udp_fast + udp_cache + http));
             streams.push(HeavyStream {
                 stream_id,
                 bps,
@@ -989,12 +1092,27 @@ impl AppRouter {
             });
         }
         for reservation in reserved {
-            committed = committed.saturating_add(model.session(reservation.lane, reservation.bps));
-            bytes = bytes.saturating_add(reservation.bps);
+            let cost = model.session(reservation.lane, reservation.bps);
+            committed = committed.saturating_add(cost);
+            if !held.iter().any(|(stream_id, _)| *stream_id == reservation.stream_id) {
+                sessions_cost = sessions_cost.saturating_add(cost);
+            }
+            bytes = bytes.saturating_add(self.heavy.leg_wire_bps(reservation.stream_id, reservation.lane, reservation.bps));
             if !held.iter().any(|(stream_id, _)| *stream_id == reservation.stream_id) {
                 committed = committed.saturating_add(model.stream(reservation.bps));
             }
         }
+        // rm/place3: what the edge measured holding its heavy streams with
+        // no heavy session, and the sessions' learnt costs on top: a
+        // reading that has not caught up with the sessions (or never shows
+        // them) does not hide their cost.
+        if !held.is_empty() {
+            if let Some(baseline) = learnt.baseline() {
+                committed = committed.max(baseline.saturating_add(sessions_cost));
+            }
+        }
+        // rm/place3: never less than the client lanes measured sending.
+        let bytes = bytes.max(self.heavy.measured_egress_bps());
         (streams, committed, bytes)
     }
 
@@ -1021,17 +1139,66 @@ impl AppRouter {
         let cpus = config.cpus();
         let reserved = self.heavy.reserved(Instant::now());
         let (streams, committed, bytes) = self.heavy_streams(&held, &reserved);
+        let measured = self.heavy_measured_permille(cpus);
+        self.heavy_learn(&held, &streams, measured);
+        self.heavy
+            .note_egress(self.edge_udp_stats.egress_wire_bytes(), Instant::now());
         Some(HeavyAdvert {
             cpus,
             budget_permille: config.heavy_budget(cpus),
             committed_permille: committed,
-            measured_permille: self.heavy_measured_permille(cpus),
+            measured_permille: measured,
+            lanes: Some(self.heavy_next_leg_costs(&held, &streams)),
             egress_max_bps: config.egress_max_bps,
             committed_bps: bytes,
             streams,
             small,
             distress: self.heavy_distress().map(str::to_owned),
         })
+    }
+
+    /// rm/place3: what the next leg of each lane would add here, at the
+    /// reference rate (a stream's first leg of the lane where none is held,
+    /// a further one where one is), each at least the model's.
+    fn heavy_next_leg_costs(&self, held: &[(u64, u64)], streams: &[HeavyStream]) -> crate::heavy_cost::LaneCosts {
+        let model = self.heavy.config.model;
+        let learnt = self.heavy.learnt();
+        let bps = held.iter().map(|(_, bps)| *bps).max().unwrap_or(REFERENCE_BPS).max(1);
+        let next = |lane: Lane, legs: u64| {
+            let cost = learnt.marginal(&model, lane, legs, bps);
+            (u128::from(cost) * u128::from(REFERENCE_BPS) / u128::from(bps)).min(u128::from(u32::MAX)) as u32
+        };
+        let legs = |pick: fn(&HeavyStream) -> u64| streams.iter().map(pick).max().unwrap_or(0);
+        crate::heavy_cost::LaneCosts {
+            udp_fast: next(Lane::UdpFast, legs(|stream| stream.udp_fast)),
+            udp_cache: next(Lane::UdpCache, legs(|stream| stream.udp_cache)),
+            http: next(Lane::Http, legs(|stream| stream.http)),
+        }
+    }
+
+    /// rm/place3: one look of the cost learner: the measured busy time with
+    /// the heavy legs now held, by lane, at their streams' mean rate.
+    fn heavy_learn(&self, held: &[(u64, u64)], streams: &[HeavyStream], measured: u32) {
+        let mut legs = [0_u64; 3];
+        let (mut weighted, mut count) = (0_u128, 0_u128);
+        for stream in streams {
+            legs[0] += stream.udp_fast;
+            legs[1] += stream.udp_cache;
+            legs[2] += stream.http;
+            let n = u128::from(stream.udp_fast + stream.udp_cache + stream.http);
+            weighted += u128::from(stream.bps) * n;
+            count += n;
+        }
+        let bps = if count > 0 {
+            (weighted / count) as u64
+        } else {
+            held.iter().map(|(_, bps)| *bps).max().unwrap_or(0)
+        };
+        self.heavy
+            .learner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .observe(measured, legs, bps, !held.is_empty(), Instant::now());
     }
 
     /// The edge's own cap (rule 2): one more session of `stream_id` on
@@ -1073,13 +1240,45 @@ impl AppRouter {
         let reserved = self.heavy.reserved(now);
         let cpus = config.cpus();
         let (_, committed, bytes) = self.heavy_streams(&held, &reserved);
+        // rm/place3: the cost a leg this edge has learnt (the model its
+        // floor), and the measured busy time with the legs admitted since
+        // it was measured: two admissions in one second are not both judged
+        // by a reading that shows neither.
+        let model = self.heavy.config.model;
         let (cpu_add, bps_add) = if add {
-            (config.model.session(lane, bps), bps)
+            // This stream's legs of the lane here now, admissions included.
+            let udp = self.edge_udp_stats.subscribers_by_stream_and_lane();
+            let (fast, cache) = udp.get(&stream_id).copied().unwrap_or((0, 0));
+            let mut legs = match lane {
+                Lane::UdpFast => fast,
+                Lane::UdpCache => cache,
+                Lane::Http => self
+                    .edge_load
+                    .egress
+                    .sessions_by_playlist()
+                    .get(&stream_id)
+                    .copied()
+                    .unwrap_or(0),
+            };
+            legs += reserved
+                .iter()
+                .filter(|reservation| reservation.stream_id == stream_id && reservation.lane == lane)
+                .count() as u64;
+            (
+                self.heavy.learnt().marginal(&model, lane, legs, bps),
+                self.heavy.leg_wire_bps(stream_id, lane, bps),
+            )
         } else {
             (0, 0)
         };
+        let since = self
+            .heavy
+            .recent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .since(now);
         let cpu = committed
-            .max(self.heavy_measured_permille(cpus))
+            .max(self.heavy_measured_permille(cpus).saturating_add(since))
             .saturating_add(cpu_add);
         if bytes.saturating_add(bps_add) > config.egress_max_bps {
             self.heavy.stats.refused_bytes.fetch_add(1, Ordering::Relaxed);
@@ -1092,6 +1291,11 @@ impl AppRouter {
         if !add {
             return Ok(None);
         }
+        self.heavy
+            .recent
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(now, cpu_add);
         let id = self.heavy.next_reservation.fetch_add(1, Ordering::Relaxed);
         self.heavy
             .reservations
@@ -1109,6 +1313,73 @@ impl AppRouter {
             id,
             cost_permille: cpu_add,
         }))
+    }
+
+    /// rm/place3 (C): the other regions this entry has word of whose edges
+    /// all lack the stream or room for one more session of it: no edge
+    /// there holds the playlist (with a head), is up and not draining, under
+    /// its full load and CPU term, and (for a heavy session) fits it.
+    pub(crate) async fn regions_without_room(&self, stream_id: u64, udp: bool) -> Vec<String> {
+        let snapshots = self.regional_snapshots().await;
+        let model = self.heavy.config.model;
+        let mut seen: HashMap<String, bool> = HashMap::new();
+        for snapshot in snapshots.iter().filter(|snapshot| snapshot.node.region != self.node.region) {
+            let Some(edge) = snapshot.edge_service.as_ref() else {
+                continue;
+            };
+            if edge.playback_base_url.is_none() {
+                continue;
+            }
+            let holds = edge
+                .playlists
+                .iter()
+                .any(|playlist| playlist.stream_id == stream_id && playlist.head_part > 0);
+            let room = !edge.draining
+                && edge.load_permille < crate::assignment::FULL_LOAD_PERMILLE
+                && edge
+                    .cpu_admit
+                    .as_ref()
+                    .is_none_or(|cpu| cpu.permille < crate::assignment::FULL_LOAD_PERMILLE && !cpu.shedding);
+            let heavy = edge.heavy.as_ref().and_then(|advert| {
+                let lane = if udp { Lane::UdpFast } else { Lane::Http };
+                let bps = advert.streams.iter().find(|stream| stream.stream_id == stream_id)?.bps;
+                let session = self.heavy.config.session(Some(bps), lane)?;
+                Some(advert.room(stream_id, &[], &model).fits(&session))
+            });
+            let takes = holds && room && heavy.unwrap_or(true);
+            *seen.entry(snapshot.node.region.clone()).or_default() |= takes;
+        }
+        seen.into_iter()
+            .filter(|(_, takes)| !takes)
+            .map(|(region, _)| region)
+            .collect()
+    }
+
+    /// rm/place3 (D): the playback base URL of the emptiest other edge of
+    /// the region that fits one more heavy reader of `stream_id` by its own
+    /// advertisement (its measured load and learnt costs), if any: a reader
+    /// this edge refuses is sent there, and 429 is the answer only when no
+    /// edge of the region fits.
+    pub(crate) async fn heavy_fitting_reader_edge(&self, stream_id: u64) -> Option<String> {
+        let snapshots = self.regional_snapshots().await;
+        let session = self.heavy_session(&snapshots, stream_id, false).0?;
+        let model = self.heavy.config.model;
+        snapshots
+            .iter()
+            .filter(|snapshot| {
+                snapshot.node.region == self.node.region && snapshot.node.node_id != self.node.node_id
+            })
+            .filter_map(|snapshot| {
+                let edge = snapshot.edge_service.as_ref()?;
+                if edge.draining {
+                    return None;
+                }
+                let room = edge.heavy.as_ref()?.room(stream_id, &[], &model);
+                let base = edge.playback_base_url.clone()?;
+                room.fits(&session).then(|| (room.fill(&session), base))
+            })
+            .min_by_key(|(fill, _)| *fill)
+            .map(|(_, base)| base)
     }
 
     /// The edge's cap for an LL-HLS reader: a session just admitted (and
@@ -1241,6 +1512,21 @@ impl AppRouter {
 
     pub(crate) fn heavy_counters(&self) -> serde_json::Value {
         let stats = &self.heavy.stats;
+        let learner = self.heavy.learner.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let learnt = serde_json::json!({
+            "baseline_permille": learner.baseline(),
+            "first_permille": {
+                "udp_fast": learner.first(Lane::UdpFast),
+                "udp_cache": learner.first(Lane::UdpCache),
+                "http": learner.first(Lane::Http),
+            },
+            "further_permille": {
+                "udp_fast": learner.further(Lane::UdpFast),
+                "udp_cache": learner.further(Lane::UdpCache),
+                "http": learner.further(Lane::Http),
+            },
+            "samples": learner.samples(),
+        });
         let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
         serde_json::json!({
             "placed": load(&stats.placed),
@@ -1254,6 +1540,8 @@ impl AppRouter {
                 "distress": load(&stats.refused_distress),
             },
             "distress_episodes": load(&stats.distress_episodes),
+            "reader_redirects": load(&stats.reader_redirects),
+            "learnt": learnt,
             "distress_hints": load(&stats.distress_hints),
             "distress": self.heavy_distress(),
         })
@@ -1274,7 +1562,7 @@ pub(crate) struct HeavyArgs {
     pub(crate) budget_percent: u8,
     /// CPU kept for small sessions (audio first), thousandths of one CPU a
     /// vCPU: heavy sessions never take it.
-    #[arg(long = "heavy-reserve-permille-per-cpu", env = "NEEDLETAIL_HEAVY_RESERVE_PERMILLE_PER_CPU", default_value_t = 100)]
+    #[arg(long = "heavy-reserve-permille-per-cpu", env = "NEEDLETAIL_HEAVY_RESERVE_PERMILLE_PER_CPU", default_value_t = 0)]
     pub(crate) reserve_permille_per_cpu: u32,
     /// Heavy egress of one edge at most, Mbit/s (cmpd8: keep a guest's
     /// heavy egress at most ~600 Mbit/s until the NIC stalls are explained).
@@ -1404,10 +1692,17 @@ mod tests {
     }
 
     #[test]
-    fn a_two_vcpu_edge_has_a_heavy_budget_of_1500_and_four_of_3000() {
+    fn a_two_vcpu_edge_has_a_heavy_budget_of_1700_and_four_of_3400() {
+        // rm/place3: no reserve (the measured busy time counts the small
+        // sessions; their CPU admission term keeps its 80 % line).
         let config = HeavyConfig::default();
-        assert_eq!(config.heavy_budget(2), 2 * 850 - 200);
-        assert_eq!(config.heavy_budget(4), 4 * 850 - 400);
+        assert_eq!(config.heavy_budget(2), 2 * 850);
+        assert_eq!(config.heavy_budget(4), 4 * 850);
+        let reserved = HeavyConfig {
+            reserve_permille_per_cpu: 100,
+            ..HeavyConfig::default()
+        };
+        assert_eq!(reserved.heavy_budget(2), 2 * 850 - 200);
         assert!(config.session(Some(2_600_000), Lane::UdpFast).is_none());
         let heavy = config.session(Some(240_000_000), Lane::UdpFast).unwrap();
         assert_eq!((heavy.cpu, heavy.stream_cpu, heavy.refuse), (100, 650, true));
@@ -1439,7 +1734,7 @@ mod tests {
         // Two heavy streams' tees fill a 2-vCPU edge with one viewer each.
         let model = config.model;
         let two = model.base_permille + 2 * model.stream(240_000_000) + 2 * 100;
-        assert!(two > config.heavy_budget(2));
+        assert!(two >= config.heavy_budget(2));
     }
 
     #[test]
@@ -1469,6 +1764,7 @@ mod tests {
             streams: Vec::new(),
             small: Vec::new(),
             distress: None,
+            lanes: None,
         };
         let room = advert.room(7, &pending.at("edge-1", 9_000, &config, later), &config.model);
         assert_eq!(room.cpu_used, 200 + 650 + 100, "the first session there pays the tee");

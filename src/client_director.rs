@@ -75,6 +75,14 @@ pub const FAILOVER_AFTER_FAILURES: u32 = 2;
 /// every [`HOME_PROBE_EVERY`]; the listener goes back once they name a cache.
 pub const HOME_HOLD: Duration = Duration::from_secs(30);
 pub const HOME_PROBE_EVERY: Duration = Duration::from_secs(10);
+/// rm/place3: an edge that refused the session for load is named in its
+/// requests (`x=`) this long: the entry names none of them while another
+/// edge of the region is left, and only then another region.
+pub const REFUSED_FOR: Duration = Duration::from_secs(30);
+/// rm/place3: away from home for want of room, a listener goes back once
+/// its home region has named a cache for this long (two probes this far
+/// apart, both naming one), make before break.
+pub const HOME_ROOM_FOR: Duration = Duration::from_secs(10);
 /// A failed request is asked again after this long with a delivering leg,
 /// and after [`RETRY_ALONE`] without one.
 pub const RETRY_WITH_LEG: Duration = Duration::from_secs(1);
@@ -262,7 +270,12 @@ pub enum LegEvent {
     /// again when the reason changes (repeats of one reason need not be).
     Moved { leg: LegKey, reason: String },
     /// The edge refused the leg (`REFUSED`).
-    Refused { leg: LegKey, reason: String },
+    Refused {
+        leg: LegKey,
+        reason: String,
+        /// rm/place3: the edge's cause of a refusal for load (`c=`).
+        cause: Option<String>,
+    },
     /// No `TOKEN` within the leg's token wait. The leg goes on asking.
     NoToken(LegKey),
     /// The leg is silent: no media for `--hedge-after-ms` while another leg
@@ -564,6 +577,10 @@ pub struct DirectorStats {
     pub home_returns: u64,
     pub takebacks: u64,
     pub short_grants: ShortGrants,
+    /// rm/place3: `edge-busy`/`edge-full` refusals by the edge's cause
+    /// (`heavy-cpu`, `heavy-bytes`, `cpu`, `pending`, `load`; `-` from an
+    /// edge that names none).
+    pub busy_causes: std::collections::BTreeMap<String, u64>,
     /// Place240 rules 3 and 4.
     pub quality: QualityMoves,
     /// rm/cpuadmit: asks put off by the load back-off (a refusal for load
@@ -713,6 +730,8 @@ struct Request {
     spare_held: Option<String>,
     /// The hedge leg whose place it asks for as a mover.
     place_of: Option<LegKey>,
+    /// rm/place3: the edges named as having refused the session (`x=`).
+    refused: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -786,6 +805,14 @@ pub struct Director {
     failover: Vec<String>,
     away_since: Option<Instant>,
     next_home_probe: Instant,
+    /// rm/place3: the edges that refused the session for load, when and
+    /// why (kept [`REFUSED_FOR`]); and since when the home region has named
+    /// a cache to its probes.
+    refused: HashMap<String, (Instant, String)>,
+    home_room_since: Option<Instant>,
+    /// rm/place3: away because the home region's edges refused it for load
+    /// (not lost): it goes back only once home has had room a while.
+    away_for_room: bool,
     want: u8,
     /// The stream came as RaptorQ objects: one leg, released at the first
     /// object of its replacement.
@@ -895,6 +922,9 @@ impl Director {
             failover: Vec::new(),
             away_since: None,
             next_home_probe: now,
+            refused: HashMap::new(),
+            home_room_since: None,
+            away_for_room: false,
             objects: false,
             ever_live: false,
             request: None,
@@ -1467,8 +1497,16 @@ impl Director {
             // Skipped by cause: a refusal for load or a rebalance passes in
             // seconds; a drain, lost parents or anything else is the
             // edge's for longer.
-            LegEvent::Refused { leg, reason } => {
+            LegEvent::Refused { leg, reason, cause } => {
                 let busy = BUSY_REFUSALS.contains(&reason.as_str());
+                if busy {
+                    let cause = cause.unwrap_or_else(|| "-".to_owned());
+                    *self.stats.busy_causes.entry(cause.clone()).or_default() += 1;
+                    if let Some(index) = self.leg_index(leg) {
+                        let node = self.legs[index].node.clone();
+                        self.refused.insert(node, (now, cause));
+                    }
+                }
                 let cause = if reason == REBALANCE || reason == SHED || busy {
                     SkipCause::Busy
                 } else {
@@ -1635,6 +1673,12 @@ impl Director {
         now: Instant,
         out: &mut Vec<Action>,
     ) {
+        // rm/place3: an edge that takes the session is no longer one that
+        // refused it.
+        if let Some(index) = self.leg_index(key) {
+            let node = self.legs[index].node.clone();
+            self.refused.remove(&node);
+        }
         // rm/cpuadmit: an admission ends the back-off.
         self.busy_streak = 0;
         self.busy_backoff = Duration::ZERO;
@@ -2207,6 +2251,13 @@ impl Director {
         self.current = if home { self.home.clone() } else { vec![index] };
         self.away_since = if home { None } else { Some(now) };
         self.next_home_probe = now + HOME_HOLD;
+        // rm/place3: refused by its region's edges lately (not a region lost).
+        self.away_for_room = !home
+            && self
+                .refused
+                .values()
+                .any(|(at, _)| now.saturating_duration_since(*at) < REFUSED_FOR);
+        self.home_room_since = None;
         if home {
             self.stats.home_returns += 1;
         } else {
@@ -2305,9 +2356,21 @@ impl Director {
             .collect();
         if request.kind == RequestKind::HomeProbe {
             if region.is_empty() {
+                self.home_room_since = None;
                 self.answered = Some((request, now + ANSWERED_KEPT));
                 return;
             }
+            // rm/place3: back home only once the home region has had room
+            // for HOME_ROOM_FOR (a probe now and one that far before, both
+            // naming a cache); the legs here leave once the new one is
+            // level (make before break).
+            let since = *self.home_room_since.get_or_insert(now);
+            if self.away_for_room && now.saturating_duration_since(since) < HOME_ROOM_FOR {
+                self.next_home_probe = since + HOME_ROOM_FOR;
+                self.answered = Some((request, now + ANSWERED_KEPT));
+                return;
+            }
+            self.home_room_since = None;
             let home = self.entries[self.home[0]].url.clone();
             self.go_to_region(&home, true, HOME_REGION, now);
         }
@@ -2655,6 +2718,7 @@ impl Director {
             spare_held: None,
             place_at: None,
             token: Some(token),
+            refused: Vec::new(),
         }
         .encode();
         out.push(Action::Send {
@@ -2710,6 +2774,10 @@ impl Director {
             .map(|offset| entries[(first + offset) % entries.len()])
             .collect();
         let nonce = self.next_nonce();
+        self.refused
+            .retain(|_, (at, _)| now.saturating_duration_since(*at) < REFUSED_FOR);
+        let mut refused: Vec<String> = self.refused.keys().cloned().collect();
+        refused.sort();
         let datagram = Control::Assign {
             stream_id: self.config.stream_id,
             nonce,
@@ -2724,6 +2792,7 @@ impl Director {
                 .and_then(|key| self.leg_index(key))
                 .map(|index| self.legs[index].node.clone()),
             token: None,
+            refused: refused.clone(),
         }
         .encode();
         let udp = self.config.assignment_udp_port != 0;
@@ -2747,6 +2816,7 @@ impl Director {
             answered_by: Vec::new(),
             spare_held,
             place_of,
+            refused,
         };
         if !udp {
             if let Some(first) = request.pool.first() {
@@ -2809,6 +2879,10 @@ impl Director {
         if !request.hold.is_empty() {
             path.push_str("&hold=");
             path.push_str(&request.hold.join(","));
+        }
+        if !request.refused.is_empty() {
+            path.push_str("&refused=");
+            path.push_str(&request.refused.join(","));
         }
         if request.paths != 1 {
             path.push_str(&format!("&paths={}", request.paths));
@@ -4655,6 +4729,7 @@ mod tests {
         w.event(LegEvent::Refused {
             leg: e4,
             reason: "edge-busy".into(),
+            cause: None,
         });
         assert!(!w.leaving("e3"), "{:?}", w.held());
         assert_eq!(w.held(), ["e2", "e3"]);
@@ -5278,6 +5353,7 @@ mod tests {
             answered_by: Vec::new(),
             spare_held: None,
             place_of: None,
+            refused: Vec::new(),
         };
         assert_eq!(
             w.d.https_path(&request),
@@ -6074,6 +6150,7 @@ mod tests {
             w.event(LegEvent::Refused {
                 leg: e3,
                 reason: reason.into(),
+                cause: None,
             });
             let refused = w.ms();
             assert!(w.s.legs[&e3].released, "{reason}");
@@ -6082,6 +6159,85 @@ mod tests {
             w.run_to(refused + skip_ms);
             assert!(!w.d.skipped(w.now).contains(&"e3".to_owned()), "{reason}");
         }
+    }
+
+    /// rm/place3 (3, client side): a heavy viewer refused `edge-busy` asks
+    /// again at once naming the edge that refused it (`x=`), and again
+    /// naming both edges of its region once the second refuses; it goes to
+    /// the failover region only when its entry then names no edge of its
+    /// own, and counts the refusals by cause. Away for want of room, it
+    /// comes home only after two probes 10 s apart both name a home cache,
+    /// make before break.
+    #[test]
+    fn a_refused_viewer_tries_its_region_first_and_comes_home_after_room_for_10_s() {
+        let failover_addr = entry_addr("https://10.0.9.1:19444");
+        let refused_of = |control: &Control| match control {
+            Control::Assign { refused, .. } => refused.clone(),
+            other => panic!("not an ASSIGN: {other:?}"),
+        };
+        let mut w = World::new("refused-home", 1, false);
+        w.poll();
+        let (to, nonce, request) = w.requests().pop().unwrap();
+        assert!(refused_of(&request).is_empty());
+        w.answer(to, nonce, vec![cache(1), cache(2), failover_entry()], 1, false, None);
+        let e1 = w.key("e1");
+        w.event(LegEvent::Refused {
+            leg: e1,
+            reason: "edge-busy".into(),
+            cause: Some("heavy-cpu".into()),
+        });
+        let (to, nonce, request) = w.requests().pop().expect("asked again at once");
+        assert_ne!(to, failover_addr, "a home entry");
+        assert_eq!(refused_of(&request), ["e1"]);
+        w.answer(to, nonce, vec![cache(2), failover_entry()], 1, false, None);
+        assert_eq!(w.d.stats.failovers, 0, "its region's other edge first");
+        let e2 = w.key("e2");
+        w.event(LegEvent::Refused {
+            leg: e2,
+            reason: "edge-busy".into(),
+            cause: Some("heavy-cpu".into()),
+        });
+        let mut asked = w.requests();
+        let mut at = w.ms();
+        while asked.is_empty() && at < 5_000 {
+            at += 50;
+            w.run_to(at);
+            asked = w.requests();
+        }
+        let (to, nonce, request) = asked.pop().expect("asked again after the back-off");
+        assert_ne!(to, failover_addr, "a home entry");
+        assert_eq!(refused_of(&request), ["e1", "e2"]);
+        // Every edge of its region refused it: the entry names none.
+        w.answer(to, nonce, vec![failover_entry()], 1, false, None);
+        assert_eq!(w.d.stats.failovers, 1);
+        assert_eq!(w.d.stats.busy_causes.get("heavy-cpu"), Some(&2));
+        let (to, nonce, _) = w.requests().pop().unwrap();
+        assert_eq!(to, failover_addr);
+        let away = AssignedCache {
+            node_id: "n1".into(),
+            playback_base_url: "https://10.0.2.1:19444".into(),
+            failover: false,
+        };
+        w.answer(to, nonce, vec![away], 1, false, None);
+        w.live("n1");
+        let n1 = w.key("n1");
+        // The first probe that names a home cache does not move it.
+        let left = (w.d.away_since().unwrap() - w.t0).as_millis() as u64;
+        w.run_to(left + 30_000);
+        let (to, nonce, request) = w.requests().pop().expect("the home region is probed");
+        assert_eq!(to, w.first_entry());
+        assert!(refused_of(&request).is_empty(), "refusals are kept 30 s");
+        w.answer(to, nonce, vec![cache(1)], 1, false, None);
+        assert_eq!(w.held(), ["n1"]);
+        assert!(!w.leaving("n1"));
+        // Room again 10 s later: home, make before break.
+        w.run_to(left + 39_999);
+        assert!(w.requests().is_empty());
+        w.run_to(left + 40_000);
+        let (to, nonce, _) = w.requests().pop().expect("probed again 10 s on");
+        w.answer(to, nonce, vec![cache(1)], 1, false, None);
+        assert!(w.leaving("n1") && !w.s.legs[&n1].released, "make before break");
+        assert_eq!(w.d.stats.home_returns, 1);
     }
 
     /// The lead's decision on a one-leg listener whose edge drains while
@@ -6683,6 +6839,7 @@ mod tests {
         w.event(LegEvent::Refused {
             leg: e1,
             reason: "edge-busy".into(),
+            cause: None,
         });
         let (to, nonce, request) = w.requests().pop().expect("asked again at once");
         let Control::Assign { skip, .. } = &request else {
@@ -6694,6 +6851,7 @@ mod tests {
         w.event(LegEvent::Refused {
             leg: e2,
             reason: "edge-busy".into(),
+            cause: None,
         });
         assert!(w.requests().is_empty(), "a second refusal within a second waits");
         w.run_to(w.ms() + 250);
@@ -6722,6 +6880,7 @@ mod tests {
                 w.event(LegEvent::Refused {
                     leg: key,
                     reason: "edge-busy".into(),
+                    cause: None,
                 });
                 let next = loop {
                     if !w.requests().is_empty() {

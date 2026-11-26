@@ -117,6 +117,14 @@ pub struct HeavyRoom {
     pub holds: bool,
     /// The cache says it is in distress: no heavy session goes there.
     pub distress: bool,
+    /// rm/place3: the cache's own cost a leg of each lane (learnt from its
+    /// busy time), at the model's reference rate.
+    pub lanes: Option<crate::heavy_cost::LaneCosts>,
+    /// rm/place3: the sessions of this playlist the cache carries (with
+    /// those placed since its advertisement): within the band, the cache
+    /// with fewer goes first, so that two viewers within the band of each
+    /// other's edges spread, whichever entry places them.
+    pub sessions: u32,
 }
 
 /// What one heavy session costs (place240): its rate, its CPU on a cache
@@ -130,13 +138,25 @@ pub struct HeavySession {
     /// An estimate (no cache has measured the playlist yet) is placed by
     /// room but never refused.
     pub refuse: bool,
+    /// rm/place3: its lane, so that a cache's learnt cost a leg prices it.
+    pub lane: crate::heavy::Lane,
 }
 
 impl HeavyRoom {
     /// What the session costs this cache.
     pub fn cost(&self, session: &HeavySession) -> u32 {
+        let learnt = self.lanes.map_or(0, |lanes| {
+            crate::heavy::CostModel {
+                udp_fast_permille: lanes.udp_fast,
+                udp_cache_permille: lanes.udp_cache,
+                http_permille: lanes.http,
+                ..crate::heavy::CostModel::default()
+            }
+            .session(session.lane, session.bps)
+        });
         session
             .cpu
+            .max(learnt)
             .saturating_add(if self.holds { 0 } else { session.stream_cpu })
     }
 
@@ -962,9 +982,15 @@ fn assign_heavy(
     let choose = |pool: &[&CacheCandidate], salt: &str| -> Option<usize> {
         let least = pool.iter().map(|cache| fill(cache)).min()?;
         let band = least.saturating_add(policy.heavy_band_permille);
+        let sessions = |cache: &CacheCandidate| cache.heavy.map_or(0, |room| room.sessions);
+        let fewest = pool
+            .iter()
+            .filter(|cache| fill(cache) <= band)
+            .map(|cache| sessions(cache))
+            .min()?;
         pool.iter()
             .enumerate()
-            .filter(|(_, cache)| fill(cache) <= band)
+            .filter(|(_, cache)| fill(cache) <= band && sessions(cache) == fewest)
             .max_by(|(_, left), (_, right)| {
                 let score = |cache: &CacheCandidate| {
                     if session.is_empty() {
@@ -997,10 +1023,15 @@ fn assign_heavy(
             .into_iter()
             .chain(request.remembered.iter().map(String::as_str))
             .find_map(|name| {
-                regional
-                    .iter()
-                    .copied()
-                    .find(|cache| cache.node_id == name && healthy(cache) && !distressed(cache))
+                // rm/place3 (A): kept only while it fits the session, or
+                // carries its live leg (`current`).
+                regional.iter().copied().find(|cache| {
+                    cache.node_id == name
+                        && healthy(cache)
+                        && !distressed(cache)
+                        && (request.current == Some(name)
+                            || cache.heavy.is_none_or(|room| room.fits(&heavy)))
+                })
             });
         if let Some(cache) = sticky {
             caches.push(assigned(cache, AssignmentReason::Sticky));
@@ -1397,7 +1428,7 @@ fn weighted_rendezvous(session: &str, cache: &CacheCandidate, weight: f64) -> f6
 /// FNV-1a over the session and the cache name, with a final avalanche. The
 /// result must be the same on every node and in every build, so it does not
 /// use the standard library hasher.
-fn fnv1a64(session: &[u8], node_id: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(session: &[u8], node_id: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for byte in session.iter().chain(&[0xff]).chain(node_id) {
         hash ^= u64::from(*byte);
@@ -3094,6 +3125,8 @@ mod tests {
             bps_used: 0,
             holds: true,
             distress: false,
+            lanes: None,
+            sessions: 0,
         }
     }
 
@@ -3103,6 +3136,7 @@ mod tests {
         cpu: 100,
         stream_cpu: 650,
         refuse: true,
+        lane: crate::heavy::Lane::UdpFast,
     };
 
     fn heavy_edges(count: usize) -> Vec<CacheCandidate> {

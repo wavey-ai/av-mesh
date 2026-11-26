@@ -1115,6 +1115,10 @@ struct Report {
     /// no edge with room) and the back-off at the end (0: none).
     busy_reasks: u64,
     backoff_ms: u64,
+    /// rm/place3: `edge-busy` refusals by the edge's cause (`heavy-cpu`,
+    /// `heavy-bytes`, `cpu`, `pending`, `load`; `-`: an edge that names
+    /// none).
+    busy_causes: std::collections::BTreeMap<String, u64>,
     /// Fix 4 (F5): jumps of the part numbers past the receiver's window
     /// (an outage of the source), `[from, to]` the parts either side, and
     /// the parts they passed over: one gap each, neither expected nor
@@ -2241,6 +2245,7 @@ async fn main() -> Result<()> {
         quality: QualityReport::of(&director.stats.quality, &session),
         busy_reasks: director.stats.busy_reasks,
         backoff_ms: director.stats.backoff_ms,
+        busy_causes: director.stats.busy_causes.clone(),
         jumps: accounted.jumps,
         jump_parts: accounted.jump_parts,
         output,
