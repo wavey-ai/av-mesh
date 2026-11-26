@@ -4565,6 +4565,7 @@ mod tests {
                         waiting: false,
                         restarted: true,
                         session: Some(epoch),
+                        upstream_late: false,
                     }
                     .encode();
                     h.datagram(from, &announce, ms);
