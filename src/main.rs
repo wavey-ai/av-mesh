@@ -48667,6 +48667,8 @@ mod tests {
     /// The video tee at 247 and 300 Mbit/s of 4K (fix4-video): what it
     /// drops, what it commits and its processor time.
     mod video_tee;
+    mod tee_small;
+    mod client_repair_wire;
     mod tee_paths;
 
     /// The node's memory at 4K (memory round, 24 Nov): the caches' byte

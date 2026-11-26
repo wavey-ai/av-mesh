@@ -363,6 +363,68 @@ pub struct ParsedSymbol<'a> {
     pub symbol: &'a [u8],
 }
 
+/// The symbol as relay-session's decode makes it, from what its reader
+/// parsed and checked (teeperf2): the key's names and numbers read from
+/// its wire bytes (`ObjectKey::new` checks them again), the RQD2 datagram
+/// copied. Accepts exactly the datagrams the reader accepted.
+fn relay_datagram_of(
+    symbol: &ParsedSymbol<'_>,
+) -> Result<relay_session::RelayDatagram, RelayIngressError> {
+    let bytes = symbol.key_bytes;
+    let mut at = 0_usize;
+    let mut take = |len: usize| -> Result<&[u8], RelayIngressError> {
+        let out = bytes
+            .get(at..at + len)
+            .ok_or(RelayIngressError::Compact("key bytes"))?;
+        at += len;
+        Ok(out)
+    };
+    let mut name = || -> Result<String, RelayIngressError> {
+        let len = take(2)?;
+        let len = usize::from(u16::from_be_bytes([len[0], len[1]]));
+        std::str::from_utf8(take(len)?)
+            .map(str::to_owned)
+            .map_err(|_| RelayIngressError::Compact("key name"))
+    };
+    let tenant = name()?;
+    let stream = name()?;
+    let track = name()?;
+    let mut number = |len: usize| -> Result<u64, RelayIngressError> {
+        let mut out = [0_u8; 8];
+        out[8 - len..].copy_from_slice(take(len)?);
+        Ok(u64::from_be_bytes(out))
+    };
+    let epoch = number(8)?;
+    let group = number(8)?;
+    let object = number(8)?;
+    let version = number(4)? as u32;
+    let hash: [u8; 32] = take(32)?
+        .try_into()
+        .map_err(|_| RelayIngressError::Compact("key hash"))?;
+    let object_key = ObjectKey::new(
+        tenant,
+        stream,
+        track,
+        epoch,
+        group,
+        object,
+        version,
+        PayloadHash::from_bytes(hash),
+    )
+    .map_err(relay_session::Error::from)?;
+    Ok(relay_session::RelayDatagram {
+        generation: TopologyGeneration::new(symbol.generation)?,
+        subscription_id: SubscriptionId::new(symbol.subscription_id)?,
+        object_key,
+        object_kind: symbol.kind,
+        role: symbol.role,
+        path_intent: symbol.path_intent,
+        deadline: MediaDeadline::from_micros(symbol.deadline_us),
+        coding: symbol.coding,
+        fec_datagram: symbol.fec.to_vec(),
+    })
+}
+
 /// What [`RelayUdpDispatch::push_parsed`] did with a symbol of a part under
 /// way (or just complete).
 #[derive(Debug)]
@@ -697,21 +759,45 @@ impl From<relay_session::Error> for RelayIngressError {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct LogicalObjectIdentity {
-    tenant: String,
-    stream: String,
-    track: String,
+    /// The tenant, stream and track names, digested (teeperf2: they were
+    /// three Strings, copied for every lookup, insert and eviction).
+    names: u128,
     epoch: u64,
     group: u64,
     object: u64,
     version: u32,
 }
 
+/// A 128-bit digest of an object's names (tenant, stream, track), apart by
+/// a byte no name holds (control characters are refused).
+fn names_digest(tenant: &str, stream: &str, track: &str) -> u128 {
+    let mut buf = [0_u8; 3 * 128 + 2];
+    let len = tenant.len() + stream.len() + track.len() + 2;
+    if len <= buf.len() {
+        let mut at = 0;
+        for (index, name) in [tenant, stream, track].into_iter().enumerate() {
+            buf[at..at + name.len()].copy_from_slice(name.as_bytes());
+            at += name.len();
+            if index < 2 {
+                buf[at] = 0;
+                at += 1;
+            }
+        }
+        return xxhash_rust::xxh3::xxh3_128(&buf[..at]);
+    }
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    hasher.update(tenant.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(stream.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(track.as_bytes());
+    hasher.digest128()
+}
+
 impl From<&ObjectKey> for LogicalObjectIdentity {
     fn from(key: &ObjectKey) -> Self {
         Self {
-            tenant: key.tenant().to_owned(),
-            stream: key.stream().to_owned(),
-            track: key.track().to_owned(),
+            names: names_digest(key.tenant(), key.stream(), key.track()),
             epoch: key.epoch(),
             group: key.group(),
             object: key.object(),
@@ -834,7 +920,9 @@ struct SymbolFingerprint {
 #[derive(Debug)]
 struct ActiveObject {
     announcement: ObjectAnnouncement,
-    assembler: ObjectAssembler,
+    /// relay-session's assembler, for a part not assembled here (teeperf2:
+    /// none for a deferred part, which never used it).
+    assembler: Option<ObjectAssembler>,
     /// The assembly of a part decoded off the receiver's thread.
     deferred: Option<Deferred>,
     parent_sessions: HashSet<u64, FastState>,
@@ -872,11 +960,9 @@ impl CompactIdentity {
         object: u64,
         version: u32,
     ) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        (tenant, stream, track).hash(&mut hasher);
         Self {
-            names: hasher.finish(),
+            // teeperf2: was SipHash of the three names.
+            names: names_digest(tenant, stream, track) as u64,
             epoch,
             group,
             object,
@@ -1127,8 +1213,12 @@ impl RelayObjectReceiver {
         now_us: u64,
     ) -> Result<RelayAnnouncementOutcome, RelayIngressError> {
         self.expire_if_due(now_us);
-        let session = self.session(session_id)?.clone();
-        validate_session_announcement(&session, &announcement)?;
+        // Borrowed (teeperf2: its clone copied two node names a part).
+        let session = self
+            .sessions
+            .get(&session_id)
+            .ok_or(RelayIngressError::ParentSessionMissing(session_id))?;
+        validate_session_announcement(session, &announcement)?;
         announcement.coding.validate(self.config.relay_limits)?;
         if announcement.initial_repair_symbols > self.config.relay_limits.max_extra_repair_symbols {
             return Err(RelayIngressError::LimitExceeded {
@@ -1153,7 +1243,7 @@ impl RelayObjectReceiver {
             add_parent_to_set(
                 &self.sessions,
                 &mut completed.parent_sessions,
-                &session,
+                session,
                 self.config.max_parents_per_object,
             )?;
             return Ok(RelayAnnouncementOutcome::AlreadyComplete);
@@ -1169,7 +1259,7 @@ impl RelayObjectReceiver {
             add_parent_to_set(
                 &self.sessions,
                 &mut active.parent_sessions,
-                &session,
+                session,
                 self.config.max_parents_per_object,
             )?;
             active.last_activity_us = now_us;
@@ -1210,7 +1300,16 @@ impl RelayObjectReceiver {
             });
         }
 
-        let assembler = ObjectAssembler::new(announcement.clone(), self.config.relay_limits)?;
+        let deferred = self.config.defer_decode_min_symbols > 0
+            && announcement.coding.source_symbols() >= self.config.defer_decode_min_symbols;
+        let assembler = if deferred {
+            None
+        } else {
+            Some(ObjectAssembler::new(
+                announcement.clone(),
+                self.config.relay_limits,
+            )?)
+        };
         let mut parent_sessions =
             HashSet::with_capacity_and_hasher(self.config.max_parents_per_object, FastState::default());
         parent_sessions.insert(session_id);
@@ -1218,9 +1317,7 @@ impl RelayObjectReceiver {
         self.objects.insert(
             announcement.key.clone(),
             ActiveObject {
-                deferred: (self.config.defer_decode_min_symbols > 0
-                    && announcement.coding.source_symbols() >= self.config.defer_decode_min_symbols)
-                    .then(|| Deferred::new(&announcement)),
+                deferred: deferred.then(|| Deferred::new(&announcement)),
                 announcement,
                 assembler,
                 parent_sessions,
@@ -1337,6 +1434,19 @@ impl RelayObjectReceiver {
         symbol: relay_session::RelayDatagram,
         now_us: u64,
     ) -> Result<RelayIngressOutcome, RelayIngressError> {
+        self.try_push_symbol_parsed(session_id, symbol, now_us, None)
+    }
+
+    /// [`Self::try_push_symbol`]; `parsed`: the same symbol as its reader
+    /// parsed and checked it (teeperf2), whose fields it takes instead of
+    /// reading and checking the RQD2 datagram again.
+    fn try_push_symbol_parsed(
+        &mut self,
+        session_id: u64,
+        symbol: relay_session::RelayDatagram,
+        now_us: u64,
+        parsed: Option<&ParsedSymbol<'_>>,
+    ) -> Result<RelayIngressOutcome, RelayIngressError> {
         self.expire_if_due(now_us);
         // Borrowed, not copied (its identity is two node names): what the
         // checks below need of it is its path.
@@ -1433,13 +1543,19 @@ impl RelayObjectReceiver {
             return Err(RelayIngressError::UnauthorizedParent);
         }
 
-        let header =
-            DatagramFecHeader::decode(&symbol.fec_datagram).map_err(relay_session::Error::from)?;
+        let packet_sequence = match parsed {
+            Some(parsed) => parsed.packet_sequence,
+            None => {
+                DatagramFecHeader::decode(&symbol.fec_datagram)
+                    .map_err(relay_session::Error::from)?
+                    .packet_sequence
+            }
+        };
         let fingerprint = SymbolFingerprint {
             datagram_hash: datagram_fingerprint(&symbol.fec_datagram),
             role: symbol.role,
         };
-        if let Some(existing) = state.symbols.get(&header.packet_sequence) {
+        if let Some(existing) = state.symbols.get(&packet_sequence) {
             return if existing == &fingerprint {
                 self.counters.duplicate_datagrams =
                     self.counters.duplicate_datagrams.saturating_add(1);
@@ -1472,8 +1588,20 @@ impl RelayObjectReceiver {
         let mut job = None;
         let (decoded, whole_envelope) = match state.deferred.as_mut() {
             Some(deferred) => {
-                check_deferred_symbol(&state.announcement, &symbol, self.config.relay_limits)?;
-                match deferred.push(&symbol.fec_datagram, &symbol.object_key)? {
+                if parsed.is_none() {
+                    symbol.validate(self.config.relay_limits)?;
+                }
+                check_deferred_symbol(&state.announcement, &symbol)?;
+                let step = match parsed {
+                    Some(parsed) => deferred.push_symbol(
+                        parsed.esi,
+                        parsed.symbol,
+                        &symbol.fec_datagram,
+                        &symbol.object_key,
+                    )?,
+                    None => deferred.push(&symbol.fec_datagram, &symbol.object_key)?,
+                };
+                match step {
                     DeferredStep::Pending => (None, None),
                     DeferredStep::Submit(ready) => {
                         job = Some(ready);
@@ -1489,9 +1617,16 @@ impl RelayObjectReceiver {
                     }
                 }
             }
-            None => (state.assembler.push_symbol(&symbol)?, None),
+            None => (
+                state
+                    .assembler
+                    .as_mut()
+                    .ok_or(RelayIngressError::AnnouncementRequired)?
+                    .push_symbol(&symbol)?,
+                None,
+            ),
         };
-        state.symbols.insert(header.packet_sequence, fingerprint);
+        state.symbols.insert(packet_sequence, fingerprint);
         match symbol.role {
             MediaDatagramRole::Source => {
                 state.source_symbols = state.source_symbols.saturating_add(1);
@@ -1520,11 +1655,46 @@ impl RelayObjectReceiver {
             None => PartBuf::from(
                 state
                     .assembler
-                    .take_completed_envelope()
+                    .as_mut()
+                    .and_then(ObjectAssembler::take_completed_envelope)
                     .expect("a completed object must retain its validated canonical envelope"),
             ),
         };
         self.finish_decoded(object, envelope, symbol.role, symbol.deadline, now_us)
+    }
+
+    /// The dispatch's controlled-session path ([`RelayUdpDispatch::push`]:
+    /// the symbol announces its object, then is pushed) for a symbol its
+    /// reader parsed and checked (teeperf2): its datagram is not decoded,
+    /// nor its CRC computed, again.
+    fn push_controlled_parsed(
+        &mut self,
+        session_id: u64,
+        symbol: &ParsedSymbol<'_>,
+        now_us: u64,
+    ) -> Result<RelayIngressOutcome, RelayIngressError> {
+        let decoded = self
+            .session(session_id)
+            .map(|_| ())
+            .and_then(|()| relay_datagram_of(symbol))
+            .and_then(|datagram| {
+                self.ensure_controlled_announcement(session_id, &datagram, now_us)
+                    .map(|()| datagram)
+            });
+        let datagram = match decoded {
+            Ok(datagram) => datagram,
+            Err(error) => {
+                self.counters.datagrams_received = self.counters.datagrams_received.saturating_add(1);
+                self.record_rejection(&error, true);
+                return Err(error);
+            }
+        };
+        self.counters.datagrams_received = self.counters.datagrams_received.saturating_add(1);
+        let result = self.try_push_symbol_parsed(session_id, datagram, now_us, Some(symbol));
+        if let Err(error) = &result {
+            self.record_rejection(error, true);
+        }
+        result
     }
 
     /// Let the later symbols of `key` take the short path, when it is a part
@@ -2411,7 +2581,10 @@ impl Deferred {
             have_sources: 0,
             repairs: Vec::new(),
             held: 0,
-            submit_at: usize::from(k) + 1,
+            // K + 1 symbols, or any one of a one-symbol part's (teeperf2:
+            // relay-session's assembler, which took those, decoded one from
+            // its first symbol, whatever its role).
+            submit_at: if k == 1 { 1 } else { usize::from(k) + 1 },
             in_flight: false,
         }
     }
@@ -2552,9 +2725,7 @@ impl DecodeJob {
 fn check_deferred_symbol(
     announcement: &ObjectAnnouncement,
     symbol: &relay_session::RelayDatagram,
-    limits: RelayLimits,
 ) -> Result<(), RelayIngressError> {
-    symbol.validate(limits)?;
     if symbol.generation != announcement.generation
         || symbol.subscription_id != announcement.subscription_id
         || symbol.object_key != announcement.key
@@ -2759,7 +2930,16 @@ impl RelayUdpDispatch {
                 return result;
             }
         }
-        match self.push(peer, datagram, now_us)? {
+        // A controlled session's symbol announces its object: from the
+        // symbol as parsed (teeperf2: no second decode of the datagram).
+        let outcome = match self.sessions_by_peer.get(&peer).copied() {
+            Some(session_id) if self.controlled_announcement_sessions.contains(&session_id) => self
+                .receiver
+                .push_controlled_parsed(session_id, symbol, now_us)
+                .map(RelayUdpDispatchOutcome::Relay)?,
+            _ => self.push(peer, datagram, now_us)?,
+        };
+        match outcome {
             RelayUdpDispatchOutcome::Relay(RelayIngressOutcome::Buffered { key, .. }) => {
                 self.receiver.remember_hot(symbol.key_bytes, &key);
                 Ok(ParsedOutcome::Buffered)

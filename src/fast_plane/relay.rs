@@ -3018,6 +3018,39 @@ const fn tee_nice(class: TrafficClass) -> i32 {
 /// second more than it needed to).
 const TEE_WAKE_ENTRIES: usize = 1_024;
 
+/// Tests and benches (teeperf2): cycles the tee spends in each stage of a
+/// datagram, by the TSC: 0 an item, 1 its view and the edge's bookkeeping,
+/// 2 the receiver, 3 before the commit, 4 the commit, 5 after it, 6 the
+/// hole trigger, 7 a batch (its wake's work around its items).
+#[cfg(test)]
+pub(crate) mod stage_clock {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub(crate) static CYCLES: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    pub(crate) static COUNTS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    #[inline]
+    pub(crate) fn now() -> u64 {
+        // SAFETY: rdtsc reads a counter; x86_64 has it.
+        unsafe { core::arch::x86_64::_rdtsc() }
+    }
+    #[inline]
+    pub(crate) fn add(stage: usize, from: u64) -> u64 {
+        let now = now();
+        CYCLES[stage].fetch_add(now.saturating_sub(from), Ordering::Relaxed);
+        COUNTS[stage].fetch_add(1, Ordering::Relaxed);
+        now
+    }
+    pub(crate) fn reset() {
+        for at in 0..8 {
+            CYCLES[at].store(0, Ordering::Relaxed);
+            COUNTS[at].store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A decode of at most this many bytes (sources, repair and table) runs on
+/// the tee, not the pool (teeperf2).
+const INLINE_DECODE_BYTES: usize = 8 * 1024;
+
 /// How often a tee books its thread's processor time (teeperf).
 const TEE_CPU_EVERY: Duration = Duration::from_millis(10);
 
@@ -3075,6 +3108,8 @@ impl Tee {
                     // processed, then one snapshot. Its CPU time is a
                     // playlist's, not a listener's: the load's CPU term
                     // leaves it out (edge_admission::PLAYLIST_CPU_US).
+                    #[cfg(test)]
+                    let batch_from = stage_clock::now();
                     let wall_before = Instant::now();
                     // One clock read an item (teeperf: there were four):
                     // the time an item is taken is the batch's wall clock
@@ -3126,6 +3161,8 @@ impl Tee {
                     self.feeds.make_requested();
                     self.publish();
                     self.book_cpu(&mut cpu_mark, taken);
+                    #[cfg(test)]
+                    stage_clock::add(7, batch_from);
                 }
                 () = async {
                     match &tick {
@@ -3262,6 +3299,8 @@ impl Tee {
             meta,
             missing,
         } = ctx;
+        #[cfg(test)]
+        let stage_from = stage_clock::now();
         let repair_meta = meta.as_ref().filter(|meta| meta.repairable());
         let journal_forward = |key: &ObjectKey| {
             if let (Some(forwarder), Some((child, sent_us))) = (&self.forwarder, forwarded) {
@@ -3316,7 +3355,12 @@ impl Tee {
         if let (Some(part), Some(repair)) = (kept, &self.part_repair) {
             repair.keep(part, &missing, |loss| self.part_children(&stream, loss));
         }
-        match commit_relay_object(&self.cache, *object, envelope, slot).await {
+        #[cfg(test)]
+        let stage_from = stage_clock::add(3, stage_from);
+        let committed = commit_relay_object(&self.cache, *object, envelope, slot).await;
+        #[cfg(test)]
+        let stage_from = stage_clock::add(4, stage_from);
+        match committed {
             // Another copy came first (the cache mesh, or the other form of
             // the part): its clients and the journal have it. The parent is
             // live all the same, and the stream commits canonical slots all
@@ -3372,6 +3416,8 @@ impl Tee {
                 );
             }
         }
+        #[cfg(test)]
+        stage_clock::add(5, stage_from);
     }
 
     /// Run the decodes that the receiver made ready: on the pool, or here
@@ -3383,8 +3429,12 @@ impl Tee {
                 missing: job.missing_sources(),
                 ..ctx.clone()
             };
+            // A small part's decode (a few symbols: µs) runs here, with no
+            // hop to the pool and back (teeperf2).
             let back = match (&self.decodes, &self.decode_tx) {
-                (Some(pool), Some(tx)) => pool.submit(job, ctx, tx).err(),
+                (Some(pool), Some(tx)) if job.bytes() > INLINE_DECODE_BYTES => {
+                    pool.submit(job, ctx, tx).err()
+                }
                 _ => Some((job, ctx)),
             };
             if let Some((job, ctx)) = back {
@@ -3527,6 +3577,8 @@ impl Tee {
                 std::hint::spin_loop();
             }
         }
+        #[cfg(test)]
+        let stage_from = stage_clock::now();
         stall_tee(self.class, lag_us);
         match item.kind {
             TeeKind::Admitted {
@@ -3540,6 +3592,8 @@ impl Tee {
                 self.process_unchecked(&item, bytes).await;
             }
         }
+        #[cfg(test)]
+        stage_clock::add(0, stage_from);
     }
 
     async fn process_unchecked(&mut self, item: &TeeMeta, bytes: &[u8]) {
@@ -3599,6 +3653,8 @@ impl Tee {
         lag_us: u64,
     ) {
         let peer = item.peer;
+        #[cfg(test)]
+        let stage_from = stage_clock::now();
         // The symbol's header, read again in place, for the fast lane's
         // top-up (the upstream repair of the stream's objects) and the hole
         // trigger.
@@ -3635,6 +3691,8 @@ impl Tee {
         // under way here takes the receiver's short path (teeperf): no
         // owned decode, no allocation, and the part's journal and class
         // were done at its first symbol.
+        #[cfg(test)]
+        let stage_from = stage_clock::add(1, stage_from);
         let parsed = fast_view
             .as_ref()
             .and_then(|view| view.parsed_symbol(bytes));
@@ -3648,6 +3706,8 @@ impl Tee {
                     RelayUdpDispatchOutcome::Legacy => ParsedOutcome::Legacy,
                 }),
         };
+        #[cfg(test)]
+        stage_clock::add(2, stage_from);
         match outcome {
             Ok(ParsedOutcome::Buffered) => {
                 if let (Some(requester), Some(view)) = (self.requester.as_mut(), &fast_view) {
@@ -3744,6 +3804,8 @@ impl Tee {
                 );
             }
         }
+        #[cfg(test)]
+        let stage_from = stage_clock::now();
         // The fast lane's send of the symbol to its clients (udp_sent).
         if let (Some((client, sent_us)), Some(view), Some(journal)) =
             (item.client_sent, &fast_view, self.cache.hops())
@@ -3771,6 +3833,8 @@ impl Tee {
                     .await;
             }
         }
+        #[cfg(test)]
+        stage_clock::add(6, stage_from);
     }
 }
 
@@ -3966,8 +4030,10 @@ pub async fn run_relay_class_ingest(
     // decoded on the pool.
     let (mut dispatch, mut video_dispatch) = (dispatch, video_dispatch);
     if part_repair.is_some() || config.decode_pool.is_some() {
-        dispatch.receiver_mut().set_defer_decode(2);
-        video_dispatch.receiver_mut().set_defer_decode(2);
+        // Every part, one-symbol ones too (teeperf2): whole from its source
+        // with no RaptorQ and no relay-session assembler.
+        dispatch.receiver_mut().set_defer_decode(1);
+        video_dispatch.receiver_mut().set_defer_decode(1);
     }
     let mut dispatches = [Some(dispatch), Some(video_dispatch)];
     let mut threads = Vec::new();

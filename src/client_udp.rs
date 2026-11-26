@@ -1257,6 +1257,10 @@ pub fn encode_object(
 #[derive(Debug, Clone, Copy)]
 struct BlockCount {
     received: u32,
+    /// Its source symbols received (ESI below K, teeperf2): an edge sends
+    /// every source of a part it forwards, so these measure the path's
+    /// loss whatever repair the edge added.
+    received_sources: u32,
     source_symbols: u32,
     /// Known once the block is decoded; 0 for a cut-through block.
     sent: Option<u32>,
@@ -1281,7 +1285,16 @@ struct LegBlocks {
     settled_order: VecDeque<u32>,
     window_received: u64,
     window_sent: u64,
+    /// Small blocks' lost datagrams and the blocks that lost any, since
+    /// the last [`ObjectReceiver::take_raptorq_burst`] (teeperf2): the
+    /// burst that a lane with no NACK must cover with its repair.
+    burst_lost: u64,
+    burst_blocks: u64,
 }
+
+/// A block of at most this many source symbols counts in the leg's burst
+/// measure (a large block loses a datagram almost always at any loss).
+const BURST_BLOCK_SYMBOLS: u32 = 4;
 
 impl LegBlocks {
     /// Remember a block as counted, so that a late datagram of it does not
@@ -1727,12 +1740,16 @@ impl ObjectReceiver {
         if !blocks.settled.contains(&header.block_id) {
             let count = blocks.blocks.entry(header.block_id).or_insert(BlockCount {
                 received: 0,
+                received_sources: 0,
                 source_symbols: u32::from(header.source_symbols),
                 sent: None,
                 decoded: false,
                 first_seen: Instant::now(),
             });
             count.received += 1;
+            if source_symbol {
+                count.received_sources += 1;
+            }
             // A datagram of a block not yet decoded waits for a part to be
             // taken; one of a decoded block (a repair symbol after its
             // sources) or a settled one does not.
@@ -1960,10 +1977,23 @@ impl ObjectReceiver {
         }
     }
 
+    /// The mean datagrams lost from a small block that lost any, that a
+    /// leg measured since the last call (teeperf2): about 1 for random
+    /// loss, more for bursts.
+    pub fn take_raptorq_burst(&mut self, leg: LegId) -> Option<f64> {
+        let blocks = &mut self.legs[leg.index()];
+        let burst = (blocks.burst_blocks > 0)
+            .then(|| blocks.burst_lost as f64 / blocks.burst_blocks as f64);
+        blocks.burst_lost = 0;
+        blocks.burst_blocks = 0;
+        burst
+    }
+
     /// Count a leg's blocks that have settled, and return the datagram loss
     /// that it measured since the last call, if any datagram was due. A
-    /// block that was never decoded is counted as sent with the repair of
-    /// `policy`.
+    /// decoded block whose sent count is not on the wire (the fast lane,
+    /// cut-through) is measured by its source symbols (teeperf2); a block
+    /// never decoded counts as sent with the repair of `policy`.
     pub fn take_loss(&mut self, leg: LegId, policy: RepairPolicy) -> Option<f64> {
         let now = Instant::now();
         let blocks = &mut self.legs[leg.index()];
@@ -1973,21 +2003,56 @@ impl ObjectReceiver {
             .filter(|(_, count)| now.duration_since(count.first_seen) >= LOSS_SETTLE)
             .map(|(block, _)| *block)
             .collect();
+        // A decoded small block (K <= 4) that says nothing of its repair
+        // was sent as many datagrams as the most any of its size brought
+        // in this window: an edge sends each part of a stream alike.
+        let mut small_sent = [0_u32; BURST_BLOCK_SYMBOLS as usize + 1];
+        for block in &settled {
+            if let Some(count) = blocks.blocks.get(block) {
+                if count.sent == Some(0) && count.source_symbols <= BURST_BLOCK_SYMBOLS {
+                    let size = count.source_symbols as usize;
+                    small_sent[size] = small_sent[size].max(count.received);
+                }
+            }
+        }
         for block in settled {
             let count = blocks.blocks.remove(&block).unwrap();
             blocks.settle(block);
-            let expected = count.source_symbols + policy.repair_symbols(count.source_symbols);
-            let sent = match count.sent {
-                Some(sent) if sent > 0 => sent,
-                Some(_) => expected,
+            if count.sent.is_none() && !count.decoded {
+                self.lost_objects += 1;
+            }
+            // What was sent: the count a cache-fed object carries; else
+            // (the fast lane, cut-through: they say nothing of their
+            // repair) the block's source symbols, which the edge sends
+            // all of, against those received (teeperf2: this counted the
+            // repair the client asked for as sent, and an edge sends at
+            // most 64 symbols more than its parents' repair, so the
+            // shortfall read as loss and held the request at its cap).
+            let (sent, received) = match count.sent {
+                Some(sent) if sent > 0 => (sent, count.received.min(sent)),
+                Some(_) if count.source_symbols <= BURST_BLOCK_SYMBOLS => {
+                    let sent = small_sent[count.source_symbols as usize].max(count.source_symbols);
+                    (sent, count.received.min(sent))
+                }
+                // Decoded, its sent count not on the wire: its sources.
+                Some(_) => (
+                    count.source_symbols,
+                    count.received_sources.min(count.source_symbols),
+                ),
+                // Never decoded: a part lost, its repair beaten (a burst on
+                // a lane with no NACK). It counts as sent with the repair
+                // asked, as before: its loss must raise the request.
                 None => {
-                    if !count.decoded {
-                        self.lost_objects += 1;
-                    }
-                    expected
+                    let expected =
+                        count.source_symbols + policy.repair_symbols(count.source_symbols);
+                    (expected, count.received.min(expected))
                 }
             };
-            let received = count.received.min(sent);
+            // What a small block lost, as one burst of the lane's.
+            if count.source_symbols <= BURST_BLOCK_SYMBOLS && received < sent {
+                blocks.burst_lost += u64::from(sent - received);
+                blocks.burst_blocks += 1;
+            }
             blocks.window_received += u64::from(received);
             blocks.window_sent += u64::from(sent);
             self.sent_datagrams += u64::from(sent);
@@ -3155,6 +3220,45 @@ mod tests {
         assert!(rewrap_fast_vec(b"too short", 1).is_none());
         let mut small = [0_u8; 8];
         assert!(rewrap_fast(&datagrams[0], 1, &mut small).is_none());
+    }
+
+    /// teeperf2 (cmpd9: every far 4K viewer read datagram_loss 0.30): a
+    /// fast-lane client that asks for more repair than its edge sends (an
+    /// edge tops up at most 64 symbols past its parents' repair) measures
+    /// no loss when none is lost, and the loss of its sources when some are.
+    #[test]
+    fn a_fast_lane_block_s_loss_is_its_lost_sources_not_the_repair_it_asked_for() {
+        let asked = RepairPolicy {
+            loss_ppm: MAX_LOSS_PPM,
+            ..RepairPolicy::default()
+        };
+        let mut receiver = ObjectReceiver::new();
+        // 30 % asked of K = 20: 6 more; the edge sent 2.
+        for part in 0..100_u64 {
+            for datagram in fast_datagrams(&envelope(0, part, 2_000), part, 100, 2) {
+                receiver.push(LegId::FIRST, &datagram);
+            }
+        }
+        std::thread::sleep(LOSS_SETTLE);
+        assert_eq!(receiver.take_loss(LegId::FIRST, asked), Some(0.0));
+        assert_eq!(receiver.lost_datagrams, 0);
+        // One source in ten lost (and repaired by the edge's 4 symbols): a
+        // loss of a tenth.
+        for part in 100..200_u64 {
+            for (index, datagram) in fast_datagrams(&envelope(0, part, 2_000), part, 100, 4)
+                .iter()
+                .enumerate()
+            {
+                if index < 20 && index % 10 == 3 {
+                    continue;
+                }
+                receiver.push(LegId::FIRST, datagram);
+            }
+        }
+        std::thread::sleep(LOSS_SETTLE);
+        let loss = receiver.take_loss(LegId::FIRST, asked).unwrap();
+        assert!((0.09..0.11).contains(&loss), "{loss}");
+        assert_eq!(receiver.lost_objects, 0);
     }
 
     #[test]
