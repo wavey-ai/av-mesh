@@ -83,6 +83,13 @@ pub const REFUSED_FOR: Duration = Duration::from_secs(30);
 /// its home region has named a cache for this long (two probes this far
 /// apart, both naming one), make before break.
 pub const HOME_ROOM_FOR: Duration = Duration::from_secs(10);
+/// rm/place3 (int8 tier-b3): in its first this long a session not yet live
+/// that its region cannot place (its edges refused it, or the entry names
+/// none) asks its region again (on the back-off) instead of leaving: at a stream's start every edge of a region
+/// is cold or busy together for a moment (a rate not yet known, admissions
+/// pending, another viewer's start-up second leg). A refusal for
+/// `pending` never sends it abroad, at any age.
+pub const DEFAULT_START_RETRY: Duration = Duration::from_secs(5);
 /// A failed request is asked again after this long with a delivering leg,
 /// and after [`RETRY_ALONE`] without one.
 pub const RETRY_WITH_LEG: Duration = Duration::from_secs(1);
@@ -419,6 +426,8 @@ pub struct DirectorConfig {
     pub quality_moves_per_minute: u32,
     pub quality_no_better: Duration,
     pub quality_giveup: Duration,
+    /// rm/place3: see [`DEFAULT_START_RETRY`].
+    pub start_retry: Duration,
 }
 
 impl DirectorConfig {
@@ -443,6 +452,7 @@ impl DirectorConfig {
             quality_moves_per_minute: DEFAULT_QUALITY_MOVES_PER_MINUTE,
             quality_no_better: Duration::from_millis(DEFAULT_QUALITY_NO_BETTER_MS),
             quality_giveup: Duration::from_millis(DEFAULT_QUALITY_GIVEUP_MS),
+            start_retry: DEFAULT_START_RETRY,
         }
     }
 }
@@ -581,6 +591,11 @@ pub struct DirectorStats {
     /// (`heavy-cpu`, `heavy-bytes`, `cpu`, `pending`, `load`; `-` from an
     /// edge that names none).
     pub busy_causes: std::collections::BTreeMap<String, u64>,
+    /// rm/place3: answers that named no edge of the region at a start-up
+    /// moment (a session not yet live in its first `start_retry`, or one
+    /// refused only for `pending`): the region asked again on the back-off
+    /// instead of a failover.
+    pub start_retries: u64,
     /// Place240 rules 3 and 4.
     pub quality: QualityMoves,
     /// rm/cpuadmit: asks put off by the load back-off (a refusal for load
@@ -813,6 +828,8 @@ pub struct Director {
     /// rm/place3: away because the home region's edges refused it for load
     /// (not lost): it goes back only once home has had room a while.
     away_for_room: bool,
+    /// rm/place3: when the session started (the director was made).
+    born: Instant,
     want: u8,
     /// The stream came as RaptorQ objects: one leg, released at the first
     /// object of its replacement.
@@ -925,6 +942,7 @@ impl Director {
             refused: HashMap::new(),
             home_room_since: None,
             away_for_room: false,
+            born: now,
             objects: false,
             ever_live: false,
             request: None,
@@ -1129,6 +1147,12 @@ impl Director {
     fn place_opened(&mut self, now: Instant) {
         self.retry_at = None;
         self.changed_at = now;
+    }
+
+    /// rm/place3: the region asked again at `at` (a start-up retry).
+    fn place_opened_retry(&mut self, at: Instant) {
+        self.retry_at = Some(at);
+        self.deferred_ask = None;
     }
 
     /// Whether some leg was added for `key`.
@@ -2250,13 +2274,13 @@ impl Director {
         let index = self.entry_index(url);
         self.current = if home { self.home.clone() } else { vec![index] };
         self.away_since = if home { None } else { Some(now) };
-        self.next_home_probe = now + HOME_HOLD;
         // rm/place3: refused by its region's edges lately (not a region lost).
         self.away_for_room = !home
             && self
                 .refused
                 .values()
                 .any(|(at, _)| now.saturating_duration_since(*at) < REFUSED_FOR);
+        self.next_home_probe = now + self.home_hold();
         self.home_room_since = None;
         if home {
             self.stats.home_returns += 1;
@@ -2285,6 +2309,18 @@ impl Director {
         // Only skips of legs still held matter in another region.
         let held: Vec<String> = self.legs.iter().map(|leg| leg.node.clone()).collect();
         self.skip.retain(|node, _| held.contains(node));
+    }
+
+    /// rm/place3: how long away before the first probe of home: away for
+    /// want of room, [`HOME_ROOM_FOR`] (it goes back once two probes that
+    /// far apart find room: about 20 s); away for a region lost,
+    /// [`HOME_HOLD`].
+    fn home_hold(&self) -> Duration {
+        if self.away_for_room {
+            HOME_ROOM_FOR
+        } else {
+            HOME_HOLD
+        }
     }
 
     fn take_answer<S: SessionLegs>(
@@ -2394,6 +2430,34 @@ impl Director {
                     && !leg.leaving.as_ref().is_some_and(|(why, _)| quality_reason(why))
             });
         if usable.is_empty() && all_leaving && !self.failover.is_empty() {
+            // rm/place3: no edge of the region at a start-up moment (a
+            // session not yet live in its first `start_retry`, or refused
+            // only for `pending`): its region is asked again on the
+            // back-off, naming no edge as refused, instead of leaving it (int8 tier-b3: both London
+            // edges refused `heavy-bytes` 0.3 s in while the other viewer's
+            // start-up second leg stood; one had room 1.1 s later).
+            let refused_now: Vec<&String> = self
+                .refused
+                .values()
+                .filter(|(at, _)| now.saturating_duration_since(*at) < REFUSED_FOR)
+                .map(|(_, cause)| cause)
+                .collect();
+            // A session not yet live in its first `start_retry` (its edges
+            // refused it, or the entry judged them full or cold from their
+            // adverts), or one refused only for `pending`.
+            let startup = (!self.ever_live
+                && now.saturating_duration_since(self.born) < self.config.start_retry)
+                || (!refused_now.is_empty()
+                    && refused_now.iter().all(|cause| cause.as_str() == "pending"));
+            if startup && request.kind != RequestKind::HomeProbe {
+                self.answered = Some((request, now + ANSWERED_KEPT));
+                self.refused.clear();
+                self.stats.start_retries += 1;
+                let wait = self.busy_wait().max(BUSY_BACKOFF_FIRST);
+                self.retry_at = Some(now + wait);
+                self.place_opened_retry(now + wait);
+                return;
+            }
             let url = self.failover[0].clone();
             self.answered = Some((request, now + ANSWERED_KEPT));
             self.go_to_region(&url, false, REGION_LOST, now);
@@ -2776,7 +2840,13 @@ impl Director {
         let nonce = self.next_nonce();
         self.refused
             .retain(|_, (at, _)| now.saturating_duration_since(*at) < REFUSED_FOR);
-        let mut refused: Vec<String> = self.refused.keys().cloned().collect();
+        // A probe of home names none: the refusals were in the region it
+        // left for want of room, and the probe asks whether it has room now.
+        let mut refused: Vec<String> = if kind == RequestKind::HomeProbe {
+            Vec::new()
+        } else {
+            self.refused.keys().cloned().collect()
+        };
         refused.sort();
         let datagram = Control::Assign {
             stream_id: self.config.stream_id,
@@ -3349,9 +3419,10 @@ impl Director {
         if missing == 0 && !spare && place_of.is_none() {
             self.deferred_ask = None;
             // Away from home: is the home region back?
+            let hold = self.home_hold();
             if self
                 .away_since
-                .is_some_and(|since| now >= since + HOME_HOLD)
+                .is_some_and(|since| now >= since + hold)
                 && now >= self.next_home_probe
             {
                 self.next_home_probe = now + HOME_PROBE_EVERY;
@@ -3465,7 +3536,7 @@ impl Director {
         if self.missing() == 0 && !self.spare_wanted() && self.unplaced().is_none() {
             return self
                 .away_since
-                .map(|since| self.next_home_probe.max(since + HOME_HOLD));
+                .map(|since| self.next_home_probe.max(since + self.home_hold()));
         }
         match (self.retry_at, self.deferred_ask) {
             (Some(retry), Some(deferred)) => Some(retry.max(deferred)),
@@ -6165,9 +6236,11 @@ mod tests {
     /// again at once naming the edge that refused it (`x=`), and again
     /// naming both edges of its region once the second refuses; it goes to
     /// the failover region only when its entry then names no edge of its
-    /// own, and counts the refusals by cause. Away for want of room, it
-    /// comes home only after two probes 10 s apart both name a home cache,
-    /// make before break.
+    /// own, and counts the refusals by cause (past its start-up retry:
+    /// here none). Away for want of room, it probes home from 10 s (it was
+    /// 30 s: int8 tier-b3 came home 42.6 s in) and comes home only after two
+    /// probes 10 s apart both name a home cache, make before break; a probe
+    /// names no edge as refused.
     #[test]
     fn a_refused_viewer_tries_its_region_first_and_comes_home_after_room_for_10_s() {
         let failover_addr = entry_addr("https://10.0.9.1:19444");
@@ -6176,6 +6249,7 @@ mod tests {
             other => panic!("not an ASSIGN: {other:?}"),
         };
         let mut w = World::new("refused-home", 1, false);
+        w.d.config.start_retry = Duration::ZERO;
         w.poll();
         let (to, nonce, request) = w.requests().pop().unwrap();
         assert!(refused_of(&request).is_empty());
@@ -6223,21 +6297,93 @@ mod tests {
         let n1 = w.key("n1");
         // The first probe that names a home cache does not move it.
         let left = (w.d.away_since().unwrap() - w.t0).as_millis() as u64;
-        w.run_to(left + 30_000);
+        w.run_to(left + 9_999);
+        assert!(w.requests().is_empty());
+        w.run_to(left + 10_000);
         let (to, nonce, request) = w.requests().pop().expect("the home region is probed");
         assert_eq!(to, w.first_entry());
-        assert!(refused_of(&request).is_empty(), "refusals are kept 30 s");
+        assert!(refused_of(&request).is_empty(), "a probe names no refusal");
         w.answer(to, nonce, vec![cache(1)], 1, false, None);
         assert_eq!(w.held(), ["n1"]);
         assert!(!w.leaving("n1"));
         // Room again 10 s later: home, make before break.
-        w.run_to(left + 39_999);
+        w.run_to(left + 19_999);
         assert!(w.requests().is_empty());
-        w.run_to(left + 40_000);
+        w.run_to(left + 20_000);
         let (to, nonce, _) = w.requests().pop().expect("probed again 10 s on");
         w.answer(to, nonce, vec![cache(1)], 1, false, None);
         assert!(w.leaving("n1") && !w.s.legs[&n1].released, "make before break");
         assert_eq!(w.d.stats.home_returns, 1);
+    }
+
+    /// rm/place3 (int8 tier-b3, relay-kill): a London viewer 0.3 s into its
+    /// session was refused `heavy-bytes` by both London edges (each still
+    /// carried the other viewer's start-up second leg) and the entry named
+    /// no London edge: on f536573 it left for New York at once and came home
+    /// at 42.6 s, though lon-edge-2 had room 1.1 s later. Not yet live in its
+    /// first 5 s it asks its region again on the back-off, naming no edge
+    /// as refused, and is placed at home; past its first 5 s (or once live)
+    /// the same answer sends it abroad as before.
+    #[test]
+    fn a_viewer_its_region_refuses_at_start_asks_its_region_again_before_leaving() {
+        let failover_addr = entry_addr("https://10.0.9.1:19444");
+        let refused_of = |control: &Control| match control {
+            Control::Assign { refused, .. } => refused.clone(),
+            other => panic!("not an ASSIGN: {other:?}"),
+        };
+        let next_request = |w: &mut World| {
+            let mut at = w.ms();
+            loop {
+                let mut asked = w.requests();
+                if let Some(request) = asked.pop() {
+                    return request;
+                }
+                assert!(at < 20_000, "never asked again");
+                at += 50;
+                w.run_to(at);
+            }
+        };
+        let mut w = World::new("tier-b3", 1, false);
+        w.poll();
+        let (to, nonce, _) = w.requests().pop().unwrap();
+        w.answer(to, nonce, vec![cache(1), cache(2), failover_entry()], 1, false, None);
+        let e1 = w.key("e1");
+        w.event(LegEvent::Refused {
+            leg: e1,
+            reason: "edge-busy".into(),
+            cause: Some("heavy-bytes".into()),
+        });
+        let (to, nonce, _) = next_request(&mut w);
+        w.answer(to, nonce, vec![cache(2), failover_entry()], 1, false, None);
+        let e2 = w.key("e2");
+        w.event(LegEvent::Refused {
+            leg: e2,
+            reason: "edge-busy".into(),
+            cause: Some("heavy-bytes".into()),
+        });
+        let (to, nonce, request) = next_request(&mut w);
+        assert_eq!(refused_of(&request), ["e1", "e2"]);
+        assert!(w.ms() < 1_000, "{}", w.ms());
+        // Every edge of the region refused it: the entry names none.
+        w.answer(to, nonce, vec![failover_entry()], 1, false, None);
+        assert_eq!(w.d.stats.failovers, 0, "not abroad in its first 5 s");
+        assert_eq!(w.d.stats.start_retries, 1);
+        let (to, nonce, request) = next_request(&mut w);
+        assert_ne!(to, failover_addr, "its own region again");
+        assert!(refused_of(&request).is_empty(), "naming no edge as refused");
+        // The other viewer's start-up leg is gone: e2 has room.
+        w.answer(to, nonce, vec![cache(2), failover_entry()], 1, false, None);
+        w.live("e2");
+        assert_eq!(w.held(), ["e2"]);
+        assert_eq!(w.d.stats.failovers, 0);
+        // Past its first 5 s, a session that never went live leaves as before.
+        let mut w = World::new("tier-b3-late", 1, false);
+        w.d.born = w.t0.checked_sub(Duration::from_secs(5)).unwrap();
+        w.poll();
+        let (to, nonce, _) = w.requests().pop().unwrap();
+        w.answer(to, nonce, vec![failover_entry()], 1, false, None);
+        assert_eq!(w.d.stats.failovers, 1, "past its first 5 s");
+        assert_eq!(w.d.stats.start_retries, 0);
     }
 
     /// The lead's decision on a one-leg listener whose edge drains while
