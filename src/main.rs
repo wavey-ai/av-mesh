@@ -2564,6 +2564,21 @@ struct Args {
     )]
     client_udp_assign_confirms_per_source: u32,
 
+    /// rm/smooth: a large part (over 32 datagrams, by size only) that a
+    /// client is behind on (a new or moved subscriber's backlog, a NACKed
+    /// part) leaves towards it at no more than this many thousandths of the
+    /// stream's rate in all, spread over 1 ms slices by the stream's sender
+    /// task (no qdisc needed); a client the fast lane feeds live gets its
+    /// backlog at the rest of it. 3,000: a second of backlog clears in half
+    /// a second at 2 x the stream's rate, nothing lost to a 25 MB burst. 0:
+    /// at once, as before.
+    #[arg(
+        long,
+        env = "NEEDLETAIL_CLIENT_UDP_CATCHUP_RATE_PERMILLE",
+        default_value_t = edge_udp::DEFAULT_CATCHUP_RATE_PERMILLE
+    )]
+    client_udp_catchup_rate_permille: u32,
+
     /// Wave 9 (cold start): a forwarder's audio thread sends a lease child
     /// that is new to a stream (an edge taking a new copy) the stream's last
     /// whole one-symbol part, which carries the descriptor of the compact
@@ -3901,6 +3916,17 @@ fn report_egress_qdisc(
     }
 }
 
+/// rm/smooth: the edge's paced catch-up counters for /api/node.
+fn catchup_json(stats: &edge_udp::EdgeUdpStats) -> serde_json::Value {
+    serde_json::json!({
+        "parts": stats.catchup_parts.load(Ordering::Relaxed),
+        "bytes": stats.catchup_bytes.load(Ordering::Relaxed),
+        "nack_parts": stats.catchup_nack_parts.load(Ordering::Relaxed),
+        "clear_last_ms": stats.catchup_clear_last_ms.load(Ordering::Relaxed),
+        "clear_max_ms": stats.catchup_clear_max_ms.load(Ordering::Relaxed),
+    })
+}
+
 async fn bind_buffered_udp_ingress(
     bind: SocketAddr,
     requested_bytes: usize,
@@ -5124,6 +5150,7 @@ async fn main() -> Result<()> {
                 assign: args.client_udp_assign,
                 assign_confirms_per_source: args.client_udp_assign_confirms_per_source,
                 admission_hold: Duration::ZERO,
+                catchup_rate_permille: args.client_udp_catchup_rate_permille,
             },
             Arc::clone(&router.edge_udp_stats),
             edge_cut_through.clone(),
@@ -25856,6 +25883,10 @@ impl AppRouter {
         });
         // Phase AM item 8: the live gauges beside the counters.
         let mut body = body;
+        // rm/smooth: the paced catch-up's counters.
+        if let Some(client_udp) = body.get_mut("client_udp").filter(|value| value.is_object()) {
+            client_udp["catchup"] = catchup_json(&self.edge_udp_stats);
+        }
         // B 2.2: the legs granted (the first caches of `assigned`) and the
         // spare after them.
         body["paths"] = assignment
