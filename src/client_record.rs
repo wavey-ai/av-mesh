@@ -305,9 +305,40 @@ pub struct PartAccount {
     pub older_missing: bool,
 }
 
+/// One source session's parts in the report (`sessions`): a new session
+/// numbers its parts again, from 0 (cmpd9: a viewer held across the video
+/// sender's restarts).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SessionParts {
+    pub first_part: Option<u64>,
+    pub last_part: Option<u64>,
+    pub expected_parts: u64,
+    pub received_parts: u64,
+    pub missing_parts: u64,
+}
+
+/// Sessions named one by one in the report, at most (the run's counts take
+/// every session).
+pub const SESSIONS_KEPT: usize = 64;
+
+/// The sessions of a run before the one in the ledger's window, settled.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PastSessions {
+    first: Option<u64>,
+    last: Option<u64>,
+    expected: u64,
+    missing: u64,
+    examples: Vec<u64>,
+    jumps: Vec<[u64; 2]>,
+    jump_parts: u64,
+    kept: Vec<SessionParts>,
+}
+
 /// The parts of a run: received, gaps, and from them the missing parts and
 /// jumps, in a fixed window of [`LEDGER_WINDOW`] parts behind the newest
-/// (32 KiB whatever the run's length).
+/// (32 KiB whatever the run's length), one source session at a time: a new
+/// session numbers its parts again, so its parts are neither duplicates of
+/// the session before nor fill its holes ([`Self::receive_in`]).
 #[derive(Debug, Clone)]
 pub struct PartLedger {
     /// A run of missing parts longer than this is a jump.
@@ -321,6 +352,11 @@ pub struct PartLedger {
     received: u64,
     gaps: u64,
     beyond_window: u64,
+    /// The session the window holds (the receiver's flow), the parts
+    /// received before it, and the sessions before it.
+    session: Option<u64>,
+    received_before: u64,
+    past: PastSessions,
 }
 
 fn slot(part: u64) -> (usize, u64) {
@@ -341,7 +377,110 @@ impl PartLedger {
             received: 0,
             gaps: 0,
             beyond_window: 0,
+            session: None,
+            received_before: 0,
+            past: PastSessions::default(),
         }
+    }
+
+    /// Part `part` of session `session` (the receiver's flow, which a new
+    /// source session moves on) came: see [`Self::receive`].
+    pub fn receive_in(&mut self, session: u64, part: u64) -> Mark {
+        self.enter(session);
+        self.receive(part)
+    }
+
+    /// A gap of `part` of session `session`: see [`Self::gap`].
+    pub fn gap_in(&mut self, session: u64, part: u64) {
+        self.enter(session);
+        self.gap(part);
+    }
+
+    fn enter(&mut self, session: u64) {
+        match self.session {
+            Some(current) if current != session => self.new_session(),
+            _ => {}
+        }
+        self.session = Some(session);
+    }
+
+    /// A new source session: the window's parts are settled into the run's
+    /// account and the window starts again (its part numbers count again).
+    /// A gap of the old session stays a gap.
+    pub fn new_session(&mut self) {
+        let account = self.account();
+        let past = &mut self.past;
+        if let Some((first, last)) = account.span {
+            past.first.get_or_insert(first);
+            past.last = Some(last);
+        }
+        past.expected += account.expected;
+        past.missing += account.missing;
+        let want = MISSING_EXAMPLES - past.examples.len();
+        past.examples
+            .extend(account.missing_examples.iter().copied().take(want));
+        let room = JUMPS_KEPT - past.jumps.len();
+        past.jumps.extend(account.jumps.iter().copied().take(room));
+        past.jump_parts += account.jump_parts;
+        if past.kept.len() < SESSIONS_KEPT {
+            past.kept.push(SessionParts {
+                first_part: account.span.map(|(first, _)| first),
+                last_part: account.span.map(|(_, last)| last),
+                expected_parts: account.expected,
+                received_parts: self.received - self.received_before,
+                missing_parts: account.missing,
+            });
+        }
+        self.received_before = self.received;
+        self.base = None;
+        self.got.fill(0);
+        self.gap.fill(0);
+        self.newest = None;
+        self.settled = Settled::default();
+    }
+
+    /// The account of the whole run: every session's (see
+    /// [`Self::account`] for the window's session alone, whose missing
+    /// parts may still come). The span is from the first session's first
+    /// part to the last session's last.
+    pub fn run_account(&self) -> PartAccount {
+        let current = self.account();
+        let past = &self.past;
+        let first = past.first.or(current.span.map(|(first, _)| first));
+        let last = current.span.map(|(_, last)| last).or(past.last);
+        let mut missing_examples = past.examples.clone();
+        let want = MISSING_EXAMPLES - missing_examples.len();
+        missing_examples.extend(current.missing_examples.iter().copied().take(want));
+        let mut jumps = past.jumps.clone();
+        let room = JUMPS_KEPT - jumps.len();
+        jumps.extend(current.jumps.iter().copied().take(room));
+        PartAccount {
+            span: first.zip(last),
+            expected: past.expected + current.expected,
+            missing: past.missing + current.missing,
+            missing_examples,
+            jumps,
+            jump_parts: past.jump_parts + current.jump_parts,
+            window_missing: current.window_missing,
+            older_missing: current.older_missing || past.missing > 0,
+        }
+    }
+
+    /// Each session's parts, the first [`SESSIONS_KEPT`] (the window's
+    /// session last).
+    pub fn sessions(&self) -> Vec<SessionParts> {
+        let mut sessions = self.past.kept.clone();
+        if sessions.len() < SESSIONS_KEPT {
+            let current = self.account();
+            sessions.push(SessionParts {
+                first_part: current.span.map(|(first, _)| first),
+                last_part: current.span.map(|(_, last)| last),
+                expected_parts: current.expected,
+                received_parts: self.received - self.received_before,
+                missing_parts: current.missing,
+            });
+        }
+        sessions
     }
 
     /// Parts received (each once).
@@ -523,6 +662,8 @@ pub struct OutputStats {
     /// The most bytes and parts held for order at once.
     pub held_peak_bytes: u64,
     pub held_peak_parts: u64,
+    /// Source sessions written (each in part order, one after the other).
+    pub sessions: u64,
 }
 
 struct Held {
@@ -545,6 +686,8 @@ pub struct OrderedOutput<A: Write, P: Write> {
     /// Parts below this have been written or passed over.
     next: Option<u64>,
     newest: Option<u64>,
+    /// The source session of the parts held (see [`Self::push_in`]).
+    session: Option<u64>,
     pub stats: OutputStats,
 }
 
@@ -558,6 +701,7 @@ impl<A: Write, P: Write> OrderedOutput<A, P> {
             held_bytes: 0,
             next: None,
             newest: None,
+            session: None,
             stats: OutputStats::default(),
         }
     }
@@ -570,7 +714,35 @@ impl<A: Write, P: Write> OrderedOutput<A, P> {
         self.held.len()
     }
 
-    /// Part `part` came at `at`: its arrivals line and its bytes.
+    /// Part `part` of source session `session` (the receiver's flow) came
+    /// at `at`. A new session numbers its parts again: what the session
+    /// before holds is written first, in order, and the new session's
+    /// parts follow it in their own order (cmpd9: the parts of a viewer's
+    /// later sessions were all "late" and in neither file).
+    pub fn push_in(
+        &mut self,
+        session: u64,
+        part: u64,
+        line: Option<String>,
+        payload: Option<Bytes>,
+        at: Instant,
+    ) -> io::Result<()> {
+        if self.session != Some(session) {
+            if self.session.is_some() {
+                while let Some((held_part, held)) = self.held.pop_first() {
+                    self.write(held_part, held)?;
+                }
+                self.next = None;
+                self.newest = None;
+            }
+            self.session = Some(session);
+            self.stats.sessions += 1;
+        }
+        self.push(part, line, payload, at)
+    }
+
+    /// Part `part` of the current session came at `at`: its arrivals line
+    /// and its bytes.
     pub fn push(
         &mut self,
         part: u64,
@@ -625,6 +797,11 @@ impl<A: Write, P: Write> OrderedOutput<A, P> {
         Ok(())
     }
 
+    /// The files, after [`Self::finish`].
+    pub fn into_files(self) -> (Option<A>, Option<P>) {
+        (self.arrivals, self.parts)
+    }
+
     /// Write what is held, in order, and flush: the end of the run.
     pub fn finish(&mut self) -> io::Result<OutputStats> {
         while let Some((part, held)) = self.held.pop_first() {
@@ -653,6 +830,7 @@ pub struct WriterReport {
 }
 
 struct Entry {
+    session: u64,
     part: u64,
     line: Option<String>,
     payload: Option<Bytes>,
@@ -674,6 +852,8 @@ pub struct PartsWriter {
     queue_bytes: usize,
     queue_full: u64,
     queued_peak: usize,
+    /// The session of the last part handed over.
+    session: u64,
     thread: Option<JoinHandle<io::Result<OutputStats>>>,
 }
 
@@ -703,7 +883,13 @@ impl PartsWriter {
                             if failed.is_some() {
                                 continue;
                             }
-                            output.push(entry.part, entry.line, entry.payload, entry.at)
+                            output.push_in(
+                                entry.session,
+                                entry.part,
+                                entry.line,
+                                entry.payload,
+                                entry.at,
+                            )
                         }
                         Err(RecvTimeoutError::Timeout) if failed.is_none() => {
                             output.release(Instant::now())
@@ -726,6 +912,7 @@ impl PartsWriter {
             queue_bytes,
             queue_full: 0,
             queued_peak: 0,
+            session: 0,
             thread: Some(thread),
         })
     }
@@ -733,7 +920,21 @@ impl PartsWriter {
     /// Hand part `part` to the writer: false if the queue was full (it is
     /// counted, and the part is in neither file).
     pub fn send(&mut self, part: u64, line: Option<String>, payload: Option<Bytes>) -> bool {
+        self.send_in(self.session, part, line, payload)
+    }
+
+    /// Hand part `part` of source session `session` (the receiver's flow)
+    /// to the writer (see [`OrderedOutput::push_in`]).
+    pub fn send_in(
+        &mut self,
+        session: u64,
+        part: u64,
+        line: Option<String>,
+        payload: Option<Bytes>,
+    ) -> bool {
+        self.session = session;
         let entry = Entry {
+            session,
             part,
             line,
             payload,
@@ -800,6 +1001,51 @@ impl Drop for PartsWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// cmpd9: three sessions of a held viewer, the first joined at part 991,
+    /// the others numbered from 0. Each session is counted on its own: no
+    /// part of a later session is a duplicate, a hole of one is not filled
+    /// by the next session's part of the same number, and the files hold
+    /// the sessions one after the other.
+    #[test]
+    fn a_new_session_s_parts_are_its_own() {
+        let mut ledger = PartLedger::new(3_072);
+        let mut output = OrderedOutput::new(Some(Vec::new()), None::<Vec<u8>>, ORDER_LIMITS);
+        let start = Instant::now();
+        let sessions: [(u64, Vec<u64>); 3] = [
+            (1, (991..1_001).collect()),
+            (2, (0..10).filter(|part| *part != 3).collect()),
+            (3, (0..10).collect()),
+        ];
+        for (flow, parts) in &sessions {
+            for part in parts {
+                assert_eq!(ledger.receive_in(*flow, *part), Mark::New, "{flow} {part}");
+                output
+                    .push_in(*flow, *part, Some(format!("{flow}:{part}\n")), None, start)
+                    .unwrap();
+            }
+        }
+        assert_eq!(ledger.receive_in(3, 4), Mark::Duplicate);
+        assert_eq!(ledger.received(), 29);
+        let run = ledger.run_account();
+        assert_eq!(run.span, Some((991, 9)));
+        assert_eq!((run.expected, run.missing), (30, 1));
+        assert_eq!(run.missing_examples, vec![3]);
+        let by_session: Vec<(Option<u64>, u64, u64)> = ledger
+            .sessions()
+            .iter()
+            .map(|s| (s.first_part, s.received_parts, s.missing_parts))
+            .collect();
+        assert_eq!(by_session, vec![(Some(991), 10, 0), (Some(0), 9, 1), (Some(0), 10, 0)]);
+        let stats = output.finish().unwrap();
+        assert_eq!((stats.written, stats.late, stats.sessions), (29, 0, 3));
+        let file = String::from_utf8(output.into_files().0.unwrap()).unwrap();
+        let wanted: String = sessions
+            .iter()
+            .flat_map(|(flow, parts)| parts.iter().map(move |part| format!("{flow}:{part}\n")))
+            .collect();
+        assert_eq!(file, wanted);
+    }
 
     /// The old code: every value kept, sorted, indexed.
     fn sorted_quantile(values: &[f64], p: f64) -> f64 {
