@@ -74,9 +74,14 @@ const MIN_DATAGRAMS_FOR_COST: u64 = 20_000;
 /// (judged by the measured room alone), and at most this many are kept.
 const REASK_MEMORY: Duration = Duration::from_secs(10);
 const REASK_KEYS: usize = 8_192;
-/// Legs are priced at the highest cost a datagram of this many of the
-/// latest measurements (a cost read low once does not open the edge).
-const COST_LOOKS: usize = 4;
+/// Legs are priced at the highest cost a datagram measured in this long
+/// (rm/cpuadmit3: a datagram costs more as the edge fills: the lab's
+/// lon-edge-1 measured 12.9 us at 550 permille and 22-25 us at full, and a
+/// step priced at the first went to 1,418).
+const COST_MEMORY: Duration = Duration::from_secs(30);
+/// A window's small legs take at most half the measured room to this
+/// (thousandths of full); past it, one leg a window when none is pending.
+const BURST_TARGET_PERMILLE: u32 = 900;
 
 /// The `--cpu-admit-*` settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,6 +397,11 @@ pub(crate) struct CpuAdmitStats {
     /// Rounds over full, and legs asked to leave (`MOVE shed`).
     pub(crate) shed_rounds: AtomicU64,
     pub(crate) shed_hints: AtomicU64,
+    /// rm/cpuadmit3: lone movers taken over full for which a two-leg
+    /// listener's leg was asked to leave in the same round, and those for
+    /// which none was found.
+    pub(crate) mover_sheds: AtomicU64,
+    pub(crate) mover_unshed: AtomicU64,
     /// Times the edge went over full with nothing to shed (no listener with
     /// a second leg here, none shed lately): add an edge.
     pub(crate) nothing_to_shed_episodes: AtomicU64,
@@ -426,7 +436,7 @@ struct State {
     /// The highest of the latest measured costs a datagram (`None`: none
     /// measured yet: the edge is cold).
     last_cost: Option<u64>,
-    costs: VecDeque<u64>,
+    costs: VecDeque<(Instant, u64)>,
     /// The last shed round that had a quota, and the last that asked a
     /// leg to leave.
     round_at: Option<Instant>,
@@ -555,11 +565,15 @@ impl CpuAdmit {
         if let Some((verdict, measured)) = verdict {
             // Only a measured cost (never the floor) ends the cold cap.
             if let Some(measured) = measured {
-                state.costs.push_back(measured);
-                while state.costs.len() > COST_LOOKS {
+                state.costs.push_back((now, measured));
+                while state
+                    .costs
+                    .front()
+                    .is_some_and(|(at, _)| now.saturating_duration_since(*at) >= COST_MEMORY)
+                {
                     state.costs.pop_front();
                 }
-                state.last_cost = state.costs.iter().copied().max();
+                state.last_cost = state.costs.iter().map(|(_, cost)| *cost).max();
             }
             if verdict.permille >= 1_000 {
                 state.over_since.get_or_insert(now);
@@ -660,7 +674,7 @@ impl CpuAdmit {
         let measured = (datagrams >= MIN_DATAGRAMS_FOR_COST).then(|| send_ns / datagrams.max(1));
         let datagram_ns = measured
             .into_iter()
-            .chain(state.costs.iter().copied())
+            .chain(state.costs.iter().map(|(_, cost)| *cost))
             .max()
             .unwrap_or(0)
             .max(self.config.datagram_ns);
@@ -825,11 +839,21 @@ impl CpuAdmit {
             state.verdict.permille.saturating_add(pending)
         };
         let cap = self.config.pending_max_permille;
+        // rm/cpuadmit3: the small legs admitted since the samples take at
+        // most half the measured room to [`BURST_TARGET_PERMILLE`] (one leg
+        // always when none is pending, to full): a step of joins cannot
+        // pass full by the edge's own estimate, and an estimate that is low
+        // (a datagram costs more as the edge fills: the lab's 12.9 -> 25
+        // us; in process a leg near full costs 40 % more than its price) is
+        // met by halves, each measured before the next.
+        let half_room = BURST_TARGET_PERMILLE.saturating_sub(state.verdict.permille) / 2;
+        let burst = small_pending > 0 && small_pending.saturating_add(charge) > half_room;
+        let cold = state.last_cost.is_none()
+            && charge < cap
+            && small_pending.saturating_add(charge) > cap;
         if self.enforcing()
             && !reasker
-            && state.last_cost.is_none()
-            && charge < cap
-            && small_pending.saturating_add(charge) > cap
+            && (cold || burst)
             && load.saturating_add(charge) <= 1_000
         {
             self.stats.refused_pending.fetch_add(1, Ordering::Relaxed);
@@ -858,16 +882,37 @@ impl CpuAdmit {
 
     /// A leg that is taken whatever the load (a lone mover): charged, so
     /// the next admissions see it.
-    pub(crate) fn charge_leg(&self, datagrams_per_s: f64) -> u32 {
+    /// Returns its charge and whether the term with it is over full (the
+    /// edge then sheds a two-leg listener's leg for it, rm/cpuadmit3).
+    pub(crate) fn charge_leg(&self, datagrams_per_s: f64) -> (u32, bool) {
+        let now = Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let charge = state.verdict.leg_permille(datagrams_per_s).max(leg_permille(
             self.config.datagram_ns,
             self.floor_capacity_ns(),
             datagrams_per_s,
         ));
-        state.charges.push_back((Instant::now(), charge, true));
+        let over = self.enforcing()
+            && state
+                .verdict
+                .permille
+                .saturating_add(self.pending_permille(&state, now))
+                .saturating_add(charge)
+                > 1_000;
+        state.charges.push_back((now, charge, true));
         self.stats.admitted.fetch_add(1, Ordering::Relaxed);
-        charge
+        (charge, over)
+    }
+
+    /// A lone mover taken over full: a two-leg listener's leg asked to
+    /// leave for it (`shed`), or none found.
+    pub(crate) fn mover_shed(&self, shed: bool) {
+        let counter = if shed {
+            &self.stats.mover_sheds
+        } else {
+            &self.stats.mover_unshed
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// What one leg of `datagrams_per_s` is charged now, thousandths.
@@ -1022,6 +1067,8 @@ impl CpuAdmit {
             "shed_rounds": load(&self.stats.shed_rounds),
             "shed_hints": load(&self.stats.shed_hints),
             "nothing_to_shed": self.nothing_to_shed(),
+            "mover_sheds": load(&self.stats.mover_sheds),
+            "mover_unshed": load(&self.stats.mover_unshed),
             "nothing_to_shed_episodes": load(&self.stats.nothing_to_shed_episodes),
             "spilled": load(&self.stats.spilled),
             "samples": load(&self.stats.samples),
@@ -1191,10 +1238,22 @@ mod tests {
             admitted += 1;
             assert!(admitted < 1_000);
         }
-        // 100 permille of room at 4 a leg.
-        assert_eq!(admitted, 25);
-        assert!(admit.load_permille() <= 1_000);
-        assert_eq!(admit.stats.refused_cpus.load(Ordering::Relaxed), 1);
+        // 100 permille of room at 4 a leg; past the burst target of 900 a
+        // window takes one leg at a time (rm/cpuadmit3).
+        assert_eq!(admitted, 1);
+        assert!(admit.load_permille() <= 950);
+        assert_eq!(admit.stats.refused_pending.load(Ordering::Relaxed), 1);
+        // A lone mover over full is taken, and says it is over.
+        admit.force_verdict(verdict(998, "cpus"), None);
+        assert!(admit.charge_leg(1_000.0).1, "over full with it");
+        admit.force_verdict(verdict(990, "cpus"), None);
+        let mut state = admit.state.lock().unwrap();
+        state.charges.clear();
+        drop(state);
+        assert!(!admit.charge_leg(1_000.0).1, "fits");
+        admit.state.lock().unwrap().charges.clear();
+        admit.force_verdict(verdict(999, "cpus"), None);
+        assert_eq!(admit.admit_leg(1_000.0, None), Err(CpuRefusal::Cpus));
         // A thread's term refuses as itself.
         admit.force_verdict(verdict(1_000, "nt-fanout-audio0"), None);
         assert_eq!(admit.admit_leg(1_000.0, None), Err(CpuRefusal::Thread));

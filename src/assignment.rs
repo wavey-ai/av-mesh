@@ -497,11 +497,22 @@ pub fn assign(
         (Some(free), Some(needed)) => free >= needed,
         _ => true,
     };
-    let admits = |cache: &CacheCandidate| {
+    let admits_base = |cache: &CacheCandidate| {
         healthy(cache)
             && !cache.overloaded
             && cache.load_permille < FULL_LOAD_PERMILLE
             && has_room(cache)
+    };
+    // rm/cpuadmit3: a mover (a listener whose leg left, which an edge
+    // never refuses) is not sent to a cache full with what this entry sent
+    // it since its advertisement while another cache has room.
+    let room_elsewhere = request.moving
+        && regional
+            .iter()
+            .any(|cache| admits_base(cache) && cache.effective_load_permille() < FULL_LOAD_PERMILLE);
+    let admits = |cache: &CacheCandidate| {
+        admits_base(cache)
+            && !(room_elsewhere && cache.effective_load_permille() >= FULL_LOAD_PERMILLE)
     };
 
     // Place240: a heavy session goes by what it costs each cache.
@@ -3342,5 +3353,30 @@ mod tests {
         }
         assert_eq!(old_counts, new_counts);
         assert!(old_counts.iter().all(|count| *count > 0), "{old_counts:?}");
+    }
+
+    /// rm/cpuadmit3: a mover is not sent to a cache that this entry's own
+    /// charges since its advertisement have filled while another has room;
+    /// a new listener's ranking is as before.
+    #[test]
+    fn a_mover_goes_to_a_cache_with_room_not_to_one_the_entry_filled() {
+        let mut caches = vec![cache("full", 950, Some(10)), cache("room", 500, Some(10))];
+        caches[0].pending_permille = 80;
+        let request = |moving: bool, session: &'static str| AssignmentRequest {
+            region: "london",
+            session: Some(session),
+            moving,
+            ..AssignmentRequest::default()
+        };
+        for index in 0..20 {
+            let session: &'static str = Box::leak(format!("mover-{index}").into_boxed_str());
+            let answer = assign(request(true, session), AssignmentPolicy::default(), &caches).unwrap();
+            assert_eq!(answer.caches[0].node_id, "room", "{answer:?}");
+        }
+        // With no other room the mover still gets an answer (it must not
+        // be dropped).
+        caches[1].load_permille = 1_000;
+        let answer = assign(request(true, "mover-x"), AssignmentPolicy::default(), &caches).unwrap();
+        assert_eq!(answer.caches[0].node_id, "full");
     }
 }
