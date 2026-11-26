@@ -7508,6 +7508,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_paced_backlog_reaches_its_client_at_the_catch_up_rate() {
         use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
         let mut config = EdgeUdpConfig::with_defaults(1_200, 16);
         config.catchup_rate_permille = DEFAULT_CATCHUP_RATE_PERMILLE;
         let stats = EdgeUdpStats::default();

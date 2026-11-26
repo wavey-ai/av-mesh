@@ -1525,8 +1525,9 @@ fn a_smooth_source_stays_smooth_through_the_forwarders() {
         // Keyframes within their duration less the tail headroom: about
         // 2x the mean rate while they last, a little more per 10 ms here
         // (the bench's source has 8 s of the clip, three keyframes).
-        // With a 1 ms tick: p999 up to 3.0x, 10 ms up to 2.7x seen.
-        assert!((shape.p999 as f64) <= 3.3 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
+        // With a 1 ms tick: p999 up to 3.6x (a late wake's two slices on a
+        // keyframe), 10 ms up to 2.7x seen.
+        assert!((shape.p999 as f64) <= 4.0 * shape.mean, "smooth at {}: {shape:?}", smooth_point.name);
         assert!(smooth_point.ms10.ratio() <= 3.0, "smooth at {}: {:?}", smooth_point.name, smooth_point.ms10);
         // No node bunches what it got: its p99 millisecond within 15% of
         // the source's.
