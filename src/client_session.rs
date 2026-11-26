@@ -50,6 +50,38 @@ use std::time::{Duration, Instant};
 
 /// How often the session measures the loss of its path.
 pub const LOSS_CHECK: Duration = Duration::from_millis(150);
+
+/// How far below its current plan a leg's loss estimate must be, as a
+/// share, before its repair comes down (teeperf2): a plan rises at once and
+/// falls only past this band, so a loss near a step does not flap.
+pub const REPAIR_FALL_BAND: f64 = 1.25;
+
+/// A loss estimate below this is taken as none by the repair plan.
+pub const LOSS_FLOOR: f64 = 0.001;
+
+/// The repair a leg asks for, from its loss estimate: up at once to the
+/// plan of the estimate; down only to the plan of the estimate taken
+/// [`REPAIR_FALL_BAND`] times larger, when that is lower than the current.
+/// The estimate itself falls by a fifth of the way a check (`check_loss`),
+/// so after a loss episode the request reaches the floor within a few
+/// seconds.
+pub fn repair_with_hysteresis(current: RepairPolicy, estimate: f64, base: RepairPolicy) -> RepairPolicy {
+    // An estimate below a tenth of a percent is none: a falling estimate
+    // never reaches zero, and the first step plans for 0.5 %.
+    let planned = |estimate: f64| {
+        RepairPolicy::for_loss(if estimate < LOSS_FLOOR { 0.0 } else { estimate }, base)
+    };
+    let wanted = planned(estimate);
+    if wanted.loss_ppm >= current.loss_ppm {
+        return wanted;
+    }
+    let held = planned(estimate * REPAIR_FALL_BAND);
+    if held.loss_ppm < current.loss_ppm {
+        held
+    } else {
+        current
+    }
+}
 /// How often a request that the edge has not answered is repeated (at
 /// most, with [`SessionConfig::first_retry`]).
 pub const UNANSWERED_REFRESH: Duration = Duration::from_millis(300);
@@ -1540,7 +1572,8 @@ impl UdpSession {
                 });
             }
             if !self.config.fixed_repair {
-                let wanted = RepairPolicy::for_loss(
+                let wanted = repair_with_hysteresis(
+                    leg.repair,
                     leg.loss_estimate.unwrap_or(UNMEASURED_LOSS),
                     leg.base_repair,
                 );
@@ -5383,5 +5416,58 @@ mod tests {
         );
         assert_eq!(only(&session).state, State::Live);
         assert_eq!(session.distress_hints, 1);
+    }
+}
+
+#[cfg(test)]
+mod repair_hysteresis_tests {
+    use super::*;
+
+    /// teeperf2: after a loss episode the request comes back to the floor
+    /// within a few seconds (the estimate falls a fifth a 150 ms check),
+    /// rises at once with loss, and does not flap on a loss near a step.
+    #[test]
+    fn the_repair_request_falls_to_its_floor_after_a_loss_episode() {
+        let base = RepairPolicy::default();
+        let mut repair = base;
+        let mut estimate: Option<f64> = None;
+        let mut check = |loss: f64, repair: &mut RepairPolicy, estimate: &mut Option<f64>| {
+            *estimate = Some(match *estimate {
+                Some(previous) if loss < previous => previous * 0.8 + loss * 0.2,
+                _ => loss,
+            });
+            *repair = repair_with_hysteresis(*repair, estimate.unwrap(), base);
+        };
+        // A loss episode of 8 % (cmpd9's ratchet): the request rises at once.
+        check(0.08, &mut repair, &mut estimate);
+        assert!(repair.loss_ppm >= 120_000, "{repair:?}");
+        // The episode ends: at the floor within 30 checks (4.5 s).
+        let mut checks = 0;
+        while repair != base {
+            check(0.0, &mut repair, &mut estimate);
+            checks += 1;
+            assert!(checks <= 30, "still {repair:?} after {checks} checks");
+        }
+        // A steady loss just past a step's edge holds one plan, no flapping.
+        let mut changes = 0;
+        let mut last = repair;
+        for index in 0..200 {
+            let loss = if index % 2 == 0 { 0.0055 } else { 0.0045 };
+            check(loss, &mut repair, &mut estimate);
+            if repair != last {
+                changes += 1;
+                last = repair;
+            }
+        }
+        assert!(changes <= 2, "{changes} changes");
+        // A real loss of 1 % and 5 % gets its plan (1.5 x + 0.2 %, stepped).
+        for (loss, at_least) in [(0.01, 20_000), (0.05, 80_000)] {
+            let mut repair = base;
+            let mut estimate = None;
+            for _ in 0..20 {
+                check(loss, &mut repair, &mut estimate);
+            }
+            assert!(repair.loss_ppm >= at_least, "{loss}: {repair:?}");
+        }
     }
 }
