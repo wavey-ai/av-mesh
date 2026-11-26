@@ -183,6 +183,14 @@ pub struct LateSnapshot {
     pub demote_unheeded: u64,
     /// `LateSwitch::upstream_both_late` now.
     pub upstream_late: bool,
+    /// Ticks a stream the node takes had nothing from its full parent
+    /// while the other showed it (the per-stream silence).
+    pub silent_ticks: u64,
+    /// The last switch was for a silent stream (no trail measured).
+    pub last_switch_silent: bool,
+    /// Switches made because the full parent went silent for a stream the
+    /// node takes (their own reason: no trail, `promoted` counts them too).
+    pub silent_switches: u64,
     /// Ticks measured by lateness (the rest by parts), and the other
     /// parent's own lateness now and at most (µs).
     pub continuous_ticks: u64,
@@ -209,13 +217,8 @@ pub struct LateSwitch {
     /// A replay window to send the parent about to go full, before its
     /// command: (that parent, µs).
     window: Option<(Parent, u64)>,
-    /// Per parent: the slack sums at the last tick, and a slow baseline of
-    /// each tick's mean slack.
-    slack_seen: [(i64, u64); 2],
-    slack_baseline: [Option<i64>; 2],
-    /// Per parent: its last measured slack was below its baseline by more
-    /// than the trail (kept across ticks without a new object).
-    slack_fell: [bool; 2],
+    /// Since when one stream has had both parents late (`Measure::both_now`).
+    both_since_us: Option<u64>,
     streams: Vec<StreamRecord>,
     /// The old primary did not heed its demotion this switch.
     primary_kept: bool,
@@ -244,6 +247,15 @@ struct Measure {
     other_late_us: i64,
     /// The other parent's newest source of a stream the full one sends.
     other_last_source_us: u64,
+    /// The full parent sends a stream the node takes nothing while the
+    /// other shows it moving on (the primary is silent for it).
+    silent: bool,
+    /// The primary's newest source of a silent stream (0: none).
+    silent_last_source_us: u64,
+    /// A stream whose full parent's sources are late here and whose other
+    /// parent's own newest source part (its beacon) is late too, each past
+    /// the threshold, now. Never from repair, never across streams.
+    both_now: bool,
 }
 
 /// One stream's record for the continuous measure: its session, when the
@@ -301,8 +313,6 @@ const SETTLE_US: u64 = 2_000_000;
 const PARTS_TRAIL_US: i64 = 80_000;
 const PARTS_SUSTAIN_US: u64 = 150_000;
 const PARTS_MIN: u64 = 3;
-/// The trail of a stream the full parent is silent for.
-const SILENT_TRAIL_US: i64 = 10_000_000;
 /// The sustain of a lag past twice the threshold.
 const STEEP_SUSTAIN_US: u64 = 25_000;
 /// The window in which the other parent must have moved on.
@@ -324,9 +334,7 @@ impl LateSwitch {
             starts: VecDeque::new(),
             restore_until_us: 0,
             window: None,
-            slack_seen: [(0, 0); 2],
-            slack_baseline: [None; 2],
-            slack_fell: [false; 2],
+            both_since_us: None,
             streams: Vec::new(),
             primary_kept: false,
             upstream_late: false,
@@ -402,7 +410,13 @@ impl LateSwitch {
                 && !recent(o.last_source_us, REPAIR_ONLY_AFTER_US)
             {
                 let advert = recent(o.advert_at_us, ADVERT_RECENT_US);
-                let shows = recent(o.last_repair_us, REPAIR_RECENT_US) || advert;
+                // Only a stream the node takes: one the primary sent it
+                // sources of, or the secondary its repair (as its lease
+                // child). A beacon alone names streams, it does not say the
+                // node takes them (int8 b3: an edge without a viewer of the
+                // 4K stream switched for it).
+                let taken = f.has_source_head || recent(o.last_repair_us, REPAIR_RECENT_US);
+                let shows = taken && (recent(o.last_repair_us, REPAIR_RECENT_US) || advert);
                 let other_part = if advert { o.advert_object.max(o.head) } else { o.head };
                 let other_epoch = if advert { o.advert_epoch } else { o.epoch };
                 // The other has parts the primary never sent (a pause stops
@@ -411,7 +425,10 @@ impl LateSwitch {
                     || f.source_epoch != other_epoch
                     || other_part >= f.source_head + 2;
                 if shows && ahead {
-                    measure.trail_us = Some(SILENT_TRAIL_US);
+                    // Not a trail: no lateness was measured, the primary
+                    // sends nothing. A flag, never a number to compare.
+                    measure.silent = true;
+                    measure.silent_last_source_us = measure.silent_last_source_us.max(f.last_source_us);
                     measure.other_advances += other_part;
                     measured = true;
                     if let Some(stream_id) = pair.stream_id {
@@ -533,6 +550,8 @@ impl LateSwitch {
                     let late_there = best_there - there;
                     trail = Some(late_here - late_there);
                     measure.other_late_us = measure.other_late_us.max(late_there);
+                    let threshold = self.config.trail_us as i64;
+                    measure.both_now |= late_here > threshold && late_there > threshold;
                 }
             }
             if now_us.saturating_sub(record.since_us) < SETTLE_US {
@@ -559,85 +578,30 @@ impl LateSwitch {
         measure
     }
 
-    /// Each parent's mean slack over this tick's new objects, on the
-    /// streams measured; and whether both fell below their baselines by
-    /// more than the trail together.
-    fn both_slack_fell(&mut self, pairs: &[PairHeads], measured: bool) -> bool {
-        let mut sums = [(0_i64, 0_u64); 2];
-        for pair in pairs {
-            for (index, head) in pair.heads.iter().enumerate() {
-                sums[index].0 = sums[index].0.wrapping_add(head.slack_sum_us);
-                sums[index].1 = sums[index].1.wrapping_add(head.slack_n);
-            }
-        }
-        let mut means = [None; 2];
-        for index in 0..2 {
-            let (sum, n) = sums[index];
-            let (seen_sum, seen_n) = self.slack_seen[index];
-            self.slack_seen[index] = (sum, n);
-            let objects = n.wrapping_sub(seen_n);
-            if objects == 0 || objects > 1 << 20 {
-                continue;
-            }
-            let mean = sum.wrapping_sub(seen_sum) / objects as i64;
-            means[index] = Some(mean);
-            if let Some(base) = self.slack_baseline[index] {
-                self.slack_fell[index] = mean < base - self.config.trail_us as i64;
-            }
-        }
-        let both = measured && self.slack_fell[0] && self.slack_fell[1];
-        // The baselines move slowly, and not while a parent runs late.
-        for index in 0..2 {
-            if let (Some(mean), false) = (means[index], self.slack_fell[index]) {
-                let base = self.slack_baseline[index].get_or_insert(mean);
-                *base += (mean - *base) / 32;
-            }
-        }
-        both
-    }
-
     /// One tick: what the feeds of the two parents show now (heads[0] the
     /// primary's, heads[1] the secondary's).
     pub fn tick(&mut self, pairs: &[PairHeads], now_us: u64) {
         let measure = self.measure(pairs, now_us);
-        let both = if measure.continuous {
-            // Both parents' own lateness past the threshold.
-            let threshold = self.config.trail_us as i64;
-            let full_late = measure.trail_us.unwrap_or(0) + measure.other_late_us;
-            measure.other_late_us > threshold && full_late > threshold
+        // Both parents late (int8 tier b3, strictly): on one stream, the
+        // full parent's sources late here and the other's own newest
+        // source part late by its beacon, both past the threshold, for the
+        // sustain; over as soon as either is not. Not from repair (an
+        // edge on the healthy chain read the other chain's repair, which
+        // its primary forwards, as its own primary late), not from parts.
+        if measure.both_now {
+            self.both_since_us.get_or_insert(now_us);
         } else {
-            self.both_slack_fell(pairs, measure.trail_us.is_some())
-        };
+            self.both_since_us = None;
+        }
+        let both = self
+            .both_since_us
+            .is_some_and(|since| now_us.saturating_sub(since) >= self.config.sustain_us);
         if both && !self.both_late {
             self.snapshot.both_late += 1;
         }
         self.both_late = both;
-        // The node's word to its clients (rm/place3 `u=1`): both parents
-        // trail the stream's best by more than the threshold, held until
-        // neither does.
-        self.upstream_late = match (measure.trail_us, measure.continuous) {
-            (None, _) => false,
-            (Some(trail), true) => {
-                let threshold = self.config.trail_us as i64;
-                let full_late = trail + measure.other_late_us;
-                if measure.other_late_us > threshold && full_late > threshold {
-                    true
-                } else if measure.other_late_us <= threshold && full_late <= threshold {
-                    false
-                } else {
-                    self.upstream_late
-                }
-            }
-            (Some(_), false) => {
-                if self.slack_fell[0] && self.slack_fell[1] {
-                    true
-                } else if !self.slack_fell[0] && !self.slack_fell[1] {
-                    false
-                } else {
-                    self.upstream_late
-                }
-            }
-        };
+        // The node's word to its clients (rm/place3 `u=1`).
+        self.upstream_late = both;
         self.snapshot.upstream_late = self.upstream_late;
         while self
             .starts
@@ -687,18 +651,26 @@ impl LateSwitch {
             self.steady_kept_primary(measure, now_us);
             return;
         }
-        let Some(trail) = measure.trail_us else {
+        // A trail is a measured lateness or nothing: a silent stream has
+        // none (int8 b3 read a 10 s stand-in as one), it is its own case.
+        let trail = measure.trail_us;
+        if trail.is_none() && !measure.silent {
             self.reset_detection();
             return;
-        };
+        }
+        if measure.silent {
+            self.snapshot.silent_ticks += 1;
+        }
         self.snapshot.measured_ticks += 1;
         if measure.continuous {
             self.snapshot.continuous_ticks += 1;
             self.snapshot.other_late_us = measure.other_late_us;
             self.snapshot.max_other_late_us = self.snapshot.max_other_late_us.max(measure.other_late_us);
         }
-        self.snapshot.trail_us = trail;
-        self.snapshot.max_trail_us = self.snapshot.max_trail_us.max(trail);
+        if let Some(trail) = trail {
+            self.snapshot.trail_us = trail;
+            self.snapshot.max_trail_us = self.snapshot.max_trail_us.max(trail);
+        }
         // The other moved on by `min_parts` within the last
         // PROGRESS_WINDOW_US (or the sustain, if longer): the stream is live
         // (a 75 ms sustain holds fewer than two 24 fps parts).
@@ -721,7 +693,7 @@ impl LateSwitch {
         } else {
             (PARTS_TRAIL_US, PARTS_SUSTAIN_US, PARTS_MIN)
         };
-        if trail > threshold {
+        if measure.silent || trail.is_some_and(|trail| trail > threshold) {
             self.late_since_us.get_or_insert(now_us);
         } else {
             self.late_since_us = None;
@@ -735,11 +707,11 @@ impl LateSwitch {
             .map_or(0, |(_, base)| measure.other_advances.saturating_sub(*base));
         // A lag twice the threshold is no jitter: a tick confirms it (a
         // capped link adds lateness at up to real time, int8 r4).
-        let sustain = if trail >= SILENT_TRAIL_US {
+        let sustain = if measure.silent {
             // Silent for the stream for the silence already: as the node's
             // silence rule would act, no sustain on top.
             0
-        } else if measure.continuous && trail > 2 * threshold {
+        } else if measure.continuous && trail.is_some_and(|trail| trail > 2 * threshold) {
             sustain.min(STEEP_SUSTAIN_US)
         } else {
             sustain
@@ -779,11 +751,24 @@ impl LateSwitch {
         self.snapshot.last_detected_us = now_us;
         self.snapshot.last_first_source_us = 0;
         self.snapshot.last_caught_up_us = 0;
-        self.snapshot.last_trail_at_detection_us = trail;
+        // A silent switch has no trail: 0 here, and said so.
+        self.snapshot.last_trail_at_detection_us = trail.unwrap_or(0);
+        self.snapshot.last_switch_silent = measure.silent;
+        if measure.silent {
+            self.snapshot.silent_switches += 1;
+        }
         self.starts.push_back(now_us);
         self.switched_streams.clone_from(&self.measured_streams);
         let to = self.full.other();
-        self.window = Some((to, trail.max(0) as u64 + REPLAY_MARGIN_US));
+        // What to replay: the trail, or for a silent stream the time since
+        // the primary's last source of it (at most 1 s).
+        let behind_us = match trail {
+            Some(trail) if !measure.silent => trail.max(0) as u64,
+            _ => now_us
+                .saturating_sub(measure.silent_last_source_us)
+                .min(1_000_000),
+        };
+        self.window = Some((to, behind_us + REPLAY_MARGIN_US));
         if to == Parent::Primary {
             self.restore_until_us = now_us + RESTORE_REPEAT_US;
         }
@@ -1079,6 +1064,63 @@ mod tests {
         assert!(snapshot.both_late >= 1, "{snapshot:?}");
     }
 
+    /// The threshold's margin (coordinator, 26 Nov): false switches on
+    /// cmpd9-like jitter (20 ms of noise on every part, a 60 ms spike on one
+    /// part in 13 on each chain, seeds varied, 10 minutes each) and the
+    /// detection delay of a cap that adds lateness at 1 ms per ms on one
+    /// chain, for thresholds of 20 to 40 ms. Ignored: run it alone,
+    /// `cargo test --release --bin av-mesh threshold_margin -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn threshold_margin() {
+        for trail_ms in [20_u64, 25, 30, 35, 40] {
+            let config = LateConfig {
+                trail_us: trail_ms * 1_000,
+                ..LateConfig::default()
+            };
+            let mut false_switches = 0;
+            let mut worst_trail = 0;
+            for seed in 0..6_u64 {
+                let mut switch = LateSwitch::new(config);
+                let mut heads = [FeedHead::default(); 2];
+                let jitter = move |part: u64| {
+                    let noise = |x: u64| (x.wrapping_add(seed * 7_919).wrapping_mul(2_654_435_761) >> 7) % 21;
+                    [
+                        noise(part) + if (part + seed) % 13 == 5 { 60 } else { 0 },
+                        noise(part ^ 0x55) + if (part + seed) % 13 == 11 { 60 } else { 0 },
+                    ]
+                };
+                run_dated(&mut switch, &mut heads, 0, 600_000, |_| [2, 2], jitter);
+                false_switches += switch.snapshot().promoted;
+                worst_trail = worst_trail.max(switch.snapshot().max_trail_us);
+            }
+            // A cap on the primary's chain at 10 s: lateness at 1 ms per ms
+            // (to 250 ms), with the same jitter; detection after the cap.
+            let mut detections = Vec::new();
+            for seed in 0..6_u64 {
+                let mut switch = LateSwitch::new(config);
+                let mut heads = [FeedHead::default(); 2];
+                let jitter = move |part: u64| {
+                    let noise = |x: u64| (x.wrapping_add(seed * 7_919).wrapping_mul(2_654_435_761) >> 7) % 21;
+                    [noise(part), noise(part ^ 0x55)]
+                };
+                run_dated(&mut switch, &mut heads, 0, 10_000, |_| [2, 2], jitter);
+                run_dated(&mut switch, &mut heads, 10_000, 1_000, |now| [2 + (now - 10_000).min(250), 2], jitter);
+                let snapshot = switch.snapshot();
+                detections.push(if snapshot.promoted > 0 {
+                    (snapshot.last_detected_us / 1_000) as i64 - 10_000
+                } else {
+                    -1
+                });
+            }
+            eprintln!(
+                "threshold {trail_ms} ms: false switches {false_switches} in 60 min of jitter (worst trail {} ms); cap detected after {detections:?} ms",
+                worst_trail / 1_000
+            );
+        }
+    }
+
     #[test]
     fn both_parents_late_is_said_from_the_moment_until_neither_is() {
         let mut switch = LateSwitch::new(LateConfig::default());
@@ -1111,6 +1153,34 @@ mod tests {
         // One chain late alone is not upstream of both.
         run_dated(&mut switch, &mut heads, 7_000, 300, |now| [2 + (now - 7_000) / 2, 2], none);
         assert!(!switch.upstream_both_late());
+    }
+
+    /// int8 tier b3: the other chain late alone (300 ms, by the other's
+    /// beacon) while the primary's sources come on time with a part now and
+    /// then 45 ms late: never both late, never `u=1` (the edge on the
+    /// healthy chain said both, and held it, from a jitter of its own).
+    /// Then the switch rule refuses the other (late itself) and says both
+    /// once the primary is late for the sustain too.
+    #[test]
+    fn the_other_chain_late_alone_is_never_both_late() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut heads = [FeedHead::default(); 2];
+        run_dated(&mut switch, &mut heads, 0, 3_000, |_| [2, 2], |_| [0, 0]);
+        let jitter = |part: u64| [if part % 12 == 0 { 45 } else { 0 }, 0];
+        let mut said = false;
+        let mut now = 3_000;
+        while now < 6_000 {
+            run_dated(&mut switch, &mut heads, now, 25, |t| [2, 2 + (t - 3_000).min(600) / 2], jitter);
+            now += 25;
+            said |= switch.upstream_both_late();
+        }
+        let snapshot = switch.snapshot();
+        assert!(!said, "{snapshot:?}");
+        assert_eq!((snapshot.both_late, snapshot.promoted), (0, 0), "{snapshot:?}");
+        // The primary late too: both, said.
+        run_dated(&mut switch, &mut heads, 6_000, 1_000, |t| [2 + (t - 6_000).min(400) / 2, 302], |_| [0, 0]);
+        assert!(switch.upstream_both_late(), "{:?}", switch.snapshot());
+        assert_eq!(switch.snapshot().promoted, 0);
     }
 
     /// (g) with audio beside: the primary's chain is cut for the video
@@ -1150,6 +1220,43 @@ mod tests {
         assert_eq!((snapshot.promoted, snapshot.caught_up, snapshot.reverted), (1, 1, 0), "{snapshot:?}");
         let at = switched_at.expect("switched");
         assert!(at <= 250, "switched at {at} ms");
+        // No lateness was measured: no trail stands for it (int8 b3's 10 s).
+        assert!(snapshot.last_switch_silent && snapshot.silent_ticks > 0, "{snapshot:?}");
+        assert_eq!((snapshot.max_trail_us, snapshot.last_trail_at_detection_us), (0, 0), "{snapshot:?}");
+    }
+
+    /// int8 b3: an edge with no viewer of the 4K stream switched for it
+    /// 7.9 s into the run: the other parent's beacon named the stream, the
+    /// primary sent none of it (the node did not take it), and the rule
+    /// read the primary as silent for it. A stream the node takes from
+    /// neither parent is not the node's to switch for.
+    #[test]
+    fn a_stream_the_node_does_not_take_is_never_switched_for() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut video = Feeds::new();
+        let mut audio = Feeds::new();
+        let mut now = 0_u64;
+        while now < 10_000 {
+            now += 5;
+            let now_us = now * 1_000;
+            audio.has(0, now / 20, true, now_us);
+            audio.has(1, now / 20, true, now_us);
+            // The secondary's beacon names the video stream moving on; no
+            // media of it from either parent.
+            let other = &mut video.heads[1];
+            other.advert_at_us = now_us;
+            other.advert_epoch = 1;
+            other.advert_object = now * 1_000 / PART_US;
+            if now % 25 == 0 {
+                let pairs = [
+                    PairHeads { stream_id: Some(1), heads: video.heads },
+                    PairHeads { stream_id: Some(4_001), heads: audio.heads },
+                ];
+                switch.tick(&pairs, now_us);
+            }
+        }
+        let snapshot = switch.snapshot();
+        assert_eq!((snapshot.promoted, snapshot.late_detected, snapshot.silent_ticks), (0, 0, 0), "{snapshot:?}");
     }
 
     #[test]
@@ -1283,9 +1390,10 @@ mod tests {
             let extra = (now - 3_000).min(600) / 2;
             [Some(2 + extra), Some(25 + extra)]
         });
+        // By parts alone (no beacon) neither a switch nor both late: that
+        // is said only from each parent's own sources (int8 tier b3).
         let snapshot = switch.snapshot();
-        assert_eq!(snapshot.promoted, 0, "{snapshot:?}");
-        assert_eq!(snapshot.both_late, 1, "{snapshot:?}");
+        assert_eq!((snapshot.promoted, snapshot.both_late), (0, 0), "{snapshot:?}");
     }
 
     #[test]

@@ -250,19 +250,23 @@ pub(crate) async fn run_lease_failover_listener(
             _ = shutdown_rx.changed() => return,
             _ = tick.tick() => {
                 let now = Instant::now();
-                for (ip, (_, mode, deadline)) in &mut transitions {
+                // A lapse applies repair here and keeps the child's last
+                // command as it gave it: the child's next renewal of that
+                // transition applies it again. (Recording repair under the
+                // child's transition made every renewal "stale": int8 b3, a
+                // listener held up past the lease by inline replays, and a
+                // promotion lost for good, 26 parts with it.)
+                for (ip, (_, _, deadline)) in &mut transitions {
                     if deadline.is_some_and(|deadline| now >= deadline) {
                         let _ = lease.apply_failover(*ip, FailoverForwardMode::RepairOnly);
                         *deadline = None;
-                        *mode = FailoverForwardMode::RepairOnly;
                     }
                 }
                 transitions.retain(|ip, _| lease.child(*ip).is_some());
                 let mut lapsed = Vec::new();
-                for (ip, (_, demoted, deadline)) in &mut demotions {
+                for (ip, (_, _, deadline)) in &mut demotions {
                     if deadline.is_some_and(|deadline| now >= deadline) {
                         *deadline = None;
-                        *demoted = false;
                         lapsed.push(*ip);
                     }
                 }
@@ -360,8 +364,14 @@ pub(crate) async fn run_lease_failover_listener(
                     let window = window_of(&mut windows, ip);
                     let from = from_of(&mut froms, ip);
                     if let Some(child) = lease.child(ip) {
-                        let replayed = replay_warm_from(&lease, &child, window, &from).await;
-                        debug!(child = %ip, replayed, "replayed a promoted lease child's warm sources");
+                        // Off this task: another child's command must not
+                        // wait for this replay (int8 b3: a restore waited
+                        // 190 ms behind a promotion's replay).
+                        let lease = Arc::clone(&lease);
+                        tokio::spawn(async move {
+                            let replayed = replay_warm_from(&lease, &child, window, &from).await;
+                            debug!(child = %ip, replayed, "replayed a promoted lease child's warm sources");
+                        });
                     }
                 }
             }
@@ -386,6 +396,10 @@ async fn send_head_beacon(
         return;
     }
     feeds.source_heads(crate::now_unix_us(), heads);
+    // Only the streams the child takes here (int8 b3: an edge with no viewer
+    // of the 4K stream, told of it, read its primary as silent for it).
+    let snapshot = lease.load();
+    heads.retain(|head| snapshot.child_feeding(peer.ip(), head.stream_id).is_some());
     let beacon = crate::fast_plane::lease::HeadBeacon {
         generation: generation.get(),
         subscription_id: subscription_id.get(),
@@ -400,15 +414,20 @@ async fn send_head_beacon(
 /// Restore a child's primary entry here after a demotion (RLDP, or its
 /// lease lapsed), and replay what its warm ring kept meanwhile.
 async fn restore_primary(
-    lease: &LeaseChildren,
+    lease: &Arc<LeaseChildren>,
     ip: IpAddr,
     window_us: Option<u64>,
     from: &[crate::fast_plane::lease::ReplayFrom],
 ) {
     if lease.apply_demotion(ip, false) == Some(true) {
         if let Some(child) = lease.primary_child(ip) {
-            let replayed = replay_warm_from(lease, &child, window_us, from).await;
-            debug!(child = %ip, replayed, "replayed a restored primary child's warm sources");
+            // The child takes sources in full again now; the replay of what
+            // the ring kept runs off the listener (see the promotion's).
+            let (lease, from) = (Arc::clone(lease), from.to_vec());
+            tokio::spawn(async move {
+                let replayed = replay_warm_from(&lease, &child, window_us, &from).await;
+                debug!(child = %ip, replayed, "replayed a restored primary child's warm sources");
+            });
         }
     }
 }
