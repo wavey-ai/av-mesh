@@ -1769,9 +1769,10 @@ async fn a_small_crowd_beside_4k_is_refused_before_4k_loses_a_part() {
         .map(|admit| {
             admit.stats.refused_cpus.load(Ordering::Relaxed)
                 + admit.stats.refused_thread.load(Ordering::Relaxed)
+                + admit.stats.refused_pending.load(Ordering::Relaxed)
         })
         .sum();
-    assert!(refused > 0, "the crowd was refused at full: {result:#}");
+    assert!(refused > 0, "the crowd was refused for the CPU: {result:#}");
 }
 
 /// Both edges class the 4K stream heavy and know its lane charges.
