@@ -2844,6 +2844,15 @@ struct Args {
     #[arg(long)]
     host_tag: Option<String>,
 
+    /// rm/place3: the upstream chain of this edge's planned primary parent,
+    /// as the deploy's relay tree names it (the first-hop forwarder, e.g.
+    /// `lon-dist-a`). An edge advertises it, and an entry gives a
+    /// listener's second leg, and a replacement leg, to an edge on another
+    /// chain when one fits: a dip of one chain then leaves the listener a
+    /// leg on the other. Unset: no chain advertised, placement as before.
+    #[arg(long, env = "NEEDLETAIL_PLANNED_CHAIN")]
+    planned_chain: Option<String>,
+
     /// Peak bandwidth for each duplicate stream in the failover playlist.
     #[arg(
         long,
@@ -4786,6 +4795,7 @@ async fn main() -> Result<()> {
     .with_playlist_demand(playlist_demand)
     .with_client_udp_port(args.client_udp_bind.map(|bind| bind.port()))
     .with_host_tag(args.host_tag.clone())
+    .with_planned_chain(args.planned_chain.clone())
     .with_assignment(
         AssignmentPolicy {
             spread_permille: u32::from(args.assignment_spread_percent.min(100)) * 10,
@@ -15999,6 +16009,10 @@ struct EdgeServiceSnapshot {
     /// The physical host of the node (`--host-tag`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host: Option<String>,
+    /// rm/place3: the upstream chain of its planned primary parent
+    /// (`--planned-chain`); an older entry ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    planned_chain: Option<String>,
     /// Place240: the edge's heavy work and room, and its distress.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     heavy: Option<heavy::HeavyAdvert>,
@@ -16191,6 +16205,7 @@ impl EdgeServiceSnapshot {
             parents_silent_ms: None,
             udp_subscribers: None,
             host: None,
+            planned_chain: None,
             heavy: None,
             cpu_admit: None,
         }
@@ -21793,6 +21808,12 @@ struct AppRouter {
     remembered_assignments: Arc<DashMap<String, (Vec<String>, u64)>>,
     /// The physical host of this node (`--host-tag`), in its advertisement.
     host_tag: Option<String>,
+    /// rm/place3: its planned upstream chain (`--planned-chain`), in its
+    /// advertisement.
+    planned_chain: Option<String>,
+    /// rm/place3: legs placed on a chain the listener's other legs (or the
+    /// legs it left) are on because no cache on another chain fitted.
+    same_chain_legs: Arc<AtomicU64>,
     /// Answers to a listener whose redundant leg shares a host with its
     /// other leg: no edge on another host was eligible (cumulative). It
     /// counts answers, not listeners: each UDP `ASSIGN` answered (its
@@ -22261,6 +22282,8 @@ impl AppRouter {
             assignment_fresh_ms: DEFAULT_TELEMETRY_INTERVAL_MS.saturating_mul(3),
             remembered_assignments: Arc::new(DashMap::new()),
             host_tag: None,
+            planned_chain: None,
+            same_chain_legs: Arc::default(),
             second_leg_same_host: Arc::default(),
             pending_assignments: Arc::new(DashMap::new()),
             regional_view: Arc::new(tokio::sync::Mutex::new(None)),
@@ -22580,6 +22603,11 @@ impl AppRouter {
         self
     }
 
+    pub(crate) fn with_planned_chain(mut self, chain: Option<String>) -> Self {
+        self.planned_chain = chain.filter(|chain| !chain.is_empty());
+        self
+    }
+
     fn with_playlist_demand(mut self, playlist_demand: PlaylistDemand) -> Self {
         self.playlist_demand = playlist_demand;
         self
@@ -22713,6 +22741,7 @@ impl AppRouter {
         );
         edge_service.egress_request_capacity = self.edge_load.egress.request_capacity_per_sec();
         edge_service.host = self.host_tag.clone();
+        edge_service.planned_chain = self.planned_chain.clone();
         if self.client_udp_port.is_some() {
             edge_service.udp_subscribers = self.edge_udp_stats.live_subscribers();
         }
@@ -23795,6 +23824,7 @@ impl AppRouter {
                 Some(CacheCandidate {
                     failover_rank: Some(standby_rank(&snapshot.node.node_id, stream_id)),
                     host: edge.host.clone(),
+                    chain: edge.planned_chain.clone(),
                     node_id: snapshot.node.node_id.clone(),
                     region: snapshot.node.region.clone(),
                     // This node can always name itself with a relative URI.
@@ -23999,6 +24029,18 @@ impl AppRouter {
             .filter(|cache| skipped(&cache.node_id))
             .filter_map(|cache| cache.host.clone())
             .collect::<Vec<_>>();
+        // rm/place3: the planned chains of the legs it holds and of those it
+        // left, likewise.
+        let held_chains = candidates_all
+            .iter()
+            .filter(|cache| held(&cache.node_id))
+            .filter_map(|cache| cache.chain.clone())
+            .collect::<Vec<_>>();
+        let left_chains = candidates_all
+            .iter()
+            .filter(|cache| skipped(&cache.node_id))
+            .filter_map(|cache| cache.chain.clone())
+            .collect::<Vec<_>>();
         // B 2.5: a cache the client names as current and has left is not
         // its current one, and a UDP client that names caches it has left
         // is a mover whatever else it names.
@@ -24197,6 +24239,8 @@ impl AppRouter {
             spare_held: reader.spare_held,
             place_at: reader.place_at,
             left_hosts: &left_hosts,
+            held_chains: &held_chains,
+            left_chains: &left_chains,
             heavy: heavy_session,
             two_path_bps,
         };
@@ -24290,6 +24334,12 @@ impl AppRouter {
                 .is_ok_and(|assignment| assignment.second_leg_same_host)
         {
             self.second_leg_same_host.fetch_add(1, Ordering::Relaxed);
+        }
+        if assignment
+            .as_ref()
+            .is_ok_and(|assignment| assignment.same_chain)
+        {
+            self.same_chain_legs.fetch_add(1, Ordering::Relaxed);
         }
         // A reader that is placed now takes capacity that the cache has not
         // advertised as taken. Count it until the cache advertises again, so
@@ -24588,14 +24638,19 @@ impl AppRouter {
 
     /// URI of a media playlist at an assigned cache. This node is named with
     /// a relative URI, so a reader that reached it by any name stays on it.
-    fn assigned_playlist_uri(&self, cache: &AssignedCache, media_path: &str) -> Option<String> {
+    fn assigned_playlist_uri(
+        &self,
+        cache: &AssignedCache,
+        media_path: &str,
+        session_id: Option<&str>,
+    ) -> Option<String> {
         if cache.node_id == self.node.node_id {
             return Some(match parse_stream_playlist_path(media_path) {
                 Some(_) => "stream.m3u8".to_owned(),
                 None => media_path.rsplit('/').next()?.to_owned(),
             });
         }
-        playback_request_url(&cache.playback_base_url, media_path, None)
+        playback_request_url(&cache.playback_base_url, media_path, session_query(session_id).as_deref())
     }
 
     /// The Multivariant Playlist of a stream: the entry point of a region.
@@ -24690,7 +24745,11 @@ impl AppRouter {
                     let Some(uri) = (if cache.node_id == self.node.node_id {
                         Some(rendition_path)
                     } else {
-                        playback_request_url(&cache.playback_base_url, &rendition_path, None)
+                        playback_request_url(
+                            &cache.playback_base_url,
+                            &rendition_path,
+                            session_query(session_id).as_deref(),
+                        )
                     }) else {
                         continue;
                     };
@@ -24749,7 +24808,7 @@ impl AppRouter {
                 .map_or(0, |bps| bps.div_ceil(1_000_000).saturating_mul(1_000_000))
                 .max(self.hls_failover_bandwidth_bps);
             for cache in &caches {
-                let Some(uri) = self.assigned_playlist_uri(cache, media_path) else {
+                let Some(uri) = self.assigned_playlist_uri(cache, media_path, session_id) else {
                     continue;
                 };
                 let Ok(variant) = VariantStream::new(uri, bandwidth_bps) else {
@@ -25280,6 +25339,7 @@ impl AppRouter {
         body["fast_plane"] = serde_json::to_value(self.fast_plane_gauges()).unwrap_or_default();
         body["cache_mesh"] = serde_json::to_value(self.cache_mesh_gauges()).unwrap_or_default();
         body["second_leg_same_host"] = self.second_leg_same_host.load(Ordering::Relaxed).into();
+        body["same_chain_legs"] = self.same_chain_legs.load(Ordering::Relaxed).into();
         body["heavy"] = self.heavy_counters();
         if let Some(status) = self.cpu_admit_status() {
             body["cpu_admit"] = status;
@@ -27119,7 +27179,8 @@ impl Router for AppRouter {
         let path = req.uri().path();
         let query = req.uri().query();
         if is_playback_media_path(path) && hls_failover_media_path(path).is_none() {
-            let session_id = playback_session_id(req.headers(), query);
+            // rm/place3: the `sid` query too, as the other path reads it.
+            let session_id = reader_session_id(req.headers(), query);
             if let Some(rejection) = self
                 .playback_admission_response(path, query, session_id.as_deref())
                 .await
@@ -27927,6 +27988,17 @@ fn accepts_gzip(headers: &http::HeaderMap) -> bool {
                 .unwrap_or(1.0)
                 > 0.0
         })
+}
+
+/// rm/place3: the reader's session as the query of a playlist URI at an
+/// edge (`sid=`): an edge knows the reader's session from it
+/// ([`reader_session_id`]) when the reader sends no CMCD, so that a heavy
+/// reader is admitted, counted and charged against the edge's heavy egress
+/// (int8 held-b4: the lab's LL-HLS 4K reader, `?sid=` on the master only,
+/// was never counted at lon-edge-1, which ran at 834-876 Mbit/s against
+/// its 500 Mbit/s cap).
+fn session_query(session_id: Option<&str>) -> Option<String> {
+    session_id.map(|session| format!("sid={}", percent_encode_query_value(session)))
 }
 
 fn playback_request_url(base_url: &str, path: &str, query: Option<&str>) -> Option<String> {
@@ -32939,6 +33011,7 @@ mod tests {
             parents_silent_ms: None,
             udp_subscribers: None,
             host: None,
+            planned_chain: None,
             heavy: None,
             cpu_admit: None,
         });
@@ -39098,6 +39171,35 @@ mod tests {
         assert!(cache.get_segment_for_stream_id(77, 1_000).await.is_none());
     }
 
+    /// rm/place3 (int8 held-b4): an edge knows a reader's session only from
+    /// CMCD or a `sid` query; the lab's LL-HLS 4K reader sends `?sid=` on
+    /// the master playlist only, so at lon-edge-1 it had no session, was
+    /// never counted or charged against the heavy egress cap, and the edge
+    /// ran at 834-876 Mbit/s against 500. The master now names the reader's
+    /// session in each edge's playlist URI (and names none for a reader
+    /// without one). On f754f66 the edge URIs carried no `sid`.
+    #[tokio::test]
+    async fn the_master_playlist_names_the_reader_session_in_each_edge_uri() {
+        let (router, _mesh) = entry_point_for_tests(vec![
+            reader_cache_snapshot_for_tests("edge-b", 200, Some(500)),
+            reader_cache_snapshot_for_tests("edge-c", 0, Some(500)),
+        ])
+        .await;
+        let edge_uris = |master: &str| {
+            master
+                .lines()
+                .filter(|line| line.starts_with("https://edge-"))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let named = body_text(get_for_tests(&router, "/live/801/master.m3u8?sid=reader-7").await);
+        let uris = edge_uris(&named);
+        assert!(!uris.is_empty(), "{named}");
+        assert!(uris.iter().all(|uri| uri.ends_with("/live/801/stream.m3u8?sid=reader-7")), "{uris:?}");
+        let anonymous = body_text(get_for_tests(&router, "/live/801/master.m3u8").await);
+        assert!(edge_uris(&anonymous).iter().all(|uri| !uri.contains("sid=")), "{anonymous}");
+    }
+
     #[tokio::test]
     async fn a_neighbouring_region_is_the_last_pathway_and_sends_the_reader_to_its_cache() {
         let (router, mesh) = entry_point_for_tests(vec![
@@ -39115,7 +39217,7 @@ mod tests {
             .filter(|line| !line.starts_with('#'))
             .collect::<Vec<_>>();
         // The caches of this region first, the neighbour last.
-        assert_eq!(variants[0], "https://edge-b.example/live/801/stream.m3u8");
+        assert_eq!(variants[0], "https://edge-b.example/live/801/stream.m3u8?sid=reader-1");
         assert_eq!(
             variants.last().copied(),
             Some("https://entry.us-east.example:19444/live/801/stream.m3u8?assign=1&sid=reader-1")
