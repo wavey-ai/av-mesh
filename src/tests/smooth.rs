@@ -939,7 +939,19 @@ fn thread_times() -> HashMap<u64, (String, u64, u64)> {
         let Some(tid) = path.file_name().and_then(|name| name.to_str()?.parse::<u64>().ok()) else {
             continue;
         };
-        let comm = std::fs::read_to_string(path.join("comm")).unwrap_or_default().trim().to_owned();
+        let mut comm = std::fs::read_to_string(path.join("comm")).unwrap_or_default().trim().to_owned();
+        // A class thread pinned to one CPU (SM_F1_CPUS: the first
+        // forwarder's) is told apart by its CPU.
+        if comm.starts_with("needletail-fast") {
+            let allowed = std::fs::read_to_string(path.join("status"))
+                .unwrap_or_default()
+                .lines()
+                .find_map(|line| line.strip_prefix("Cpus_allowed_list:").map(|value| value.trim().to_owned()))
+                .unwrap_or_default();
+            if !allowed.is_empty() && allowed.parse::<usize>().is_ok() {
+                comm = format!("pinned-class-{allowed}");
+            }
+        }
         let stat = std::fs::read_to_string(path.join("schedstat")).unwrap_or_default();
         let mut fields = stat.split_whitespace().map(|field| field.parse::<u64>().unwrap_or(0));
         let (run, wait) = (fields.next().unwrap_or(0), fields.next().unwrap_or(0));
@@ -961,6 +973,7 @@ fn cpu_groups(
         ("frame makers (test)", "sm-frames"),
         ("recording proxies (test)", "sm-proxy"),
         ("class threads (3 nodes)", "needletail-fast"),
+        ("F1 class threads (pinned)", "pinned-class-"),
         ("F1 runtime", "sm-f1"),
         ("R and E runtimes", "sm-"),
     ];
