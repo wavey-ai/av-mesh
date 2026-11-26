@@ -41,7 +41,7 @@ use crate::client_director::{
 };
 use crate::client_quality::{LatenessHistogram, QualityConfig, QualityJudge};
 use crate::client_udp::{
-    Control, ObjectKind, ObjectReceiver, PartObject, RepairPolicy, DISTRESS_MOVE_PREFIX,
+    BurstFloor, Control, ObjectKind, ObjectReceiver, PartObject, RepairPolicy, DISTRESS_MOVE_PREFIX,
     MAX_OTHER_LEGS, REFRESH, UNMEASURED_LOSS,
 };
 use std::collections::VecDeque;
@@ -58,6 +58,7 @@ pub const REPAIR_FALL_BAND: f64 = 1.25;
 
 /// A loss estimate below this is taken as none by the repair plan.
 pub const LOSS_FLOOR: f64 = 0.001;
+
 
 /// The repair a leg asks for, from its loss estimate: up at once to the
 /// plan of the estimate; down only to the plan of the estimate taken
@@ -420,9 +421,9 @@ struct Leg {
     loss_estimate: Option<f64>,
     compact_estimate: Option<f64>,
     burst_estimate: Option<f64>,
-    /// The mean burst of a small-part RaptorQ lane's losses (teeperf2): a
-    /// lane with no NACK sizes its repair to the loss times it.
-    raptorq_burst: Option<f64>,
+    /// The bursts of a small-part RaptorQ lane's losses (teeperf2): a lane
+    /// with no NACK keeps repair for them while they are recent.
+    raptorq_burst: BurstFloor,
     loss_samples: u32,
     /// The path counts as bursty (from [`BURSTY`] until under
     /// [`BURSTY_UNTIL`]).
@@ -1092,7 +1093,7 @@ impl UdpSession {
             loss_estimate: None,
             compact_estimate: None,
             burst_estimate: None,
-            raptorq_burst: None,
+            raptorq_burst: BurstFloor::default(),
             loss_samples: 0,
             bursty: false,
             plan_at: now,
@@ -1686,21 +1687,20 @@ impl UdpSession {
             }
             // A small-part RaptorQ lane's bursts: up at once, down slowly,
             // back to none with the loss.
-            leg.raptorq_burst = match (raptorq_burst, leg.raptorq_burst) {
-                (Some(now), Some(previous)) if now < previous => Some(previous * 0.8 + now * 0.2),
-                (Some(now), _) => Some(now),
-                (None, Some(previous)) if loss <= 0.0 => {
-                    Some(1.0 + (previous - 1.0) * 0.8).filter(|burst| *burst > 1.05)
-                }
-                (None, previous) => previous,
-            };
+            // A small-part RaptorQ lane's bursts (teeperf2).
+            leg.raptorq_burst.observe(raptorq_burst, loss, now);
             if !self.config.fixed_repair {
-                // The RaptorQ lane has no NACK: its repair covers the loss
-                // in bursts (teeperf2: the old count's phantom loss had
-                // covered them by accident).
-                let estimate = leg.loss_estimate.unwrap_or(UNMEASURED_LOSS)
-                    * leg.raptorq_burst.unwrap_or(1.0).max(1.0);
-                let wanted = repair_with_hysteresis(leg.repair, estimate, leg.base_repair);
+                let estimate = leg.loss_estimate.unwrap_or(UNMEASURED_LOSS);
+                // The loss plan's hysteresis, apart from the burst floor.
+                let current = RepairPolicy {
+                    min_symbols: leg.base_repair.min_symbols,
+                    ..leg.repair
+                };
+                let wanted = repair_with_hysteresis(current, estimate, leg.base_repair);
+                // The RaptorQ lane has no NACK: a small part must outlast a
+                // burst (teeperf2: the old count's phantom loss had asked for
+                // the cap all the time, which did, by accident).
+                let wanted = leg.raptorq_burst.apply(wanted, estimate, now);
                 if wanted != leg.repair {
                     leg.repair = wanted;
                     self.repair_changes += 1;
@@ -5707,5 +5707,29 @@ mod repair_hysteresis_tests {
             }
             assert!(repair.loss_ppm >= at_least, "{loss}: {repair:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod burst_repair_tests {
+    use super::*;
+    use crate::client_udp::{burst_repair_symbols, BURST_PART_LOSS};
+
+    /// teeperf2: a small part outlasts the bursts of the lane it measured.
+    #[test]
+    fn a_small_part_gets_the_repair_its_lane_s_bursts_need() {
+        // Random loss: the loss plan covers it.
+        assert_eq!(burst_repair_symbols(0.01, 1.0), 0);
+        assert_eq!(burst_repair_symbols(0.0, 5.0), 0);
+        // Gilbert 1 % / 20 %: ~4.8 % loss in bursts of 5.
+        // (it needs 18; the cap, 16, leaves about 0.13 % of parts to them).
+        let r = burst_repair_symbols(0.048, 5.0);
+        assert_eq!(r, 16);
+        assert!(0.048 * 0.8_f64.powi(r as i32) < 0.0014);
+        let r = burst_repair_symbols(0.02, 3.0);
+        assert!(0.02 * (2.0_f64 / 3.0).powi(r as i32) <= BURST_PART_LOSS, "{r}");
+        // Short bursts need less, and never past the cap.
+        assert!(burst_repair_symbols(0.02, 2.0) < r);
+        assert_eq!(burst_repair_symbols(0.3, 50.0), 16);
     }
 }
