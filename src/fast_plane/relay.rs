@@ -997,6 +997,52 @@ struct PlannedWarm {
     object: u64,
 }
 
+/// rm/smooth: a GSO send of `count` messages; on a paced socket each run
+/// carries an earliest departure (SO_TXTIME) `bytes / rate` after the one
+/// before it, never more than `PACE_AHEAD_MAX_NS` ahead of now, which fq
+/// keeps. A few operations a run, none a datagram; nothing waits.
+fn send_gso_paced<'a>(
+    fd: std::os::fd::RawFd,
+    runs: &mut Vec<(usize, usize)>,
+    departures: &mut Vec<u64>,
+    count: usize,
+    message: impl Fn(usize) -> (&'a [u8], SocketAddr),
+    paced: Option<&mut super::send_pacing::PacedSocket>,
+) -> std::io::Result<sys::GsoSent> {
+    let rate_bps = paced
+        .as_ref()
+        .map_or(0, |paced| paced.rate_bps.load(Ordering::Relaxed));
+    let Some(paced) = paced.filter(|_| rate_bps >= 8) else {
+        return sys::send_gso_batch_with(fd, runs, count, message);
+    };
+    sys::gso_runs_into(
+        runs,
+        count,
+        |index| {
+            let (data, target) = message(index);
+            (data.len(), target)
+        },
+        |_| sys::GSO_MAX_SEGMENTS,
+    );
+    let now = sys::monotonic_ns();
+    let horizon = now + super::send_pacing::PACE_AHEAD_MAX_NS;
+    let bytes_per_second = rate_bps / 8;
+    let mut next = paced.next_ns.max(now);
+    departures.clear();
+    for run in runs.iter() {
+        departures.push(next.min(horizon));
+        let run_bytes = (message(run.0).0.len() * run.1) as u64;
+        next += run_bytes.saturating_mul(1_000_000_000) / bytes_per_second;
+    }
+    let sent = sys::send_gso_runs(fd, runs, &message, Some(departures))?;
+    paced.next_ns = departures
+        .get(sent.messages)
+        .copied()
+        .unwrap_or(next)
+        .min(horizon);
+    Ok(sent)
+}
+
 /// A send to a lease child: `child` indexes the snapshot's children.
 #[derive(Debug, Clone, Copy)]
 struct PlannedLease {
@@ -1020,9 +1066,13 @@ pub(crate) struct ForwardPlan {
     runs: Vec<(usize, usize)>,
     /// send240, A: what the children's sockets refused, kept per child.
     defer: Option<Box<super::send_defer::SendDefer>>,
-    /// send240, B: each socket group's sent bytes, then the lease socket's
-    /// (`--send-pacing`: a socket is paced at k times its own egress).
-    paced: Vec<Arc<AtomicU64>>,
+    /// send240 B / rm/smooth: each socket group's paced socket, then the
+    /// lease socket's (`--send-pacing`): the bytes it must send, its rate,
+    /// its next departure.
+    paced: Vec<super::send_pacing::PacedSocket>,
+    /// rm/smooth: the departure of each GSO run of a paced send, worked out
+    /// in place (room for the largest).
+    departures: Vec<u64>,
 }
 
 impl ForwardPlan {
@@ -1044,6 +1094,7 @@ impl ForwardPlan {
             runs: Vec::with_capacity(RECV_BATCH * paths.max(lease_children).max(1)),
             defer: None,
             paced: Vec::new(),
+            departures: Vec::with_capacity(RECV_BATCH * paths.max(lease_children).max(1)),
         }
     }
 
@@ -1058,6 +1109,7 @@ impl ForwardPlan {
         crate::memory::touch_spare(&mut self.warm);
         crate::memory::touch_spare(&mut self.lease);
         crate::memory::touch_spare(&mut self.lease_warm);
+        crate::memory::touch_spare(&mut self.departures);
         crate::memory::touch_spare(&mut self.runs);
     }
 
@@ -1193,15 +1245,20 @@ fn send_lease_plan(
         runs,
         defer,
         paced,
+        departures,
         ..
     } = plan;
     let now_ns = defer.is_some().then(sys::monotonic_ns).unwrap_or(0);
     if let Some(defer) = defer.as_deref_mut() {
         let fd = lease.fd(class);
-        defer.divert(sends, now_ns, |send| {
+        let kept = defer.divert(sends, now_ns, |send| {
             let child = &snapshot.children[usize::from(send.child)];
             (fd, child.targets[class.index()], batch.data(usize::from(send.message)))
         });
+        // rm/smooth: what the lease socket must send, kept included.
+        if let Some(counter) = paced.last() {
+            counter.bytes.fetch_add(kept, Ordering::Relaxed);
+        }
     }
     if !sends.is_empty() {
         let fd = lease.fd(class);
@@ -1221,7 +1278,7 @@ fn send_lease_plan(
         let started = Instant::now();
         let mut sent = None;
         if use_gso {
-            match sys::send_gso_batch_with(fd, runs, sends.len(), message) {
+            match send_gso_paced(fd, runs, departures, sends.len(), message, paced.last_mut()) {
                 Ok(gso_sent) => {
                     stats
                         .gso_datagrams
@@ -1257,7 +1314,7 @@ fn send_lease_plan(
         }
         // send240, B: the lease socket's egress, for its pacing.
         if let Some(counter) = paced.last() {
-            counter.fetch_add(bytes, Ordering::Relaxed);
+            counter.bytes.fetch_add(bytes, Ordering::Relaxed);
         }
         let mut delivered = sent as u64;
         let (mut would_block, mut errors) = (0_u64, 0_u64);
@@ -1273,7 +1330,12 @@ fn send_lease_plan(
                     (batch.data(usize::from(send.message)), target(send))
                 })
             },
-            |index, outcome| match outcome {
+            |index, outcome| {
+              // rm/smooth: the lease socket's to send, whatever came of it.
+              if let Some(counter) = paced.last() {
+                  counter.bytes.fetch_add(batch.data(usize::from(sends[index].message)).len() as u64, Ordering::Relaxed);
+              }
+              match outcome {
                 sys::RestOutcome::Sent => {
                     delivered += 1;
                     let send = &sends[index];
@@ -1293,6 +1355,7 @@ fn send_lease_plan(
                     }
                 }
                 sys::RestOutcome::Error => errors += 1,
+              }
             },
         );
         if would_block > 0 {
@@ -1482,6 +1545,7 @@ impl RelayDownstreamForwarder {
             runs,
             defer,
             paced,
+            departures,
             ..
         } = plan;
         let use_gso = *gso && class == TrafficClass::Video;
@@ -1495,10 +1559,16 @@ impl RelayDownstreamForwarder {
             });
             for (group, sends) in groups.iter_mut().enumerate() {
                 let fd = self.class_fd(class, group);
-                defer.divert(sends, now_ns, |send| {
+                let kept = defer.divert(sends, now_ns, |send| {
                     let data = batch.data(usize::from(send.message));
                     (fd, self.class_target(class, usize::from(send.path)), data)
                 });
+                // rm/smooth: what the group's socket must send, kept
+                // included (the first build counted only what the kernel
+                // took, so a full paced socket read an egress of 0).
+                if let Some(counter) = paced.get(group) {
+                    counter.bytes.fetch_add(kept, Ordering::Relaxed);
+                }
             }
         }
         for (group, sends) in groups.iter_mut().enumerate() {
@@ -1524,7 +1594,7 @@ impl RelayDownstreamForwarder {
             };
             let mut sent = None;
             if use_gso && *gso {
-                match sys::send_gso_batch_with(fd, runs, sends.len(), message) {
+                match send_gso_paced(fd, runs, departures, sends.len(), message, paced.get_mut(group)) {
                     Ok(gso_sent) => {
                         stats
                             .gso_datagrams
@@ -1568,7 +1638,7 @@ impl RelayDownstreamForwarder {
             self.record_forward_batch(sources, repairs, bytes, elapsed);
             // send240, B: the group's socket's egress, for its pacing.
             if let Some(counter) = paced.get(group) {
-                counter.fetch_add(bytes, Ordering::Relaxed);
+                counter.bytes.fetch_add(bytes, Ordering::Relaxed);
             }
             stats.forwarded[class.index()].fetch_add(sent as u64, Ordering::Relaxed);
             retry.extend(sends[sent..].iter().map(|send| (group, *send)));
@@ -1582,6 +1652,11 @@ impl RelayDownstreamForwarder {
             let data = batch.data(usize::from(send.message));
             let target = self.class_target(class, usize::from(send.path));
             let fd = self.class_fd(class, group);
+            // rm/smooth: a datagram the first call did not take is still
+            // the socket's to send (sent now, kept or refused).
+            if let Some(counter) = paced.get(group) {
+                counter.bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+            }
             if full == Some(fd) {
                 self.errors.fetch_add(1, Ordering::Relaxed);
                 stats.would_block.fetch_add(1, Ordering::Relaxed);

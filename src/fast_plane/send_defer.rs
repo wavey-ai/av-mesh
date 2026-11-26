@@ -484,18 +484,24 @@ impl SendDefer {
         sends: &mut Vec<S>,
         now_ns: u64,
         at: impl Fn(&S) -> (RawFd, SocketAddr, &'a [u8]),
-    ) {
+    ) -> u64 {
         if self.is_empty() && !any_blocked() {
-            return;
+            return 0;
         }
+        // rm/smooth: the bytes taken off the batch (kept, or refused when
+        // there was no room), which the socket still had to send: its
+        // pacing counts them.
+        let mut diverted = 0;
         sends.retain(|send| {
             let (fd, target, datagram) = at(send);
             if !(self.is_waiting(fd, target) || blocked(fd, target)) {
                 return true;
             }
+            diverted += datagram.len() as u64;
             self.keep(fd, target, datagram, Tag::UNTAGGED, now_ns, |_| {});
             false
         });
+        diverted
     }
 
     /// Count a send that found its socket full.

@@ -2579,14 +2579,17 @@ struct Args {
     #[arg(long, env = "NEEDLETAIL_SEND_DEFER_MB", default_value = "auto")]
     send_defer_mb: av_mesh::mem_guard::MemSetting,
 
-    /// send240, B: pace the heavy (video) send sockets of a forwarder (its
-    /// children's, its lease children's) and of an edge (its clients') at
-    /// this many times the node's measured video egress (SO_MAX_PACING_RATE,
-    /// set once a second), so a part to every destination leaves over about
-    /// 1/k of its time at the stream's rate instead of at line rate. Needs
-    /// the fq qdisc on the NIC. 0: off (until a lab A/B).
-    #[arg(long, env = "NEEDLETAIL_SEND_PACING", default_value_t = 0)]
-    send_pacing: u64,
+    /// send240 B, rebuilt in rm/smooth: pace the heavy (video) send
+    /// sockets of a forwarder (its children's, its lease children's) and of
+    /// an edge (its clients') at this factor of what the node must send on
+    /// each (SO_MAX_PACING_RATE, measured and set every 250 ms off the class
+    /// threads), so that what pacing allows the node in all is this factor
+    /// of what it must send: 1.3 bounds the node's burst towards its NIC
+    /// to 1.3 x its rate. Needs the fq qdisc on the NIC; the node reports
+    /// its egress qdisc at start and in /api/node `send_pacing.qdisc`. 0:
+    /// off.
+    #[arg(long, env = "NEEDLETAIL_SEND_PACING", default_value_t = 0.0)]
+    send_pacing: f64,
 
     /// The least rate a paced socket is given, Mbit/s.
     #[arg(
@@ -3786,6 +3789,41 @@ fn bind_edge_class_sockets_with(
     })
 }
 
+/// rm/smooth: say at start which qdisc the node's egress has, and whether
+/// the kernel keeps the pacing asked of it there (`--send-pacing`, the
+/// edge's SO_TXTIME clients): under anything but fq both do nothing.
+fn report_egress_qdisc(
+    pacing: Option<&fast_plane::send_pacing::SendPacing>,
+    factor: f64,
+    client_pace_percent: u32,
+) {
+    let egress = match pacing {
+        Some(pacing) => pacing.read_qdisc(),
+        None => fast_plane::qdisc::egress(),
+    };
+    let kinds = egress
+        .iter()
+        .map(|qdisc| format!("{}={}", qdisc.dev, qdisc.kind))
+        .collect::<Vec<_>>()
+        .join(",");
+    let paces = fast_plane::qdisc::all_pace(&egress);
+    if pacing.is_some() && !paces {
+        warn!(
+            qdisc = %kinds,
+            factor,
+            "--send-pacing is on but the egress qdisc is not fq: the rates are set and NOTHING IS PACED (tc qdisc replace dev <NIC> root fq)"
+        );
+    } else {
+        info!(
+            qdisc = %kinds,
+            paces,
+            send_pacing = factor,
+            client_pace_percent,
+            "egress qdisc (fq keeps --send-pacing rates and the paced clients' departure times; others ignore them)"
+        );
+    }
+}
+
 async fn bind_buffered_udp_ingress(
     bind: SocketAddr,
     requested_bytes: usize,
@@ -4135,11 +4173,12 @@ async fn main() -> Result<()> {
     // send240, B: the heavy send sockets' pacing, set once a second.
     let send_pacing =
         fast_plane::send_pacing::SendPacing::new(args.send_pacing, args.send_pacing_floor_mbit);
+    report_egress_qdisc(send_pacing.as_deref(), args.send_pacing, args.client_udp_video_pace_percent);
     if let Some(pacing) = &send_pacing {
         let _ = fast_plane::send_pacing::NODE.set(Arc::clone(pacing));
         let pacing = Arc::clone(pacing);
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut tick = tokio::time::interval(fast_plane::send_pacing::TURN);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 tick.tick().await;
@@ -48168,6 +48207,8 @@ mod tests {
     mod pull_loop;
     /// Pacing of the heavy lane's sends under fq (send240, B).
     mod send_pacing;
+    /// rm/smooth: the shape of a 4K stream at every node, smooth or burst.
+    mod smooth;
     mod place_heavy;
     mod charge_wire;
     /// Listeners that join around a source restart, at an edge whose copy
