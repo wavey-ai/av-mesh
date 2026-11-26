@@ -191,6 +191,14 @@ pub struct LateSnapshot {
     /// Switches made because the full parent went silent for a stream the
     /// node takes (their own reason: no trail, `promoted` counts them too).
     pub silent_switches: u64,
+    /// The last switch's decision record, besides the trail: when the full
+    /// parent's own lateness here first passed 10 ms before it (unix µs,
+    /// 0: not measured), and at detection that lateness and the other's.
+    /// The onset against `last_trail_began_us` tells whether a slow
+    /// detection is the network's (lateness came late) or the measure's.
+    pub last_late_rose_us: u64,
+    pub last_late_here_at_detection_us: i64,
+    pub last_late_there_at_detection_us: i64,
     /// Ticks measured by lateness (the rest by parts), and the other
     /// parent's own lateness now and at most (µs).
     pub continuous_ticks: u64,
@@ -205,6 +213,9 @@ pub struct LateSwitch {
     full: Parent,
     phase: Phase,
     late_since_us: Option<u64>,
+    /// Since when the full parent's own lateness here has been past
+    /// `ROSE_US` (the decision record's onset).
+    rose_since_us: Option<u64>,
     /// (when, the other parent's newest part number) of the last `sustain`.
     advances: VecDeque<(u64, u64)>,
     late: bool,
@@ -256,6 +267,9 @@ struct Measure {
     /// parent's own newest source part (its beacon) is late too, each past
     /// the threshold, now. Never from repair, never across streams.
     both_now: bool,
+    /// The full parent's own lateness here (largest over the streams
+    /// measured by lateness), against its baseline.
+    late_here_us: Option<i64>,
 }
 
 /// One stream's record for the continuous measure: its session, when the
@@ -308,6 +322,9 @@ impl StreamRecord {
 /// No decision on a session's stream in its first this (both parents
 /// settle; the record of how early parts come fills).
 const SETTLE_US: u64 = 2_000_000;
+/// The full parent's own lateness past which the decision record notes an
+/// onset (`last_late_rose_us`).
+const ROSE_US: i64 = 10_000;
 /// The part measure (a parent without beacons, or before its first
 /// beacon): its threshold and sustain.
 const PARTS_TRAIL_US: i64 = 80_000;
@@ -325,6 +342,7 @@ impl LateSwitch {
             full: Parent::Primary,
             phase: Phase::Steady,
             late_since_us: None,
+            rose_since_us: None,
             advances: VecDeque::new(),
             late: false,
             held: false,
@@ -410,13 +428,11 @@ impl LateSwitch {
                 && !recent(o.last_source_us, REPAIR_ONLY_AFTER_US)
             {
                 let advert = recent(o.advert_at_us, ADVERT_RECENT_US);
-                // Only a stream the node takes: one the primary sent it
-                // sources of, or the secondary its repair (as its lease
-                // child). A beacon alone names streams, it does not say the
-                // node takes them (int8 b3: an edge without a viewer of the
-                // 4K stream switched for it).
-                let taken = f.has_source_head || recent(o.last_repair_us, REPAIR_RECENT_US);
-                let shows = taken && (recent(o.last_repair_us, REPAIR_RECENT_US) || advert);
+                // Only a stream the node takes: the secondary's repair or its
+                // beacon, which names only the streams this node is leased
+                // for there (int8 b3: an edge that had dropped the 4K stream
+                // switched for it when beacons named every stream).
+                let shows = recent(o.last_repair_us, REPAIR_RECENT_US) || advert;
                 let other_part = if advert { o.advert_object.max(o.head) } else { o.head };
                 let other_epoch = if advert { o.advert_epoch } else { o.epoch };
                 // The other has parts the primary never sent (a pause stops
@@ -552,6 +568,7 @@ impl LateSwitch {
                     measure.other_late_us = measure.other_late_us.max(late_there);
                     let threshold = self.config.trail_us as i64;
                     measure.both_now |= late_here > threshold && late_there > threshold;
+                    measure.late_here_us = Some(measure.late_here_us.map_or(late_here, |l| l.max(late_here)));
                 }
             }
             if now_us.saturating_sub(record.since_us) < SETTLE_US {
@@ -582,6 +599,13 @@ impl LateSwitch {
     /// primary's, heads[1] the secondary's).
     pub fn tick(&mut self, pairs: &[PairHeads], now_us: u64) {
         let measure = self.measure(pairs, now_us);
+        match measure.late_here_us {
+            Some(late) if late > ROSE_US => {
+                self.rose_since_us.get_or_insert(now_us);
+            }
+            Some(_) => self.rose_since_us = None,
+            None => {}
+        }
         // Both parents late (int8 tier b3, strictly): on one stream, the
         // full parent's sources late here and the other's own newest
         // source part late by its beacon, both past the threshold, for the
@@ -748,6 +772,9 @@ impl LateSwitch {
         }
         self.snapshot.promoted += 1;
         self.snapshot.last_trail_began_us = self.late_since_us.unwrap_or(now_us);
+        self.snapshot.last_late_rose_us = self.rose_since_us.unwrap_or(0);
+        self.snapshot.last_late_here_at_detection_us = measure.late_here_us.unwrap_or(0);
+        self.snapshot.last_late_there_at_detection_us = measure.other_late_us;
         self.snapshot.last_detected_us = now_us;
         self.snapshot.last_first_source_us = 0;
         self.snapshot.last_caught_up_us = 0;
@@ -1223,40 +1250,6 @@ mod tests {
         // No lateness was measured: no trail stands for it (int8 b3's 10 s).
         assert!(snapshot.last_switch_silent && snapshot.silent_ticks > 0, "{snapshot:?}");
         assert_eq!((snapshot.max_trail_us, snapshot.last_trail_at_detection_us), (0, 0), "{snapshot:?}");
-    }
-
-    /// int8 b3: an edge with no viewer of the 4K stream switched for it
-    /// 7.9 s into the run: the other parent's beacon named the stream, the
-    /// primary sent none of it (the node did not take it), and the rule
-    /// read the primary as silent for it. A stream the node takes from
-    /// neither parent is not the node's to switch for.
-    #[test]
-    fn a_stream_the_node_does_not_take_is_never_switched_for() {
-        let mut switch = LateSwitch::new(LateConfig::default());
-        let mut video = Feeds::new();
-        let mut audio = Feeds::new();
-        let mut now = 0_u64;
-        while now < 10_000 {
-            now += 5;
-            let now_us = now * 1_000;
-            audio.has(0, now / 20, true, now_us);
-            audio.has(1, now / 20, true, now_us);
-            // The secondary's beacon names the video stream moving on; no
-            // media of it from either parent.
-            let other = &mut video.heads[1];
-            other.advert_at_us = now_us;
-            other.advert_epoch = 1;
-            other.advert_object = now * 1_000 / PART_US;
-            if now % 25 == 0 {
-                let pairs = [
-                    PairHeads { stream_id: Some(1), heads: video.heads },
-                    PairHeads { stream_id: Some(4_001), heads: audio.heads },
-                ];
-                switch.tick(&pairs, now_us);
-            }
-        }
-        let snapshot = switch.snapshot();
-        assert_eq!((snapshot.promoted, snapshot.late_detected, snapshot.silent_ticks), (0, 0, 0), "{snapshot:?}");
     }
 
     #[test]

@@ -1574,10 +1574,12 @@ impl Run {
             .iter()
             .map(|(at, s)| {
                 format!(
-                    "t={:.0} ticks {}/{} trail {:.0} other late {:.0} (max {:.0}) | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} | trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms",
+                    "t={:.0} ticks {}/{} trail {:.0} other late {:.0} (max {:.0}) | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} | late rose {:.0} trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms (here {:.0} there {:.0})",
                     ms(*at), s.continuous_ticks, s.measured_ticks, s.trail_us as f64 / 1e3, s.other_late_us as f64 / 1e3, s.max_other_late_us as f64 / 1e3, s.late_detected, s.promoted, s.caught_up, s.demoted, s.reverted, s.held_off, s.both_late, s.restored,
-                    ms(s.last_trail_began_us), ms(s.last_detected_us), ms(s.last_first_source_us), ms(s.last_caught_up_us),
-                    s.last_trail_at_detection_us as f64 / 1e3
+                    ms(s.last_late_rose_us), ms(s.last_trail_began_us), ms(s.last_detected_us), ms(s.last_first_source_us), ms(s.last_caught_up_us),
+                    s.last_trail_at_detection_us as f64 / 1e3,
+                    s.last_late_here_at_detection_us as f64 / 1e3,
+                    s.last_late_there_at_detection_us as f64 / 1e3
                 )
             })
             .collect()
