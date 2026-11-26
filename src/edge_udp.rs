@@ -3581,6 +3581,7 @@ async fn send_datagrams_paced(
     peers: &[SocketAddr],
     pace: Duration,
 ) {
+    // Slices of at least 1 ms (the runtime's timer): never two in one tick.
     let slices = usize::try_from(pace.as_millis()).unwrap_or(1).clamp(1, datagrams.len());
     let per_slice = datagrams.len().div_ceil(slices);
     let started = tokio::time::Instant::now();
@@ -3590,6 +3591,9 @@ async fn send_datagrams_paced(
         }
         send_datagrams(out, config, stats, chunk, peers).await;
     }
+    // The part's whole share: the next part's first slice comes a slice
+    // after this one's last, not at once beside it.
+    tokio::time::sleep_until(started + pace).await;
     let bytes: usize = datagrams.iter().map(Vec::len).sum();
     stats.catchup_parts.fetch_add(1, Ordering::Relaxed);
     stats
@@ -7511,12 +7515,17 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         let mut config = EdgeUdpConfig::with_defaults(1_200, 16);
         config.catchup_rate_permille = DEFAULT_CATCHUP_RATE_PERMILLE;
+        config.batch_send = true;
         let stats = EdgeUdpStats::default();
         let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let _ = socket2::SockRef::from(&receiver).set_recv_buffer_size(256 << 20);
         let peer = receiver.local_addr().unwrap();
         let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
-        let out = ClientOut { socket: &socket, queue: None, journal: None };
+        let _ = socket2::SockRef::from(&*socket).set_send_buffer_size(64 << 20);
+        // The edge's own path: batched sends (sendmmsg, GSO) with the send
+        // queue behind them, as deployed.
+        let queue = SendQueue::start(Arc::clone(&socket), Duration::from_millis(200), Arc::new(EdgeUdpStats::default()));
+        let out = ClientOut { socket: &socket, queue: Some(&queue), journal: None };
         let part: Vec<Vec<u8>> = (0..1_000).map(|_| vec![7_u8; 1_300]).collect();
         let duration = Duration::from_micros(41_667);
         let mut shapes = Vec::new();
@@ -7526,19 +7535,49 @@ mod tests {
                 let receiver = receiver.try_clone().unwrap();
                 let stop = Arc::clone(&stop);
                 std::thread::spawn(move || {
+                    // Kernel receive times (SO_TIMESTAMPNS): what left the
+                    // edge when, not when this thread got to it.
+                    let fd = receiver.as_raw_fd();
+                    let on: libc::c_int = 1;
+                    // SAFETY: a valid fd and an int option.
+                    unsafe {
+                        libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS,
+                            (&on as *const libc::c_int).cast(), std::mem::size_of::<libc::c_int>() as u32);
+                    }
                     receiver.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-                    let _ = receiver.as_raw_fd();
                     let mut buf = [0_u8; 2_048];
+                    let mut control = [0_u64; 8];
                     let mut got = Vec::new();
                     while !stop.load(Ordering::Relaxed) {
-                        if let Ok(len) = receiver.recv(&mut buf) {
-                            got.push((Instant::now(), len));
+                        // SAFETY: zeroed msghdr; pointers outlive the call.
+                        let (len, at_ns) = unsafe {
+                            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+                            let mut header: libc::msghdr = std::mem::zeroed();
+                            header.msg_iov = &mut iov;
+                            header.msg_iovlen = 1;
+                            header.msg_control = control.as_mut_ptr().cast();
+                            header.msg_controllen = 64;
+                            let len = libc::recvmsg(fd, &mut header, 0);
+                            let mut at_ns = 0_u64;
+                            let mut cmsg = libc::CMSG_FIRSTHDR(&header);
+                            while !cmsg.is_null() {
+                                if (*cmsg).cmsg_type == libc::SCM_TIMESTAMPNS {
+                                    let ts: libc::timespec = std::ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast());
+                                    at_ns = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+                                }
+                                cmsg = libc::CMSG_NXTHDR(&header, cmsg);
+                            }
+                            (len, at_ns)
+                        };
+                        if len > 0 {
+                            got.push((at_ns, len as usize));
                         }
                     }
                     got
                 })
             };
             let started = Instant::now();
+            let started_ns = crate::now_unix_us() * 1_000;
             for _ in 0..19 {
                 let pace = paced.then(|| catchup_pace(config, Some(duration), false)).flatten();
                 match pace {
@@ -7550,27 +7589,38 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(100)).await;
             stop.store(true, Ordering::Relaxed);
             let got = reader.join().unwrap();
-            let mut bins: HashMap<u128, u64> = HashMap::new();
+            let first_ns = got.iter().map(|(at, _)| *at).min().unwrap_or(started_ns);
+            let mut bins: HashMap<u64, u64> = HashMap::new();
             for (at, len) in &got {
-                *bins.entry(at.duration_since(started).as_millis()).or_default() += *len as u64;
+                *bins.entry(at.saturating_sub(first_ns) / 1_000_000).or_default() += *len as u64;
             }
-            let span_ms = took.as_millis().max(1) as f64;
+            let span_ms = (took.as_millis().max(1)) as u64;
+            let mut per_ms: Vec<u64> = (0..span_ms).map(|ms| bins.get(&ms).copied().unwrap_or(0)).collect();
+            per_ms.sort_unstable();
             let total: u64 = bins.values().sum();
             let peak = bins.values().copied().max().unwrap_or(0);
-            let mean = total as f64 / span_ms;
+            let p99 = per_ms[((per_ms.len() - 1) as f64 * 0.99) as usize];
+            let mean = total as f64 / span_ms as f64;
             println!(
-                "backlog of 19 parts, paced {paced}: {} datagrams in {took:?}, bytes per 1 ms peak {peak}, mean {mean:.0} ({:.2}x)",
+                "backlog of 19 parts, paced {paced}: {} datagrams in {took:?}, bytes per 1 ms peak {peak}, p99 {p99}, mean {mean:.0} (peak {:.2}x, p99 {:.2}x the mean)",
                 got.len(),
-                peak as f64 / mean.max(1.0)
+                peak as f64 / mean.max(1.0),
+                p99 as f64 / mean.max(1.0)
             );
-            shapes.push((took, peak, mean, got.len()));
+            shapes.push((took, peak, mean, got.len(), p99));
         }
-        let (fast, _, _, _) = shapes[0];
-        let (took, peak, mean, received) = shapes[1];
-        assert!(fast < Duration::from_millis(400), "at once took {fast:?}");
+        let (fast, _, _, _, _) = shapes[0];
+        let (took, peak, mean, received, p99) = shapes[1];
+        // At once the backlog goes as fast as loopback takes it (CPU-bound
+        // here, line rate on a NIC); paced at 2 x the stream (61 kB a ms).
+        assert!(fast * 4 < took * 3, "at once took {fast:?}, paced {took:?}");
         assert_eq!(received, 19_000, "the paced backlog arrived whole");
         assert!(took >= Duration::from_millis(380) && took < Duration::from_millis(480), "{took:?}");
-        assert!((peak as f64) < 2.0 * mean, "peak {peak} mean {mean}");
+        assert!((50_000.0..72_000.0).contains(&mean), "mean {mean} B a ms");
+        // Slices a ms apart; on loopback a 48-datagram slice takes ~0.7 ms
+        // to hand over, so a ms bin can hold parts of two.
+        assert!((p99 as f64) <= 2.5 * mean, "p99 {p99} mean {mean}");
+        assert!((peak as f64) <= 3.0 * mean, "peak {peak} mean {mean}");
         assert_eq!(stats.catchup_parts.load(Ordering::Relaxed), 19);
     }
 
