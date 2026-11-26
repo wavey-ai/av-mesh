@@ -713,6 +713,7 @@ impl ListenerArrivals {
 
     fn push(
         &mut self,
+        flow: u64,
         part: u64,
         arrival: u64,
         bytes: usize,
@@ -725,7 +726,8 @@ impl ListenerArrivals {
             return;
         }
         let line = format!("{part},{arrival},{bytes},{published},{available}\n");
-        if self.output.push(part, Some(line), None, now).is_err() {
+        // Each source session in its own part order, one after the other.
+        if self.output.push_in(flow, part, Some(line), None, now).is_err() {
             self.failed = true;
         }
     }
@@ -819,7 +821,34 @@ impl PartTrack {
         if self.start.is_none() {
             self.start = Some(first);
             self.next_settle = first;
+            // A moved listener's next session is a moved listener's too.
+            if self.moved_from.is_some() {
+                self.moved_from = Some(first);
+            }
         }
+    }
+
+    /// A new source session (the receiver's flow moved on): its parts are
+    /// numbered again, from its first (cmpd9: a sender restarted into the
+    /// same contributor counts from 0). The old session's parts are settled
+    /// up to its newest (the holes it left are missing; nothing of the new
+    /// session fills them), and the track begins again at the new
+    /// session's first part. Before, a new session's parts were the old
+    /// one's numbers: late below its settled part, duplicates above it, and
+    /// none new until the new session passed the old one's newest (a held
+    /// listener then looked silent: `never_resumed`, `anchored_stale`).
+    fn new_session(&mut self, counters: &mut Counters) {
+        if self.start.is_some() {
+            let settled = self.highest.map_or(self.next_settle, |highest| highest + 1);
+            self.settle(settled, counters);
+        }
+        self.got = [0; TRACK_WORDS];
+        self.gap = [0; TRACK_WORDS];
+        self.start = None;
+        self.next_settle = 0;
+        self.highest = None;
+        self.jump = None;
+        self.windows.clear();
     }
 
     fn reset(&mut self, first: u64) {
@@ -1444,6 +1473,8 @@ struct Listener {
     /// flows (source sessions) when it last took a part (joins).
     last_datagram_us: u64,
     flows_seen: u64,
+    /// The receiver's flow (source session) whose parts the track holds.
+    track_flow: u64,
     scheduled: Instant,
     seen: Seen,
     overflows: u32,
@@ -2148,6 +2179,16 @@ fn handle_datagram(
     let interrupt_us = duration_us(drive.config.interrupt);
     while let Some(object) = listener.session.next_object() {
         let settle_parts = listener.settle_parts;
+        // The object's source session: the receiver's flow as it came out.
+        // A new one numbers its parts again (cmpd9): the track and the
+        // arrivals file start it on its own, and the part interval is
+        // measured within it.
+        let flow = listener.session.receiver.flows;
+        if flow != listener.track_flow {
+            listener.track_flow = flow;
+            listener.track.new_session(&mut counters[home]);
+            listener.interval_from = None;
+        }
         match object.kind {
             ObjectKind::Init => {}
             ObjectKind::Gap => {
@@ -2243,6 +2284,7 @@ fn handle_datagram(
                     }
                     if let Some(arrivals) = &mut listener.arrivals {
                         arrivals.push(
+                            flow,
                             object.part,
                             arrival_us,
                             object.payload.len(),
@@ -2256,6 +2298,26 @@ fn handle_datagram(
                 Mark::Late => counters[edge].late += 1,
             },
         }
+    }
+}
+
+/// A listener at the end of the run (before the drain): `never_resumed`
+/// when it had parts and none came for the interruption's length before
+/// `newest_us`, the newest datagram that its worker read; `anchored_stale`
+/// when its edges went on sending it datagrams (WAITs) for a second and
+/// more after its last part (held, not dead: joins), counted whether or not
+/// the worker's other listeners had media (a worker whose listeners were
+/// all held read no media to judge `never_resumed` by).
+fn judge_silence_at_end(listener: &Listener, counters: &mut Vec<Counters>, newest_us: u64, interrupt_us: u64) {
+    let Some((_, at_us, _)) = listener.last_first else {
+        return;
+    };
+    ensure(counters, listener.home);
+    if newest_us.saturating_sub(at_us) >= interrupt_us {
+        counters[listener.home].never_resumed += 1;
+    }
+    if listener.last_datagram_us.saturating_sub(at_us) >= interrupt_us.max(ANCHORED_STALE_US) {
+        counters[listener.home].anchored_stale += 1;
     }
 }
 
@@ -2632,6 +2694,7 @@ impl Listener {
             last_part_at: None,
             last_datagram_us: 0,
             flows_seen: 0,
+            track_flow: 1,
             scheduled: now,
             seen: Seen::default(),
             overflows: 0,
@@ -2823,28 +2886,7 @@ fn worker(
                 listener.highest_at_end = listener.track.highest;
                 // The session keeps its legs and waits for NACK answers.
                 listener.session.hold = true;
-                // Silent at the end: it had parts, and none came for the
-                // interruption's length before the newest datagram that
-                // its worker read.
-                if listener
-                    .last_first
-                    .is_some_and(|(_, at_us, _)| drive.newest_us.saturating_sub(at_us) >= interrupt_us)
-                {
-                    ensure(&mut counters, listener.home);
-                    counters[listener.home].never_resumed += 1;
-                }
-                // Held, not dead (joins): its edges went on sending it
-                // datagrams (WAITs) for a second and more after its last
-                // part. Counted whether or not the worker's other
-                // listeners had media (a worker whose listeners were all
-                // held read no media to judge `never_resumed` by).
-                if listener.last_first.is_some_and(|(_, at_us, _)| {
-                    listener.last_datagram_us.saturating_sub(at_us)
-                        >= interrupt_us.max(ANCHORED_STALE_US)
-                }) {
-                    ensure(&mut counters, listener.home);
-                    counters[listener.home].anchored_stale += 1;
-                }
+                judge_silence_at_end(listener, &mut counters, drive.newest_us, interrupt_us);
             }
         }
         if draining && now >= drain_until {
@@ -4285,6 +4327,93 @@ mod tests {
     }
 
     use crate::client_udp::Control;
+
+    /// cmpd9: a listener held on two edges across two restarts of the
+    /// sender into the same contributor, each new session announced by
+    /// both edges (`OK … s=1 e=`) and numbered from 0 again, the second
+    /// session one part short (part 30 never sent). Every part of every
+    /// session is new, once: none late or a duplicate of the session before;
+    /// the one hole is missing (the third session's part 30 does not fill
+    /// it); a join is booked a session; the listener is neither silent nor
+    /// anchored at the end; its arrivals file holds the sessions one after
+    /// the other, each in part order.
+    #[test]
+    fn a_held_listener_counts_every_part_of_every_renumbered_session() {
+        use crate::client_compact::{encode_part, generation_of_epoch, set_generation};
+        let mut h = Harness::new(2);
+        let dir = std::env::temp_dir().join(format!("load-held-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("arrivals")).unwrap();
+        let mut sampled = h.config.clone();
+        sampled.out_dir = Some(dir.clone());
+        h.listener.arrivals = Some(ListenerArrivals::open(&sampled, 0, 0));
+        let epochs = [1_795_659_843_000_000_u64, 1_795_659_947_000_000, 1_795_660_046_000_000];
+        // Each session: its parts (first, end), the part never sent.
+        let sessions: [(u64, u64, Option<u64>); 3] = [(100, 400, None), (0, 300, Some(30)), (0, 300, None)];
+        let mut ms = 10.0;
+        let mut newest_us = 0;
+        for (index, (&(first, end, hole), &epoch)) in sessions.iter().zip(&epochs).enumerate() {
+            if index > 0 {
+                // The sender's restart: a pause, then each edge announces
+                // the new session.
+                ms += 400.0;
+                for from in 0..2 {
+                    let announce = Control::Subscribed {
+                        stream_id: STREAM,
+                        next_part: 0,
+                        compact: true,
+                        waiting: false,
+                        restarted: true,
+                        session: Some(epoch),
+                    }
+                    .encode();
+                    h.datagram(from, &announce, ms);
+                }
+            }
+            for part in first..end {
+                ms += 1.0;
+                if Some(part) == hole {
+                    continue;
+                }
+                for from in 0..2 {
+                    let at = ms + 0.3 * from as f64;
+                    let (_, now_us) = h.at(at);
+                    let mut datagram = encode_part(part, now_us - 300, &[part as u8; 56]).unwrap();
+                    set_generation(&mut datagram, generation_of_epoch(epoch));
+                    h.datagram(from, &datagram, at);
+                    newest_us = now_us;
+                }
+            }
+        }
+        // The end of the run, as the worker ends it.
+        let mut counters = std::mem::take(&mut h.counters);
+        judge_silence_at_end(&h.listener, &mut counters, newest_us, 30_000);
+        let highest = h.listener.track.highest.unwrap();
+        h.listener.track.settle(highest + 1, &mut counters[0]);
+        let mut total = Counters::default();
+        for edge in &counters {
+            total.merge(edge);
+        }
+        let file = h.listener.arrivals.as_mut().unwrap().finish().unwrap();
+        let written: Vec<u64> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .skip(1)
+            .map(|line| line.split(',').next().unwrap().parse().unwrap())
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let taken = 300 + 299 + 300;
+        assert_eq!(
+            (total.parts, total.late, total.missing, total.resets),
+            (taken, 0, 1, 0),
+            "parts, late, missing, resets"
+        );
+        assert_eq!(total.duplicates, taken, "the second edge's copies alone");
+        assert_eq!(total.session_join.count(), 3, "a join a session");
+        assert_eq!((total.never_resumed, total.anchored_stale), (0, 0));
+        let wanted: Vec<u64> = (100..400).chain((0..300).filter(|part| *part != 30)).chain(0..300).collect();
+        assert_eq!(written.len(), wanted.len());
+        assert!(written == wanted, "the arrivals file: the sessions one after the other");
+    }
 
     #[test]
     fn the_gap_histogram_takes_first_arrivals_only() {

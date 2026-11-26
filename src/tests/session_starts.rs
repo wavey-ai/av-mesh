@@ -13,12 +13,22 @@
 //! lane and stream size: every one of a session's first 100 parts (from the
 //! subscriber's first, or the session's first for a held subscriber) comes
 //! once, in order, within the playout bound of its publication.
+//!
+//! cmpd9 (the referee's held sessions on Linode): the held 4K viewers'
+//! reports and files kept only their first session. The receiver took the
+//! later sessions, but `needletail-udp-client` recorded parts by number
+//! alone: a later session's parts, numbered from 0 again, were duplicates
+//! of the session before in its ledger (no silence ended, no part counted)
+//! and "late" in its ordered files (in neither). The record rule here:
+//! every part the receiver takes is in the record, each session's parts in
+//! their order, the sessions one after the other, none a duplicate.
 
 use super::fast_lane::{packaged_envelope, LaneEdge, Packaging};
 use super::fast_lease::loopback;
 use super::*;
 use av_mesh::client_director::{LegEvent, LegKey, LegStart, SessionLegs, StartFrom};
 use av_mesh::client_session::{SessionConfig, UdpSession};
+use av_mesh::client_record::{Mark, OrderedOutput, PartLedger, ORDER_LIMITS};
 use av_mesh::client_udp::ObjectKind as UdpObjectKind;
 use std::sync::atomic::AtomicBool;
 
@@ -80,6 +90,12 @@ struct Taken {
     /// The lane of each of `parts`.
     lanes: Vec<av_mesh::client_udp::Lane>,
     events: Vec<LegEvent>,
+    /// What `needletail-udp-client` records of the same parts: its ledger
+    /// and its ordered arrivals file (a line `length,part` a part).
+    ledger: Option<PartLedger>,
+    duplicates: u64,
+    file: Vec<u8>,
+    sessions_written: u64,
 }
 
 async fn subscribe(edge: SocketAddr, stop: Arc<AtomicBool>) -> Taken {
@@ -96,6 +112,8 @@ async fn subscribe(edge: SocketAddr, stop: Arc<AtomicBool>) -> Taken {
         outbox.push((to, datagram.to_vec()))
     });
     let mut taken = Taken::default();
+    let mut ledger = PartLedger::new(av_mesh::client_compact::STALE_PARTS);
+    let mut output = OrderedOutput::new(Some(Vec::new()), None::<Vec<u8>>, ORDER_LIMITS);
     let mut buf = vec![0_u8; 65_536];
     loop {
         for (to, datagram) in outbox.drain(..) {
@@ -125,10 +143,20 @@ async fn subscribe(edge: SocketAddr, stop: Arc<AtomicBool>) -> Taken {
         });
         let mut pushed = session.receiver.last_lane.take();
         while let Some(object) = session.next_object() {
+            let flow = session.receiver.flows;
             let lane = pushed.take().unwrap_or(av_mesh::client_udp::Lane::Compact);
             if object.kind == UdpObjectKind::Part {
                 taken.parts.push((object.part, object.payload.len(), Instant::now()));
                 taken.lanes.push(lane);
+                // As the client records it.
+                if ledger.receive_in(flow, object.part) == Mark::Duplicate {
+                    taken.duplicates += 1;
+                    continue;
+                }
+                let line = format!("{},{}\n", object.payload.len(), object.part);
+                output
+                    .push_in(flow, object.part, Some(line), None, Instant::now())
+                    .unwrap();
             }
         }
     }
@@ -136,14 +164,18 @@ async fn subscribe(edge: SocketAddr, stop: Arc<AtomicBool>) -> Taken {
     for (to, datagram) in outbox.drain(..) {
         let _ = socket.send_to(&datagram, to).await;
     }
+    taken.sessions_written = output.finish().unwrap().sessions;
+    taken.ledger = Some(ledger);
+    taken.file = output.into_files().0.unwrap_or_default();
     taken
 }
 
 /// Three sessions of the stream, each numbered from 0, a subscriber that
 /// joins 40 parts into the first and is held across the others. The
-/// problems found, empty when every judged part came once, in order and
-/// within the bound.
-async fn run(lane: Lane, ip: u8) -> Vec<String> {
+/// problems found: of the starts (empty when every judged part came once,
+/// in order and within the bound) and of the client's record (empty when
+/// it holds every part taken, see [`record_problems`]).
+async fn run(lane: Lane, ip: u8) -> (Vec<String>, Vec<String>) {
     // The tee short of time on the large-part lane, as on a busy edge: its
     // commits come a part behind the fast plane.
     let edge = LaneEdge::start_configured(loopback(ip), Duration::ZERO, 64, true, |config| {
@@ -250,6 +282,68 @@ async fn run(lane: Lane, ip: u8) -> Vec<String> {
     {
         problems.push(format!("{}: {:?}", lane.name, taken.events));
     }
+    let record = record_problems(lane, &taken);
+    (problems, record)
+}
+
+/// What the client's record lacks of what its receiver took: the arrivals
+/// file must hold each session's parts taken, in part order, the sessions
+/// one after the other; the ledger must count every part taken once, by
+/// session, and none a duplicate.
+fn record_problems(lane: Lane, taken: &Taken) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut wanted: Vec<(usize, u64)> = Vec::new();
+    let mut per_session = Vec::new();
+    for session in 0..SESSIONS {
+        let len = len_of(lane, session);
+        let mut numbers: Vec<u64> = taken
+            .parts
+            .iter()
+            .filter(|(_, got, _)| *got == len)
+            .map(|(part, _, _)| *part)
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        per_session.push(numbers.len() as u64);
+        wanted.extend(numbers.into_iter().map(|part| (len, part)));
+    }
+    let written: Vec<(usize, u64)> = String::from_utf8_lossy(&taken.file)
+        .lines()
+        .filter_map(|line| {
+            let (len, part) = line.split_once(',')?;
+            Some((len.parse().ok()?, part.parse().ok()?))
+        })
+        .collect();
+    let in_file: Vec<usize> = (0..SESSIONS)
+        .map(|session| written.iter().filter(|(len, _)| *len == len_of(lane, session)).count())
+        .collect();
+    if written != wanted {
+        problems.push(format!(
+            "{}: the arrivals file is not the parts taken, by session in part order: taken by session {per_session:?}, in the file {in_file:?}",
+            lane.name
+        ));
+    }
+    let Some(ledger) = &taken.ledger else {
+        return problems;
+    };
+    let by_session: Vec<u64> = ledger.sessions().iter().map(|s| s.received_parts).collect();
+    if taken.duplicates != 0
+        || ledger.received() != per_session.iter().sum::<u64>()
+        || by_session != per_session
+    {
+        problems.push(format!(
+            "{}: the ledger: {} duplicates, received {} by session {by_session:?}; taken by session {per_session:?}",
+            lane.name,
+            taken.duplicates,
+            ledger.received()
+        ));
+    }
+    if taken.sessions_written != SESSIONS {
+        problems.push(format!(
+            "{}: the file wrote {} sessions",
+            lane.name, taken.sessions_written
+        ));
+    }
     problems
 }
 
@@ -257,7 +351,17 @@ async fn run(lane: Lane, ip: u8) -> Vec<String> {
 /// once, in order, within the playout bound, on both lanes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_starts_on_the_fast_lane_in_order_and_on_time() {
-    let mut problems = run(COMPACT, 110).await;
-    problems.extend(run(RAPTORQ, 111).await);
+    let mut problems = run(COMPACT, 110).await.0;
+    problems.extend(run(RAPTORQ, 111).await.0);
+    assert!(problems.is_empty(), "{problems:#?}");
+}
+
+/// cmpd9: a viewer held across two restarts of the sender, each session
+/// numbered from 0 (the first joined at its part 40): the client's ledger
+/// and arrivals file hold every part its receiver took, by session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_viewer_s_record_keeps_every_session_s_parts() {
+    let mut problems = run(COMPACT, 112).await.1;
+    problems.extend(run(RAPTORQ, 113).await.1);
     assert!(problems.is_empty(), "{problems:#?}");
 }

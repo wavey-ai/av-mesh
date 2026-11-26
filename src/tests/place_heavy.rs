@@ -61,6 +61,13 @@ static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// more than the 64 of place240's scenes).
 static EDGE_CAPACITY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(64);
 
+/// An upstream hole at one edge (cmpd9): frames `HOLE_FROM..HOLE_TO` of a
+/// source session of a named epoch are not sent to edge `HOLE_EDGE` (an
+/// index; `usize::MAX`: none), as an edge whose parents both lost them.
+static HOLE_EDGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+static HOLE_FROM: AtomicU64 = AtomicU64::new(0);
+static HOLE_TO: AtomicU64 = AtomicU64::new(0);
+
 /// The 4K rate of the test that runs (0: `PH_MBPS`, else 247 Mbit/s).
 static RATE_BPS: AtomicU64 = AtomicU64::new(0);
 
@@ -113,7 +120,7 @@ fn pin_source_thread() {
 
 /// The canonical envelope of 4K frame `sequence` of `media_bytes`, as
 /// av-contrib builds it, packaged and published at `published_us`.
-fn frame_envelope(sequence: u64, media_bytes: usize, published_us: u64) -> Vec<u8> {
+fn frame_envelope(sequence: u64, media_bytes: usize, published_us: u64, epoch: u64) -> Vec<u8> {
     let mut media = vec![0_u8; media_bytes];
     for (index, byte) in media.iter_mut().enumerate() {
         *byte = ((index as u64 * 31 + sequence * 7) % 251) as u8;
@@ -132,7 +139,7 @@ fn frame_envelope(sequence: u64, media_bytes: usize, published_us: u64) -> Vec<u
         "default",
         STREAM.to_string(),
         "muxed-fmp4",
-        0,
+        epoch,
         0,
         sequence,
         1,
@@ -182,9 +189,9 @@ fn frame_envelope(sequence: u64, media_bytes: usize, published_us: u64) -> Vec<u
 /// (forwarder 2), as the forwarders send a video stream.
 type Symbols = (Vec<Vec<u8>>, Vec<Vec<u8>>);
 
-fn frame_symbols(sequence: u64, published_us: u64) -> Symbols {
+fn frame_symbols(sequence: u64, published_us: u64, epoch: u64) -> Symbols {
     let media_bytes = (rate_bps() / 8 / FPS) as usize;
-    let envelope = frame_envelope(sequence, media_bytes, published_us);
+    let envelope = frame_envelope(sequence, media_bytes, published_us, epoch);
     let sources = envelope.len().div_ceil(usize::from(SYMBOL)) as u32;
     fast_test_symbols(
         &envelope,
@@ -228,6 +235,16 @@ impl Source {
     }
 
     fn start(edges: Arc<StdMutex<Vec<Option<Arc<LaneEdge>>>>>, published: Arc<AtomicU64>) -> Self {
+        Self::start_in(edges, published, 0)
+    }
+
+    /// A source session of source epoch `epoch`, its frames numbered from
+    /// 0 (a sender started again into the same contributor: cmpd9).
+    fn start_in(
+        edges: Arc<StdMutex<Vec<Option<Arc<LaneEdge>>>>>,
+        published: Arc<AtomicU64>,
+        epoch: u64,
+    ) -> Self {
         let start_us = now_unix_us() + 300_000;
         let start = Instant::now() + Duration::from_millis(300);
         let made: Arc<(StdMutex<BTreeMap<u64, (u64, Symbols)>>, Condvar)> = Arc::default();
@@ -256,7 +273,7 @@ impl Source {
                             // earliest: a source that cannot keep up on a busy
                             // box sends fewer frames, not late ones.
                             let stamp = due.max(now_unix_us());
-                            let symbols = frame_symbols(sequence, stamp);
+                            let symbols = frame_symbols(sequence, stamp, epoch);
                             let (map, ready) = &*made;
                             map.lock().unwrap().insert(sequence, (stamp, symbols));
                             ready.notify_all();
@@ -304,7 +321,14 @@ impl Source {
                             };
                             let running_edges: Vec<Arc<LaneEdge>> =
                                 edges.lock().unwrap().iter().flatten().cloned().collect();
-                            for edge in &running_edges {
+                            let hole = (epoch != 0
+                                && (HOLE_FROM.load(Ordering::Relaxed)..HOLE_TO.load(Ordering::Relaxed))
+                                    .contains(&sequence))
+                            .then(|| HOLE_EDGE.load(Ordering::Relaxed));
+                            for (index, edge) in running_edges.iter().enumerate() {
+                                if hole == Some(index) {
+                                    continue;
+                                }
                                 for symbol in &symbols.0 {
                                     send_from(edge.forwarder_fd(0), symbol, edge.relay_port(0, true));
                                 }
@@ -806,6 +830,21 @@ impl Region {
         self.source = Some(Source::start(Arc::clone(&self.edges), Arc::clone(&self.published)));
     }
 
+    /// The 4K sender stops, and after `pause` starts again into the same
+    /// contributor: a new source session of epoch `epoch`, its frames
+    /// numbered from 0 (the referee's restart, cmpd9). The frames the old
+    /// session sent: its newest sequence.
+    async fn restart_video(&mut self, epoch: u64, pause: Duration) -> Option<u64> {
+        let sent = self.source.take().map(|source| {
+            source.stop();
+            self.published.load(Ordering::Relaxed)
+        });
+        tokio::time::sleep(pause).await;
+        self.published.store(0, Ordering::Relaxed);
+        self.source = Some(Source::start_in(Arc::clone(&self.edges), Arc::clone(&self.published), epoch));
+        sent
+    }
+
     /// The audio publisher holds its parts for `hold`, then sends them.
     fn stall_audio(&self, hold: Duration) {
         self.audio_hold
@@ -909,6 +948,12 @@ struct Run {
     /// Each part's first arrival: kernel receive time (Unix µs) and the
     /// node of the leg that brought it.
     parts: BTreeMap<u64, (u64, String)>,
+    /// The same by source session (the receiver's flow, cmpd9: a new one
+    /// numbers its parts from 0 again): each part's first arrival, its
+    /// leg's node and the lane of the datagram that completed it.
+    by_flow: BTreeMap<(u64, u64), (u64, String, Option<av_mesh::client_udp::Lane>)>,
+    /// Each replacement's time (Unix µs).
+    replaced_at_us: Vec<u64>,
     replacements: Vec<Replacement>,
     stats: av_mesh::client_director::DirectorStats,
     /// The node of its first live leg, and every node it held.
@@ -1070,9 +1115,14 @@ async fn view(
             .iter()
             .find(|leg| leg.addr == peer)
             .map_or_else(String::new, |leg| leg.node.clone());
+        let mut lane = session.receiver.last_lane.take();
         while let Some(object) = session.next_object() {
             if object.kind == UdpObjectKind::Part {
                 run.parts.entry(object.part).or_insert((kernel_us, node.clone()));
+                let flow = session.receiver.flows;
+                run.by_flow
+                    .entry((flow, object.part))
+                    .or_insert((kernel_us, node.clone(), lane.take()));
             }
         }
     }
@@ -1089,6 +1139,10 @@ async fn view(
         }
     }
     run.replacements = director.replacements.clone();
+    let unix = |at: Instant| {
+        now_unix_us().saturating_sub(Instant::now().saturating_duration_since(at).as_micros() as u64)
+    };
+    run.replaced_at_us = run.replacements.iter().map(|replacement| unix(replacement.at)).collect();
     run.stats = director.stats.clone();
     run.degraded_late = session.degraded_late;
     run.degraded_missing = session.degraded_missing;
@@ -1886,5 +1940,180 @@ async fn heavy_viewers_are_admitted_in_every_session_with_the_rate_known() {
             assert!(first <= 1_000.0, "admitted and playing within a second: {line:#}");
             assert_eq!(viewer["missing"], 0, "{line:#}");
         }
+    }
+}
+
+/// cmpd9's shortfall in process: two 4K viewers held on two edges (two
+/// paths, place240's rules on) across two restarts of the sender into the
+/// same contributor, each new session numbered from 0 after a pause of
+/// 3.4 s (the referee's: +100 s and +200 s, 3.4 s from the old session's
+/// last part to the new one's first). Per viewer and session: the parts
+/// sent that it lacks (from its first part in the first session, from 0
+/// in the others), the lane and leg of each session's first parts, and its
+/// moves. The target: none missing.
+async fn held_across_restarts(
+    base: u8,
+    mbps: u64,
+    session: Duration,
+    pause: Duration,
+    throttle: Duration,
+    hole: Option<(u64, u64)>,
+) -> Vec<serde_json::Value> {
+    RATE_BPS.store(mbps * 1_000_000, Ordering::Relaxed);
+    let mut region = Region::start_with(base, 2, true, 600_000_000, None, false).await;
+    let epochs: Vec<u64> = (0..3).map(|index| now_unix_us() + index * 100_000_000).collect();
+    region.restart_video(epochs[0], Duration::ZERO).await;
+    until("the stream runs at every edge", Duration::from_secs(10), || {
+        region.published.load(Ordering::Relaxed) > 2 * FPS
+    })
+    .await;
+    wait_heavy_and_rate(&region).await;
+    let sids: Vec<String> = (1..=2).map(|index| format!("held-4k-{index}")).collect();
+    let viewers = Crowd::join(&region, &sids, STREAM, true, Duration::from_millis(50)).await;
+    let mut starts_us = vec![now_unix_us()];
+    let mut sent = Vec::new();
+    tokio::time::sleep(session).await;
+    if let Some((from, to)) = hole {
+        HOLE_FROM.store(from, Ordering::Relaxed);
+        HOLE_TO.store(to, Ordering::Relaxed);
+        HOLE_EDGE.store(0, Ordering::Relaxed);
+    }
+    for epoch in &epochs[1..] {
+        sent.push(region.restart_video(*epoch, pause).await.unwrap());
+        // The new session's first frame goes 300 ms after its source starts.
+        starts_us.push(now_unix_us() + 300_000);
+        if throttle.is_zero() {
+            tokio::time::sleep(session).await;
+        } else {
+            // The first edge's sends held back at the session's start: its
+            // first parts late (as the cache-fed lane's were, cmpd9).
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            region.slots[0].proxy.throttle(350);
+            tokio::time::sleep(throttle).await;
+            region.slots[0].proxy.throttle(0);
+            tokio::time::sleep(session.saturating_sub(throttle + Duration::from_millis(300))).await;
+        }
+    }
+    HOLE_EDGE.store(usize::MAX, Ordering::Relaxed);
+    sent.push(region.source.take().map(|source| {
+        source.stop();
+        region.published.load(Ordering::Relaxed)
+    }).unwrap());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let logs: Vec<Vec<String>> = viewers.lives.iter().map(|live| live.log.lock().unwrap().clone()).collect();
+    let runs = viewers.finish().await;
+    let mut lines = Vec::new();
+    for index in 0..region.slots.len() {
+        let stats = &region.edge(index).stats;
+        let get = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        lines.push(serde_json::json!({
+            "edge": index + 1,
+            "holes_past_playout": get(&stats.holes_past_playout),
+            "playout_skipped_parts": get(&stats.playout_skipped_parts),
+            "gaps": get(&stats.gaps),
+            "nack_parts": get(&stats.nack_parts),
+            "nack_resent": get(&stats.nack_resent),
+            "nack_refused": get(&stats.nack_refused),
+            "session_restarts": get(&stats.session_restarts),
+            "parts": get(&stats.parts),
+        }));
+    }
+    region.shutdown().await;
+    for (run, log) in runs.iter().zip(&logs) {
+        let flows: Vec<u64> = {
+            let mut flows: Vec<u64> = run.by_flow.keys().map(|(flow, _)| *flow).collect();
+            flows.dedup();
+            flows
+        };
+        let mut sessions = Vec::new();
+        for (index, flow) in flows.iter().enumerate() {
+            let parts: BTreeMap<u64, &(u64, String, Option<av_mesh::client_udp::Lane>)> = run
+                .by_flow
+                .range((*flow, 0)..=(*flow, u64::MAX))
+                .map(|((_, part), got)| (*part, got))
+                .collect();
+            let first = if index == 0 { parts.keys().next().copied().unwrap_or(0) } else { 0 };
+            let last = sent.get(index).copied().unwrap_or(0);
+            let missing: Vec<u64> = (first..=last).filter(|part| !parts.contains_key(part)).collect();
+            let start_us = starts_us.get(index).copied().unwrap_or(0);
+            let firsts: Vec<String> = parts
+                .iter()
+                .take(6)
+                .map(|(part, (at, node, lane))| {
+                    format!("{part}@{}ms {node} {lane:?}", (*at as i64 - start_us as i64) / 1_000)
+                })
+                .collect();
+            // Around the missing parts: each part's arrival, leg and lane.
+            let detail: Vec<String> = match (missing.first(), missing.last()) {
+                (Some(low), Some(high)) => (low.saturating_sub(6)..=high + 6)
+                    .map(|part| match parts.get(&part) {
+                        Some((at, node, lane)) => format!(
+                            "{part}@{}ms {node} {lane:?}",
+                            (*at as i64 - start_us as i64) / 1_000
+                        ),
+                        None => format!("{part} MISSING"),
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            sessions.push(serde_json::json!({
+                "detail": detail,
+                "flow": flow, "first": first, "last_sent": last, "taken": parts.len(),
+                "missing": missing.len(), "missing_parts": missing.iter().take(40).collect::<Vec<_>>(),
+                "first_parts": firsts,
+            }));
+        }
+        let moves: Vec<String> = run
+            .replacements
+            .iter()
+            .zip(&run.replaced_at_us)
+            .map(|(replacement, at)| {
+                let since = starts_us.iter().rposition(|start| start <= at).unwrap_or(0);
+                format!(
+                    "{} {}->{} {:?} session {} +{} ms",
+                    replacement.reason,
+                    replacement.from,
+                    replacement.to,
+                    replacement.kind,
+                    since + 1,
+                    (*at as i64 - starts_us[since] as i64) / 1_000
+                )
+            })
+            .collect();
+        lines.push(serde_json::json!({
+            "sid": run.sid, "flows": flows.len(), "sessions": sessions, "moves": moves,
+            "legs_log": log.iter().rev().take(12).rev().collect::<Vec<_>>(),
+            "degraded_late": run.degraded_late, "degraded_missing": run.degraded_missing,
+        }));
+    }
+    lines
+}
+
+/// cmpd9: see [`held_across_restarts`]. `CMPD9_MBPS` (60), `CMPD9_SESSION_S`
+/// (10) and `CMPD9_PAUSE_MS` (3,400) set the scene; `CMPD9_THROTTLE_MS`
+/// holds the first edge's sends at each new session's start, and
+/// `CMPD9_HOLE_PARTS` leaves that many frames from 100 of each new session
+/// out of the first edge's feed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "an experiment: run it alone"]
+async fn held_4k_viewers_across_sender_restarts() {
+    let _turn = SERIAL.lock().await;
+    let env = |name: &str, default: u64| {
+        std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+    };
+    let lines = held_across_restarts(
+        53,
+        env("CMPD9_MBPS", 60),
+        Duration::from_secs(env("CMPD9_SESSION_S", 10)),
+        Duration::from_millis(env("CMPD9_PAUSE_MS", 3_400)),
+        Duration::from_millis(env("CMPD9_THROTTLE_MS", 0)),
+        match env("CMPD9_HOLE_PARTS", 0) {
+            0 => None,
+            parts => Some((100, 100 + parts)),
+        },
+    )
+    .await;
+    for line in &lines {
+        println!("{}", serde_json::to_string(line).unwrap());
     }
 }

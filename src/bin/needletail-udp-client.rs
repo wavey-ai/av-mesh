@@ -35,7 +35,8 @@
 use anyhow::{anyhow, bail, Context, Result};
 use av_mesh::client_compact::NackTiming;
 use av_mesh::client_record::{
-    BoundedSamples, Mark, PartLedger, PartsWriter, WriterReport, ORDER_LIMITS, QUEUE_BYTES,
+    BoundedSamples, Mark, PartLedger, PartsWriter, SessionParts, WriterReport, ORDER_LIMITS,
+    QUEUE_BYTES,
 };
 use av_mesh::client_director::{
     Action, Director, DirectorConfig, LegEvent, LegKey, LegStart, LegView, Replacement,
@@ -1105,6 +1106,9 @@ struct Report {
     /// field the edge counts was absent here): the receiver's flows less
     /// one.
     session_restarts: u64,
+    /// Each source session's parts (cmpd9: a held viewer's later sessions
+    /// number their parts from 0 again; the counts above are the sum).
+    sessions: Vec<SessionParts>,
     /// Place240 rules 3 and 4.
     quality: QualityReport,
     /// rm/cpuadmit: asks put off by the load back-off (a refusal for load,
@@ -1895,6 +1899,9 @@ async fn main() -> Result<()> {
             host_ms.push(arrival_us.saturating_sub(kernel) as f64 / 1_000.0);
         }
         while let Some(object) = session.next_object() {
+            // The object's source session: the receiver's flow as it came
+            // out (the session judges its quality by the same).
+            let flow = session.receiver.flows;
             let PartObject {
                 kind,
                 part,
@@ -1915,13 +1922,13 @@ async fn main() -> Result<()> {
                     if drain_last.is_some_and(|last| part > last) => {}
                 ObjectKind::Gap => {
                     drain_missing.remove(&part);
-                    ledger.gap(part);
+                    ledger.gap_in(flow, part);
                 }
                 ObjectKind::Part => {
                     drain_missing.remove(&part);
                     // A part that came after its gap (the edge got it
                     // late) is received, not a gap.
-                    match ledger.receive(part) {
+                    match ledger.receive_in(flow, part) {
                         Mark::New => {}
                         Mark::Duplicate => {
                             duplicates += 1;
@@ -1995,7 +2002,7 @@ async fn main() -> Result<()> {
                             arrivals_line(part, &arrival, &nodes.names)
                         });
                         let bytes = args.write_parts.is_some().then(|| payload.clone());
-                        writer.send(part, line, bytes);
+                        writer.send_in(flow, part, line, bytes);
                     }
                     if args.verify_http {
                         match edge.map(|index| nodes.names[index].clone()) {
@@ -2096,8 +2103,9 @@ async fn main() -> Result<()> {
     };
 
     // Missing parts are counted from the session's floor: its first part
-    // delivered (B 3.1); a jump past the receiver's window is one gap.
-    let accounted = ledger.account();
+    // delivered (B 3.1); a jump past the receiver's window is one gap; each
+    // source session on its own, summed.
+    let accounted = ledger.run_account();
     let (first, last) = accounted.span.unzip();
     let expected = accounted.expected;
     let span_s = match (first_published_us, last_published_us) {
@@ -2229,6 +2237,7 @@ async fn main() -> Result<()> {
         refusing_legs: session.refusing_legs,
         stalled_legs: session.stalled_legs,
         session_restarts: receiver.flows.saturating_sub(1),
+        sessions: ledger.sessions(),
         quality: QualityReport::of(&director.stats.quality, &session),
         busy_reasks: director.stats.busy_reasks,
         backoff_ms: director.stats.backoff_ms,
