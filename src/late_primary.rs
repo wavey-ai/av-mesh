@@ -60,14 +60,14 @@ pub enum Parent {
 }
 
 impl Parent {
-    const fn index(self) -> usize {
+    pub(crate) const fn index(self) -> usize {
         match self {
             Self::Primary => 0,
             Self::Secondary => 1,
         }
     }
 
-    const fn other(self) -> Self {
+    pub(crate) const fn other(self) -> Self {
         match self {
             Self::Primary => Self::Secondary,
             Self::Secondary => Self::Primary,
@@ -97,9 +97,9 @@ pub struct LateConfig {
 impl Default for LateConfig {
     fn default() -> Self {
         Self {
-            trail_us: 80_000,
-            sustain_us: 150_000,
-            min_parts: 3,
+            trail_us: 40_000,
+            sustain_us: 75_000,
+            min_parts: 2,
             catch_up_us: 1_000_000,
             hold_us: 5_000_000,
             revert_hold_us: 30_000_000,
@@ -175,6 +175,17 @@ pub struct LateSnapshot {
     pub last_first_source_us: u64,
     pub last_caught_up_us: u64,
     pub last_trail_at_detection_us: i64,
+    /// The oldest part the last replay was asked from (`ReplayFrom`).
+    pub last_replay_from: u64,
+    /// Switches whose demotion the old primary did not heed (its sources
+    /// kept coming a second on): the switch kept it full and ended after
+    /// the hold.
+    pub demote_unheeded: u64,
+    /// Ticks measured by lateness (the rest by parts), and the other
+    /// parent's own lateness now and at most (µs).
+    pub continuous_ticks: u64,
+    pub other_late_us: i64,
+    pub max_other_late_us: i64,
 }
 
 /// The decision of one node.
@@ -203,6 +214,9 @@ pub struct LateSwitch {
     /// Per parent: its last measured slack was below its baseline by more
     /// than the trail (kept across ticks without a new object).
     slack_fell: [bool; 2],
+    streams: Vec<StreamRecord>,
+    /// The old primary did not heed its demotion this switch.
+    primary_kept: bool,
     snapshot: LateSnapshot,
 }
 
@@ -215,7 +229,62 @@ struct Measure {
     other_advances: u64,
     /// Of every stream the full parent sends sources of: its newest source.
     full_last_source_us: u64,
+    /// Every stream measured was measured by lateness, not by parts.
+    continuous: bool,
+    /// The other parent's own lateness (continuous only): a parent late
+    /// itself is not one to switch to.
+    other_late_us: i64,
+    /// The other parent's newest source of a stream the full one sends.
+    other_last_source_us: u64,
 }
+
+/// One stream's record for the continuous measure: its session, when the
+/// session was first seen (no decision in its first `SETTLE_US`), the
+/// newest source part of the full parent and the part interval, and the
+/// best slack (deadline minus arrival) of each second of the last ten, at
+/// this node (the full parent's sources) and at the parents (their
+/// beacons): how early a part comes when nothing is late.
+#[derive(Debug, Clone, Default)]
+struct StreamRecord {
+    stream_id: u64,
+    epoch: u64,
+    since_us: u64,
+    last_part: Option<(u64, u64)>,
+    interval_us: u64,
+    best_here: [(u64, i64); 10],
+    best_there: [(u64, i64); 10],
+}
+
+impl StreamRecord {
+    fn note(best: &mut [(u64, i64); 10], now_us: u64, slack: i64) {
+        let second = now_us / 1_000_000;
+        let slot = &mut best[(second % 10) as usize];
+        if slot.0 != second + 1 {
+            *slot = (second + 1, slack);
+        } else {
+            slot.1 = slot.1.max(slack);
+        }
+    }
+
+    fn best(best: &[(u64, i64); 10], now_us: u64) -> Option<i64> {
+        let second = now_us / 1_000_000;
+        best.iter()
+            .filter(|(at, _)| *at > 0 && second.saturating_sub(*at - 1) < 10)
+            .map(|(_, slack)| *slack)
+            .max()
+    }
+}
+
+/// No decision on a session's stream in its first this (both parents
+/// settle; the record of how early parts come fills).
+const SETTLE_US: u64 = 2_000_000;
+/// The part measure (a parent without beacons, or before its first
+/// beacon): its threshold and sustain.
+const PARTS_TRAIL_US: i64 = 80_000;
+const PARTS_SUSTAIN_US: u64 = 150_000;
+const PARTS_MIN: u64 = 3;
+/// The window in which the other parent must have moved on.
+const PROGRESS_WINDOW_US: u64 = 250_000;
 
 impl LateSwitch {
     pub fn new(config: LateConfig) -> Self {
@@ -236,6 +305,8 @@ impl LateSwitch {
             slack_seen: [(0, 0); 2],
             slack_baseline: [None; 2],
             slack_fell: [false; 2],
+            streams: Vec::new(),
+            primary_kept: false,
             snapshot: LateSnapshot {
                 enabled: true,
                 ..LateSnapshot::default()
@@ -262,7 +333,7 @@ impl LateSwitch {
     pub fn desired(&self, now_us: u64) -> Desired {
         let (secondary_full, primary_demoted) = match (self.phase, self.full) {
             (Phase::Steady, Parent::Primary) => (false, false),
-            (Phase::Steady, Parent::Secondary) => (true, self.config.demote_primary),
+            (Phase::Steady, Parent::Secondary) => (true, self.config.demote_primary && !self.primary_kept),
             (Phase::Overlap { .. }, _) => (true, false),
         };
         Desired {
@@ -272,16 +343,21 @@ impl LateSwitch {
         }
     }
 
-    fn measure(&self, pairs: &[PairHeads], now_us: u64) -> Measure {
+    fn measure(&mut self, pairs: &[PairHeads], now_us: u64) -> Measure {
         let (full, other) = (self.full.index(), self.full.other().index());
         let recent = |at_us: u64, within_us: u64| at_us > 0 && now_us.saturating_sub(at_us) <= within_us;
-        let mut measure = Measure::default();
+        let mut measure = Measure {
+            continuous: true,
+            ..Measure::default()
+        };
+        let mut measured = false;
         for pair in pairs {
             let (f, o): (&FeedHead, &FeedHead) = (&pair.heads[full], &pair.heads[other]);
             if !recent(f.last_source_us, SOURCES_RECENT_US) {
                 continue;
             }
             measure.full_last_source_us = measure.full_last_source_us.max(f.last_source_us);
+            measure.other_last_source_us = measure.other_last_source_us.max(o.last_source_us);
             let advert = recent(o.advert_at_us, ADVERT_RECENT_US);
             // Streams that arrive in full from both parents need nothing.
             // The other parent shows the parts it has by its repair, or by
@@ -294,23 +370,105 @@ impl LateSwitch {
                 continue;
             }
             let epoch = f.source_epoch;
+            let stream_id = pair.stream_id.unwrap_or(u64::MAX);
+            let index = match self.streams.iter().position(|record| record.stream_id == stream_id) {
+                Some(index) => index,
+                None => {
+                    self.streams.push(StreamRecord {
+                        stream_id,
+                        epoch,
+                        since_us: now_us,
+                        ..StreamRecord::default()
+                    });
+                    self.streams.len() - 1
+                }
+            };
+            let record = &mut self.streams[index];
+            if record.epoch != epoch {
+                *record = StreamRecord {
+                    stream_id,
+                    epoch,
+                    since_us: now_us,
+                    ..StreamRecord::default()
+                };
+            }
+            // The part interval, from the full parent's newest parts.
+            if let Some((part, deadline)) = record.last_part {
+                if f.source_head > part && f.source_head_deadline_us > deadline {
+                    let interval = (f.source_head_deadline_us - deadline) / (f.source_head - part);
+                    record.interval_us = if record.interval_us == 0 {
+                        interval
+                    } else {
+                        (record.interval_us * 7 + interval) / 8
+                    };
+                }
+            }
+            record.last_part = Some((f.source_head, f.source_head_deadline_us));
+            // The parts measure: the other's newest part against the full
+            // parent's newest source part.
             let mut newest: Option<(u64, u64)> = None;
             if o.has_head && o.epoch == epoch {
                 newest = Some((o.head_deadline_us, o.head));
             }
             if advert && o.advert_epoch == epoch {
-                newest = Some(newest.map_or((o.advert_deadline_us, o.advert_object), |(deadline, object)| {
-                    (deadline.max(o.advert_deadline_us), object.max(o.advert_object))
+                newest = Some(newest.map_or((o.advert_deadline_us, o.advert_object), |(deadline, part)| {
+                    (deadline.max(o.advert_deadline_us), part.max(o.advert_object))
                 }));
             }
-            let Some((other_deadline, other_object)) = newest else {
+            let Some((other_deadline, other_part)) = newest else {
                 continue;
             };
-            let trail = other_deadline as i64 - f.source_head_deadline_us as i64;
-            measure.trail_us = Some(measure.trail_us.map_or(trail, |t: i64| t.max(trail)));
+            let parts_trail = other_deadline as i64 - f.source_head_deadline_us as i64;
+            // The lateness measure (rm/latepromote, int8 r3): how early
+            // each parent's newest source part came against how early
+            // parts come when nothing is late, at the part's own arrival,
+            // not rounded to parts. The full parent's at this node; one
+            // that has not moved on for longer than a part's interval is
+            // as late as its next part (`interval` past its newest) would
+            // be now. The other's at itself, from its beacon.
+            let mut trail = None;
+            if advert
+                && o.advert_epoch == epoch
+                && o.advert_rx_us > 0
+                && f.source_head_rx_us > 0
+            {
+                let mut here = f.source_head_deadline_us as i64 - f.source_head_rx_us as i64;
+                if record.interval_us > 0 {
+                    here = here.min(
+                        f.source_head_deadline_us as i64 + record.interval_us as i64 - now_us as i64,
+                    );
+                }
+                let there = o.advert_deadline_us as i64 - o.advert_rx_us as i64;
+                StreamRecord::note(&mut record.best_here, now_us, here);
+                StreamRecord::note(&mut record.best_there, now_us, there);
+                if let (Some(best_here), Some(best_there)) = (
+                    StreamRecord::best(&record.best_here, now_us),
+                    StreamRecord::best(&record.best_there, now_us),
+                ) {
+                    let late_here = best_here - here;
+                    let late_there = best_there - there;
+                    trail = Some(late_here - late_there);
+                    measure.other_late_us = measure.other_late_us.max(late_there);
+                }
+            }
+            if now_us.saturating_sub(record.since_us) < SETTLE_US {
+                continue;
+            }
+            match trail {
+                Some(trail) => {
+                    measure.trail_us = Some(measure.trail_us.map_or(trail, |t: i64| t.max(trail)));
+                }
+                None => {
+                    measure.continuous = false;
+                    measure.trail_us =
+                        Some(measure.trail_us.map_or(parts_trail, |t: i64| t.max(parts_trail)));
+                }
+            }
+            measured = true;
             // How far the other moved: its newest part's number.
-            measure.other_advances += other_object;
+            measure.other_advances += other_part;
         }
+        measure.continuous &= measured;
         measure
     }
 
@@ -355,7 +513,14 @@ impl LateSwitch {
     /// primary's, heads[1] the secondary's).
     pub fn tick(&mut self, pairs: &[PairHeads], now_us: u64) {
         let measure = self.measure(pairs, now_us);
-        let both = self.both_slack_fell(pairs, measure.trail_us.is_some());
+        let both = if measure.continuous {
+            // Both parents' own lateness past half the threshold.
+            let half = self.config.trail_us as i64 / 2;
+            let full_late = measure.trail_us.unwrap_or(0) + measure.other_late_us;
+            measure.other_late_us > half && full_late > half
+        } else {
+            self.both_slack_fell(pairs, measure.trail_us.is_some())
+        };
         if both && !self.both_late {
             self.snapshot.both_late += 1;
         }
@@ -387,9 +552,24 @@ impl LateSwitch {
             self.reset_detection();
             return;
         }
+        // A demotion the old primary did not heed (its sources still come
+        // a second after the switch: a forwarder without RLDP, a rejected
+        // command): the edge takes the stream twice, so it is handled as a
+        // switch that kept the primary full, and ends after the hold.
+        if self.full == Parent::Secondary
+            && self.config.demote_primary
+            && !self.primary_kept
+            && self.last_switch_us.is_some_and(|at| {
+                now_us.saturating_sub(at) >= 1_000_000
+                    && measure.other_last_source_us > at + 1_000_000
+            })
+        {
+            self.primary_kept = true;
+            self.snapshot.demote_unheeded += 1;
+        }
         // Promote while late (no demotion): the primary stays full; the
         // secondary goes back once the primary is on time again.
-        if self.full == Parent::Secondary && !self.config.demote_primary {
+        if self.full == Parent::Secondary && (!self.config.demote_primary || self.primary_kept) {
             self.steady_kept_primary(measure, now_us);
             return;
         }
@@ -398,18 +578,36 @@ impl LateSwitch {
             return;
         };
         self.snapshot.measured_ticks += 1;
+        if measure.continuous {
+            self.snapshot.continuous_ticks += 1;
+            self.snapshot.other_late_us = measure.other_late_us;
+            self.snapshot.max_other_late_us = self.snapshot.max_other_late_us.max(measure.other_late_us);
+        }
         self.snapshot.trail_us = trail;
         self.snapshot.max_trail_us = self.snapshot.max_trail_us.max(trail);
+        // The other moved on by `min_parts` within the last
+        // PROGRESS_WINDOW_US (or the sustain, if longer): the stream is live
+        // (a 75 ms sustain holds fewer than two 24 fps parts).
+        let progress_window = PROGRESS_WINDOW_US.max(if measure.continuous {
+            self.config.sustain_us
+        } else {
+            PARTS_SUSTAIN_US
+        });
         self.advances.push_back((now_us, measure.other_advances));
         while self.advances.len() > 2
             && self
                 .advances
                 .get(1)
-                .is_some_and(|(at, _)| now_us.saturating_sub(*at) >= self.config.sustain_us)
+                .is_some_and(|(at, _)| now_us.saturating_sub(*at) >= progress_window)
         {
             self.advances.pop_front();
         }
-        if trail > self.config.trail_us as i64 {
+        let (threshold, sustain, min_parts) = if measure.continuous {
+            (self.config.trail_us as i64, self.config.sustain_us, self.config.min_parts)
+        } else {
+            (PARTS_TRAIL_US, PARTS_SUSTAIN_US, PARTS_MIN)
+        };
+        if trail > threshold {
             self.late_since_us.get_or_insert(now_us);
         } else {
             self.late_since_us = None;
@@ -423,8 +621,14 @@ impl LateSwitch {
             .map_or(0, |(_, base)| measure.other_advances.saturating_sub(*base));
         let sustained = self
             .late_since_us
-            .is_some_and(|since| now_us.saturating_sub(since) >= self.config.sustain_us);
-        if !sustained || parts < self.config.min_parts {
+            .is_some_and(|since| now_us.saturating_sub(since) >= sustain);
+        if !sustained || parts < min_parts {
+            return;
+        }
+        // A parent that is late itself is no better: lateness upstream of
+        // both (int8 r3: both chains capped, one a little worse, switched
+        // and switched back).
+        if measure.continuous && measure.other_late_us > threshold / 2 {
             return;
         }
         if !self.late {
@@ -518,6 +722,7 @@ impl LateSwitch {
     }
 
     fn set_full(&mut self, full: Parent, now_us: u64) {
+        self.primary_kept = false;
         if full == Parent::Primary && self.full == Parent::Secondary {
             self.restore_until_us = now_us + RESTORE_REPEAT_US;
         }
@@ -615,6 +820,142 @@ mod tests {
                 switch.tick(&feeds.pairs(), now_us);
             }
         }
+    }
+
+    /// The continuous measure: each part's arrival at the full parent
+    /// here, the other's newest part and when it came to it (its beacon).
+    /// `lag(now)` gives each parent's delay behind publication, `jitter`
+    /// a per-part extra delay (ms) of each chain.
+    fn run_dated(
+        switch: &mut LateSwitch,
+        heads: &mut [FeedHead; 2],
+        from_ms: u64,
+        ms: u64,
+        lag: impl Fn(u64) -> [u64; 2],
+        jitter: impl Fn(u64) -> [u64; 2],
+    ) {
+        let mut now = from_ms;
+        while now < from_ms + ms {
+            now += 1;
+            let now_us = now * 1_000;
+            let desired = switch.desired(now_us);
+            let lags = lag(now);
+            for side in 0..2 {
+                // The newest part published by now - lag, and when its
+                // first datagram came (publication + lag + its jitter).
+                let publication_ms = now.saturating_sub(lags[side]);
+                let part = publication_ms * 1_000 / PART_US;
+                let arrival_us = (part * PART_US) + (lags[side] + jitter(part)[side]) * 1_000;
+                if arrival_us > now_us {
+                    continue;
+                }
+                let deadline = 1_000_000 + part * PART_US;
+                let head = &mut heads[side];
+                let full = if side == 0 { !desired.primary_demoted } else { desired.secondary_full };
+                if full {
+                    if !head.has_source_head || part > head.source_head {
+                        head.source_head = part;
+                        head.source_head_deadline_us = deadline;
+                        head.source_head_rx_us = arrival_us;
+                        head.advances += 1;
+                    }
+                    head.has_source_head = true;
+                    head.source_epoch = 1;
+                    head.last_source_us = now_us;
+                } else {
+                    // Repair only: known by its beacon, its own part's
+                    // arrival at it.
+                    head.advert_epoch = 1;
+                    if part >= head.advert_object {
+                        if part > head.advert_object || head.advert_rx_us == 0 {
+                            head.advert_rx_us = arrival_us;
+                        }
+                        head.advert_object = part;
+                        head.advert_deadline_us = deadline;
+                    }
+                    head.advert_at_us = now_us;
+                }
+                head.has_head = true;
+                head.epoch = 1;
+                head.head = head.head.max(part);
+                head.head_deadline_us = 1_000_000 + head.head * PART_US;
+            }
+            if now % 25 == 0 {
+                switch.tick(&[PairHeads { stream_id: Some(1), heads: *heads }], now_us);
+            }
+        }
+    }
+
+    #[test]
+    fn the_lateness_measure_switches_sooner_and_once() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut heads = [FeedHead::default(); 2];
+        let none = |_: u64| [0, 0];
+        run_dated(&mut switch, &mut heads, 0, 3_000, |_| [2, 2], none);
+        // From 3 s the primary falls behind at half a second a second.
+        run_dated(&mut switch, &mut heads, 3_000, 1_000, |now| [2 + (now - 3_000) / 2, 2], none);
+        let snapshot = switch.snapshot();
+        assert_eq!((snapshot.promoted, snapshot.caught_up), (1, 1), "{snapshot:?}");
+        let detected = snapshot.last_detected_us / 1_000;
+        // 50 ms of lateness at 3.1 s, sustained 75 ms: before 3.25 s (the
+        // parts measure: 3.35 s and more).
+        assert!((3_150..=3_250).contains(&detected), "{snapshot:?}");
+        assert!(snapshot.last_trail_at_detection_us < 110_000, "{snapshot:?}");
+        // The primary on time again: no switch back, the secondary stays.
+        run_dated(&mut switch, &mut heads, 4_000, 10_000, |_| [2, 2], none);
+        assert_eq!(switch.snapshot().promoted, 1);
+    }
+
+    #[test]
+    fn the_lateness_measure_does_not_switch_on_jitter_or_when_both_are_late() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut heads = [FeedHead::default(); 2];
+        // cmpd9's two chains (new-edge-1 against new-edge-2, 1,046 parts):
+        // differences p99 22 ms, p99.9 88 ms, one run of five parts past
+        // 50 ms; here each chain has a spike of 60 ms on one part in 13 and
+        // 20 ms of noise on every part, for 60 s.
+        let jitter = |part: u64| {
+            let noise = |seed: u64| (seed.wrapping_mul(2_654_435_761) >> 7) % 21;
+            [
+                noise(part) + if part % 13 == 5 { 60 } else { 0 },
+                noise(part ^ 0x55) + if part % 13 == 11 { 60 } else { 0 },
+            ]
+        };
+        run_dated(&mut switch, &mut heads, 0, 60_000, |_| [2, 2], jitter);
+        let snapshot = switch.snapshot();
+        assert_eq!(snapshot.promoted, 0, "{snapshot:?}");
+        assert!(snapshot.measured_ticks > 2_000 && snapshot.max_trail_us > 20_000, "{snapshot:?}");
+        // Both chains late together, one a little more: not a switch.
+        run_dated(&mut switch, &mut heads, 60_000, 6_000, |now| {
+            let extra = (now - 60_000).min(3_000) / 2;
+            [2 + extra + extra / 4, 2 + extra]
+        }, |_| [0, 0]);
+        let snapshot = switch.snapshot();
+        assert_eq!(snapshot.promoted, 0, "{snapshot:?}");
+        assert!(snapshot.both_late >= 1, "{snapshot:?}");
+    }
+
+    #[test]
+    fn an_unheeded_demotion_ends_the_switch_after_the_hold() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut feeds = Feeds::new();
+        run(&mut switch, &mut feeds, 0, 2_000, |_| [Some(2), Some(25)]);
+        run(&mut switch, &mut feeds, 2_000, 400, |now| [Some(2 + (now - 2_000) / 2), Some(25)]);
+        assert_eq!(switch.snapshot().promoted, 1);
+        // The primary keeps sending sources although demoted.
+        let mut now = 2_400;
+        while now < 9_000 {
+            now += 5;
+            let object = (now - 3) * 1_000 / PART_US;
+            feeds.has(0, object, true, now * 1_000);
+            feeds.has(1, object, true, now * 1_000);
+            if now % 25 == 0 {
+                switch.tick(&feeds.pairs(), now * 1_000);
+            }
+        }
+        let snapshot = switch.snapshot();
+        assert_eq!(snapshot.demote_unheeded, 1, "{snapshot:?}");
+        assert!(!snapshot.switched, "back on the primary after the hold: {snapshot:?}");
     }
 
     #[test]

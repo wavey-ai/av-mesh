@@ -103,6 +103,8 @@ struct Feed {
     source_head: AtomicU64,
     source_epoch: AtomicU64,
     source_head_deadline_us: AtomicU64,
+    /// When the first source of that part came (unix µs, this node).
+    source_head_rx_us: AtomicU64,
     advances: AtomicU64,
     skipped: AtomicU64,
     resets: AtomicU64,
@@ -158,6 +160,7 @@ impl Feed {
             source_head: AtomicU64::new(0),
             source_epoch: AtomicU64::new(0),
             source_head_deadline_us: AtomicU64::new(0),
+            source_head_rx_us: AtomicU64::new(0),
             advances: AtomicU64::new(0),
             skipped: AtomicU64::new(0),
             resets: AtomicU64::new(0),
@@ -201,6 +204,7 @@ impl Feed {
                     self.source_epoch.store(view.epoch, Ordering::Relaxed);
                     self.source_head_deadline_us
                         .store(view.deadline_us, Ordering::Relaxed);
+                    self.source_head_rx_us.store(rx_us, Ordering::Relaxed);
                 }
             }
             MediaDatagramRole::Repair => {
@@ -1211,6 +1215,7 @@ impl ParentFeeds {
                 epoch: head.source_epoch,
                 object: head.source_head,
                 deadline_us: head.source_head_deadline_us,
+                rx_us: head.source_head_rx_us,
             };
             match out.iter_mut().find(|known| known.stream_id == stream_id) {
                 Some(known) if entry.deadline_us > known.deadline_us => *known = entry,
@@ -1229,6 +1234,9 @@ pub struct SourceHead {
     pub epoch: u64,
     pub object: u64,
     pub deadline_us: u64,
+    /// When its first source came (unix µs, the node that holds it; a
+    /// beacon carries its age instead).
+    pub rx_us: u64,
 }
 
 /// One entry's head and counters as a failover controller reads them.
@@ -1245,6 +1253,8 @@ pub struct FeedHead {
     pub source_head: u64,
     pub source_epoch: u64,
     pub source_head_deadline_us: u64,
+    /// When its first source came here (unix µs).
+    pub source_head_rx_us: u64,
     /// Head advances (objects) so far.
     pub advances: u64,
     pub sources: u64,
@@ -1256,11 +1266,15 @@ pub struct FeedHead {
     pub slack_sum_us: i64,
     pub slack_n: u64,
     /// The parent's own newest source part as its head beacon said
-    /// (filled by the failover controller; `advert_at_us` 0: none).
+    /// (filled by the failover controller; `advert_at_us` 0: none), and
+    /// when that part came to the parent, on this node's clock (the
+    /// command the beacon answered left at a known time; the beacon says
+    /// how long before that the part came).
     pub advert_epoch: u64,
     pub advert_object: u64,
     pub advert_deadline_us: u64,
     pub advert_at_us: u64,
+    pub advert_rx_us: u64,
 }
 
 /// The heads of one (stream, track) from two parents, in the order asked.
@@ -1289,6 +1303,7 @@ impl Feed {
                 source_head: load(&self.source_head).saturating_sub(1),
                 source_epoch: load(&self.source_epoch),
                 source_head_deadline_us: load(&self.source_head_deadline_us),
+                source_head_rx_us: load(&self.source_head_rx_us),
                 advances: load(&self.advances),
                 sources: load(&self.sources),
                 repairs: load(&self.repairs),
