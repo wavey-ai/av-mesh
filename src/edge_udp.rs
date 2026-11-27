@@ -7818,7 +7818,12 @@ mod tests {
         // The edge's own path: batched sends (sendmmsg, GSO) with the send
         // queue behind them, as deployed.
         let queue = SendQueue::start(Arc::clone(&socket), Duration::from_millis(200), Arc::new(EdgeUdpStats::default()));
-        let out = ClientOut { socket: &socket, queue: Some(&queue), journal: None };
+        let out = ClientOut {
+            socket: &socket,
+            queue: Some(&queue),
+            journal: None,
+            lane: None,
+        };
         let part: Vec<Vec<u8>> = (0..1_000).map(|_| vec![7_u8; 1_300]).collect();
         let duration = Duration::from_micros(41_667);
         let mut shapes = Vec::new();
