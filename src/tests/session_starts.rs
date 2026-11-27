@@ -551,3 +551,127 @@ async fn a_held_admission_leaves_no_part_to_neither_lane() {
     problems.extend(no_part_is_left_to_neither_lane(RAPTORQ, 116).await);
     assert!(problems.is_empty(), "{problems:#?}");
 }
+
+// ------------------------------------------- a part that completes late
+
+/// A fast-lane viewer with no NACK (rm/latepromote bench's): each part
+/// that became whole at it, in order, a part once per decode.
+fn raw_fast_viewer(edge: SocketAddr, stop: Arc<AtomicBool>) -> Vec<u64> {
+    use av_mesh::client_udp::{Control, ObjectReceiver, RepairPolicy};
+    use std::os::fd::AsRawFd;
+    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(16 << 20);
+    socket.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+    let subscribe = |token| {
+        Control::Subscribe {
+            stream_id: STREAM,
+            from_part: None,
+            repair: RepairPolicy::default(),
+            token,
+            fast_lane: true,
+            compact: None,
+            others: Vec::new(),
+            resume: false,
+        }
+        .encode()
+    };
+    let mut buf = vec![0_u8; 65_536];
+    let mut taken = Vec::new();
+    let token = loop {
+        let _ = socket.send_to(&subscribe(None), edge);
+        match socket.recv_from(&mut buf) {
+            Ok((len, _)) => {
+                if let Some(Control::Token { token, .. }) = Control::decode(&buf[..len]) {
+                    break token;
+                }
+            }
+            Err(_) if stop.load(Ordering::Relaxed) => return taken,
+            Err(_) => {}
+        }
+    };
+    let _ = socket.send_to(&subscribe(Some(token)), edge);
+    socket.set_nonblocking(true).unwrap();
+    let mut receiver = ObjectReceiver::new();
+    let fd = socket.as_raw_fd();
+    let mut last_keep = Instant::now();
+    loop {
+        if fast_plane::sys::wait_readable(&[fd], 20).unwrap_or(0) == 0 && stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if last_keep.elapsed() > Duration::from_millis(500) {
+            let _ = socket.send_to(&subscribe(Some(token)), edge);
+            last_keep = Instant::now();
+        }
+        while let Ok((len, _)) = socket.recv_from(&mut buf) {
+            if Control::decode(&buf[..len]).is_some() {
+                continue;
+            }
+            for object in receiver.push_all(av_mesh::client_compact::LegId::FIRST, &buf[..len]) {
+                if object.kind == UdpObjectKind::Part {
+                    taken.push(object.part);
+                }
+            }
+        }
+    }
+    let _ = socket.send_to(&Control::Unsubscribe { stream_id: STREAM, token }.encode(), edge);
+    taken
+}
+
+/// rm/latepromote's `alt2` (int8): at a switch of the edge's primary parent
+/// a part can become whole at the edge after later parts, from symbols the
+/// fast lane does not forward (the promoted parent's replay), when the lane
+/// had forwarded its first symbols already. Here: part 20 of 4K-sized
+/// parts reaches the edge's fast plane with half its sources only (the
+/// lane forwards them; neither the edge nor the viewer can decode), parts
+/// 21..40 come whole, and 150 ms later part 20 is committed whole into the
+/// edge's cache (as a replay or the cache mesh would). The viewer (fast
+/// lane, no NACK) takes every part from its first once, part 20 included.
+/// Before, part 20 was the fast lane's (it had claimed it) and the
+/// cache-fed lane skipped it: it reached neither lane's client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_part_completed_late_behind_the_fast_lane_reaches_the_viewer_once() {
+    let lane = RAPTORQ;
+    let edge = LaneEdge::start(loopback(118)).await;
+    let deadline_us = now_unix_us() + 300_000_000;
+    let epoch = now_unix_us();
+    let stop = Arc::new(AtomicBool::new(false));
+    let late = 20_u64;
+    let mut viewer = None;
+    let start = Instant::now();
+    let mut committed_late = false;
+    for sequence in 0..48_u64 {
+        tokio::time::sleep_until((start + lane.part * sequence as u32).into()).await;
+        let (sources, repair) = symbols(lane, epoch, sequence, 0, deadline_us);
+        if sequence == late {
+            let half: Vec<Vec<u8>> = sources.iter().take(sources.len() / 2).cloned().collect();
+            edge.send(true, &(half, Vec::new()), false).await;
+        } else {
+            edge.send(true, &(sources, repair), false).await;
+        }
+        if sequence == 4 {
+            let (port, stop) = (edge.client_port, Arc::clone(&stop));
+            viewer = Some(tokio::task::spawn_blocking(move || raw_fast_viewer(port, stop)));
+        }
+        if sequence == late + 4 && !committed_late {
+            committed_late = true;
+            let (envelope, _) = packaged_envelope(lane.packaging, STREAM, epoch, late, len_of(lane, 0));
+            edge.cache.commit_stream_payload(STREAM, envelope).await.unwrap();
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Relaxed);
+    let taken = viewer.expect("a viewer").await.unwrap();
+    let short = edge.stats.fast_short_parts.load(Ordering::Relaxed);
+    edge.stop().await;
+    let first = *taken.iter().min().expect("parts");
+    let mut sorted = taken.clone();
+    sorted.sort_unstable();
+    let twice: Vec<u64> = sorted.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| pair[0]).collect();
+    sorted.dedup();
+    let missing: Vec<u64> = (first..48).filter(|part| sorted.binary_search(part).is_err()).collect();
+    assert!(first < late, "the viewer joined before part {late}: first {first}");
+    assert!(
+        missing.is_empty() && twice.is_empty(),
+        "from {first}: missing {missing:?}, twice {twice:?} (short parts sent cache-fed: {short})"
+    );
+}
