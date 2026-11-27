@@ -207,6 +207,12 @@ pub struct LateSnapshot {
     /// the last one's start (unix µs).
     pub returned_home: u64,
     pub last_returned_home_us: u64,
+    /// Return checks with no continuous measure, or with each blocking
+    /// condition. A measured tick can have more than one blocker.
+    pub return_home_unmeasured_ticks: u64,
+    pub return_home_relative_late_ticks: u64,
+    pub return_home_own_late_ticks: u64,
+    pub return_home_source_unconfirmed_ticks: u64,
     /// Ticks a detection was held back past the threshold, by what held it:
     /// the sustain not yet over, the other not moving on, the other late
     /// itself (whose ever since the node started).
@@ -277,9 +283,9 @@ struct Measure {
     /// The other parent's own lateness (continuous only): a parent late
     /// itself is not one to switch to.
     other_late_us: i64,
-    /// While away from the planned primary, its advertised source head
-    /// trails the active parent's source head beyond the return margin.
-    other_source_behind: bool,
+    /// While away from the planned primary, its beacon has not confirmed
+    /// that its source head is within the return margin of the active one.
+    other_source_unconfirmed: bool,
     /// The other parent's newest source of a stream the full one sends.
     other_last_source_us: u64,
     /// The full parent sends a stream the node takes nothing while the
@@ -311,6 +317,9 @@ struct StreamRecord {
     interval_us: u64,
     best_here: [(u64, i64); 10],
     best_there: [(u64, i64); 10],
+    /// The planned primary's beacon receipt time and source-head gap
+    /// against the active parent's head sampled at the same tick.
+    return_head_gap: Option<(u64, u64)>,
 }
 
 impl StreamRecord {
@@ -617,13 +626,24 @@ impl LateSwitch {
                 Some(trail) => {
                     measure.trail_us = Some(measure.trail_us.map_or(trail, |t: i64| t.max(trail)));
                     if self.full == Parent::Secondary {
+                        // Compare the advertised source with the active head
+                        // sampled in the receipt tick. A healthy active feed
+                        // can advance several parts before the next beacon.
+                        // Every fresh beacon is checked even if the planned
+                        // parent's head has not advanced.
+                        if o.advert_at_us == now_us {
+                            let gap = f.source_head_deadline_us.saturating_sub(o.advert_deadline_us);
+                            record.return_head_gap = Some((now_us, gap));
+                        }
                         // A long dip can shift the rolling lateness baseline.
-                        // Require actual source progress too, allowing a part
-                        // interval for beacon phase and half the configured
-                        // margin for jitter. Repair may carry a newer head.
+                        // Keep a source-progress check, allowing a part's
+                        // sampling phase plus half the trail threshold. Aged
+                        // or replaced beacons cannot reuse the cached gap.
                         let margin_us = record.interval_us.saturating_add(self.config.trail_us / 2);
-                        let behind_us = f.source_head_deadline_us.saturating_sub(o.advert_deadline_us);
-                        measure.other_source_behind |= behind_us > margin_us;
+                        measure.other_source_unconfirmed |=
+                            !record.return_head_gap.is_some_and(|(at, gap)| {
+                                at == o.advert_at_us && gap <= margin_us
+                            });
                     }
                 }
                 None => {
@@ -724,11 +744,13 @@ impl LateSwitch {
             self.steady_kept_primary(measure, now_us);
             return;
         }
+        if self.full == Parent::Secondary && self.return_home(&measure, now_us) {
+            return;
+        }
         // A trail is a measured lateness or nothing: a silent stream has
         // none (int8 b3 read a 10 s stand-in as one), it is its own case.
         let trail = measure.trail_us;
         if trail.is_none() && !measure.silent {
-            self.home_since_us = None;
             self.reset_detection();
             return;
         }
@@ -767,9 +789,6 @@ impl LateSwitch {
         } else {
             (PARTS_TRAIL_US, PARTS_SUSTAIN_US, PARTS_MIN)
         };
-        if self.full == Parent::Secondary && self.return_home(&measure, now_us) {
-            return;
-        }
         if measure.silent || trail.is_some_and(|trail| trail > threshold) {
             self.late_since_us.get_or_insert(now_us);
         } else {
@@ -878,10 +897,9 @@ impl LateSwitch {
     }
 
     /// Switched away from the planned primary: back to it once it has been
-    /// on time for `return_home_us` (its own lateness, by its beacon, and
-    /// its trail behind the parent switched to, each under half the
-    /// threshold on every tick and its source head caught up to within the
-    /// margin), not within the hold, not past the switches
+    /// on time for `return_home_us`. Its own lateness stays below the trail
+    /// threshold, its relative lateness below half, and its source head
+    /// keeps up throughout. Respect the hold and the switches
     /// a minute allows. The region's edges are split over the two chains
     /// again, so that the next dip, on either, leaves each viewer a leg on
     /// the other (int8 b4: all three New York edges on chain B for dip B).
@@ -889,15 +907,22 @@ impl LateSwitch {
         if self.config.return_home_us == 0 {
             return false;
         }
-        let half = self.config.trail_us as i64 / 2;
-        // trail: the parent switched to against the planned one; the
-        // planned one's trail behind it is the negative.
-        let on_time = measure.continuous
-            && !measure.silent
-            && measure.trail_us.is_some_and(|trail| trail.saturating_neg() < half)
-            && measure.other_late_us < half
-            && !measure.other_source_behind;
-        if !on_time {
+        let Some(trail) = measure.trail_us.filter(|_| measure.continuous && !measure.silent) else {
+            self.snapshot.return_home_unmeasured_ticks += 1;
+            self.home_since_us = None;
+            return false;
+        };
+        let threshold = self.config.trail_us as i64;
+        // The active parent's trail is measured relative to the planned
+        // one. The planned parent's own jitter can be larger than the
+        // difference between the two established feed timings.
+        let relative_late = trail.saturating_neg() >= threshold / 2;
+        let own_late = measure.other_late_us >= threshold;
+        self.snapshot.return_home_relative_late_ticks += u64::from(relative_late);
+        self.snapshot.return_home_own_late_ticks += u64::from(own_late);
+        self.snapshot.return_home_source_unconfirmed_ticks +=
+            u64::from(measure.other_source_unconfirmed);
+        if relative_late || own_late || measure.other_source_unconfirmed {
             self.home_since_us = None;
             return false;
         }
@@ -1107,6 +1132,18 @@ mod tests {
         lag: impl Fn(u64) -> [u64; 2],
         jitter: impl Fn(u64) -> [u64; 2],
     ) {
+        run_dated_with_beacons(switch, heads, from_ms, ms, lag, jitter, 1);
+    }
+
+    fn run_dated_with_beacons(
+        switch: &mut LateSwitch,
+        heads: &mut [FeedHead; 2],
+        from_ms: u64,
+        ms: u64,
+        lag: impl Fn(u64) -> [u64; 2],
+        jitter: impl Fn(u64) -> [u64; 2],
+        beacon_interval_ms: u64,
+    ) {
         let mut now = from_ms;
         while now < from_ms + ms {
             now += 1;
@@ -1135,7 +1172,7 @@ mod tests {
                     head.has_source_head = true;
                     head.source_epoch = 1;
                     head.last_source_us = now_us;
-                } else {
+                } else if now % beacon_interval_ms == 0 {
                     // Repair only: known by its beacon, its own part's
                     // arrival at it.
                     head.advert_epoch = 1;
@@ -1284,6 +1321,52 @@ mod tests {
         let snapshot = switch.snapshot();
         assert_eq!(snapshot.returned_home, 0, "{snapshot:?}");
         assert!(snapshot.switched, "{snapshot:?}");
+    }
+
+    #[test]
+    fn return_home_compares_source_heads_at_the_beacon_observation() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut heads = [FeedHead::default(); 2];
+        let none = |_: u64| [0, 0];
+        run_dated_with_beacons(&mut switch, &mut heads, 0, 3_000, |_| [2, 2], none, 100);
+        run_dated_with_beacons(
+            &mut switch,
+            &mut heads,
+            3_000,
+            6_000,
+            |now| [2 + (now - 3_000).min(500) / 2, 2],
+            none,
+            100,
+        );
+        assert!(switch.snapshot().switched, "{:?}", switch.snapshot());
+        // Sparse beacons expire between observations, so they cannot earn
+        // the dwell even when they advertise an on-time head.
+        run_dated_with_beacons(&mut switch, &mut heads, 9_000, 12_000, |_| [2, 2], none, 500);
+        let snapshot = switch.snapshot();
+        assert!(snapshot.switched && snapshot.return_home_unmeasured_ticks > 0, "{snapshot:?}");
+        // A 100 ms beacon is fresh, even as the active parent publishes
+        // more than two video parts in the interval.
+        run_dated_with_beacons(&mut switch, &mut heads, 21_000, 9_500, |_| [2, 2], none, 100);
+        assert!(switch.snapshot().switched, "{:?}", switch.snapshot());
+        run_dated_with_beacons(&mut switch, &mut heads, 30_500, 2_000, |_| [2, 2], none, 100);
+        let snapshot = switch.snapshot();
+        assert!(snapshot.home && snapshot.returned_home == 1, "{snapshot:?}");
+    }
+
+    #[test]
+    fn common_jitter_below_the_trail_threshold_keeps_return_home_healthy() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        switch.set_full(Parent::Secondary, 0);
+        let jitter = Measure {
+            trail_us: Some(-4_000),
+            other_late_us: 35_000,
+            full_last_source_us: 11_000_000,
+            continuous: true,
+            ..Measure::default()
+        };
+        switch.steady(jitter, 1_000_000);
+        switch.steady(jitter, 11_000_000);
+        assert_eq!(switch.snapshot().returned_home, 1, "{:?}", switch.snapshot());
     }
 
     #[test]

@@ -2099,9 +2099,9 @@ struct Args {
 
     /// After a switch, return to the planned primary (--relay-primary-peer:
     /// the topology splits a region's edges over the two chains) once it
-    /// has been on time this long: its own lateness and its trail behind
-    /// the parent switched to under half --late-primary-trail-ms
-    /// throughout. Make before break, as a switch; never within
+    /// has been on time this long. Its own lateness stays under
+    /// --late-primary-trail-ms, its relative lateness under half, and its
+    /// advertised source head keeps up. Make before break; never within
     /// --late-primary-hold-ms of the last switch. 0: stay (int8 b4: after
     /// a dip every edge stayed on the surviving chain, and the next dip,
     /// on it, hit every viewer's two legs).
