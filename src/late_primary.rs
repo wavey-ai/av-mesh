@@ -595,7 +595,15 @@ impl LateSwitch {
                 ) {
                     let late_here = best_here - here;
                     let late_there = best_there - there;
-                    trail = Some(late_here - late_there);
+                    // On the secondary, a recovering primary can briefly be
+                    // early against a baseline learned during a long dip.
+                    // An early primary alone must not cause an emergency
+                    // switch around the normal return dwell.
+                    trail = Some(if self.full == Parent::Secondary {
+                        late_here.max(0) - late_there.max(0)
+                    } else {
+                        late_here - late_there
+                    });
                     measure.other_late_us = measure.other_late_us.max(late_there);
                     let threshold = self.config.trail_us as i64;
                     measure.both_now |= late_here > threshold && late_there > threshold;
@@ -1208,31 +1216,57 @@ mod tests {
     /// within the hold.
     #[test]
     fn an_edge_returns_to_its_planned_primary_once_it_is_on_time() {
-        let mut switch = LateSwitch::new(LateConfig::default());
-        let mut heads = [FeedHead::default(); 2];
-        let none = |_: u64| [0, 0];
-        run_dated(&mut switch, &mut heads, 0, 3_000, |_| [2, 2], none);
-        // A 6 s dip on the primary's chain.
-        run_dated(&mut switch, &mut heads, 3_000, 6_000, |now| [2 + (now - 3_000).min(500) / 2, 2], none);
-        let snapshot = switch.snapshot();
-        assert!(snapshot.switched && !snapshot.home, "{snapshot:?}");
-        assert_eq!(snapshot.returned_home, 0, "{snapshot:?}");
-        // The dip over: on time again. Not back within 10 s of that...
-        run_dated(&mut switch, &mut heads, 9_000, 9_500, |_| [2, 2], none);
-        assert_eq!(switch.snapshot().returned_home, 0, "{:?}", switch.snapshot());
-        // ...back soon after, and the switch done (caught up, demoted).
-        run_dated(&mut switch, &mut heads, 18_500, 2_000, |_| [2, 2], none);
-        let snapshot = switch.snapshot();
-        assert_eq!((snapshot.returned_home, snapshot.promoted), (1, 1), "{snapshot:?}");
-        assert!(snapshot.home && !snapshot.switched && !snapshot.overlap, "{snapshot:?}");
-        let at_ms = snapshot.last_returned_home_us / 1_000;
-        assert!((19_000..=19_600).contains(&at_ms), "returned at {at_ms} ms");
-        assert_eq!(snapshot.reverted, 0, "{snapshot:?}");
-        // A dip on the other chain now passes this edge by.
-        run_dated(&mut switch, &mut heads, 20_500, 6_000, |now| [2, 2 + (now - 20_500).min(500) / 2], none);
-        let snapshot = switch.snapshot();
-        assert_eq!((snapshot.promoted, snapshot.returned_home), (1, 1), "{snapshot:?}");
-        assert!(snapshot.home, "{snapshot:?}");
+        // Exercise both a typical cap and a cap long enough that it
+        // occupies the whole rolling lateness window.
+        for dip_ms in [6_000, 20_000] {
+            let mut switch = LateSwitch::new(LateConfig::default());
+            let mut heads = [FeedHead::default(); 2];
+            let none = |_: u64| [0, 0];
+            run_dated(&mut switch, &mut heads, 0, 3_000, |_| [2, 2], none);
+            run_dated(
+                &mut switch,
+                &mut heads,
+                3_000,
+                dip_ms,
+                |now| [2 + (now - 3_000).min(500) / 2, 2],
+                none,
+            );
+            let snapshot = switch.snapshot();
+            assert!(snapshot.switched && !snapshot.home, "{snapshot:?}");
+            assert_eq!(snapshot.returned_home, 0, "{snapshot:?}");
+
+            let recovered_ms = 3_000 + dip_ms;
+            let before_dwell_ms = recovered_ms + 9_500;
+            run_dated(&mut switch, &mut heads, recovered_ms, 9_500, |_| [2, 2], none);
+            let snapshot = switch.snapshot();
+            assert_eq!(snapshot.returned_home, 0, "{snapshot:?}");
+            assert!(snapshot.switched && !snapshot.overlap, "{snapshot:?}");
+
+            run_dated(&mut switch, &mut heads, before_dwell_ms, 2_000, |_| [2, 2], none);
+            let snapshot = switch.snapshot();
+            assert_eq!((snapshot.returned_home, snapshot.promoted), (1, 1), "{snapshot:?}");
+            assert!(snapshot.home && !snapshot.switched && !snapshot.overlap, "{snapshot:?}");
+            let at_ms = snapshot.last_returned_home_us / 1_000;
+            assert!(
+                (recovered_ms + 10_000..=recovered_ms + 10_600).contains(&at_ms),
+                "returned at {at_ms} ms after dip ending at {recovered_ms} ms"
+            );
+            assert_eq!(snapshot.reverted, 0, "{snapshot:?}");
+
+            // A dip on the other chain now passes this edge by.
+            let next_dip_ms = before_dwell_ms + 2_000;
+            run_dated(
+                &mut switch,
+                &mut heads,
+                next_dip_ms,
+                6_000,
+                |now| [2, 2 + (now - next_dip_ms).min(500) / 2],
+                none,
+            );
+            let snapshot = switch.snapshot();
+            assert_eq!((snapshot.promoted, snapshot.returned_home), (1, 1), "{snapshot:?}");
+            assert!(snapshot.home, "{snapshot:?}");
+        }
     }
 
     /// The planned primary late on and off (every few seconds, for longer
