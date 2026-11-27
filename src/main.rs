@@ -40029,7 +40029,7 @@ mod tests {
             .filter(|line| !line.starts_with('#'))
             .collect::<Vec<_>>();
         // The holder is assigned. The other two caches are the failover order.
-        assert_eq!(variants[0], "https://edge-b.example/live/801/stream.m3u8");
+        assert_eq!(variants[0], "https://edge-b.example/live/801/stream.m3u8?sid=reader-1");
         assert_eq!(variants.len(), 3);
         // The steering request names the pathways that the reader was given.
         let steering = master
@@ -40095,10 +40095,10 @@ mod tests {
             .await;
         let again = body_text(get_for_tests(&router, "/live/801/master.m3u8?sid=reader-1").await);
         let first = again.lines().find(|line| !line.starts_with('#')).unwrap();
-        assert_eq!(first, "https://edge-b.example/live/801/stream.m3u8");
+        assert_eq!(first, "https://edge-b.example/live/801/stream.m3u8?sid=reader-1");
         let other = body_text(get_for_tests(&router, "/live/801/master.m3u8?sid=reader-9").await);
         let first = other.lines().find(|line| !line.starts_with('#')).unwrap();
-        assert_eq!(first, "https://edge-c.example/live/801/stream.m3u8");
+        assert_eq!(first, "https://edge-c.example/live/801/stream.m3u8?sid=reader-9");
 
         let api = get_for_tests(&router, "/api/assignment?stream=801&sid=reader-1").await;
         assert_eq!(api.status, StatusCode::OK);
@@ -41308,7 +41308,7 @@ mod tests {
             .lines()
             .filter(|line| !line.starts_with('#'))
             .collect::<Vec<_>>();
-        assert_eq!(variants, ["https://edge-c.example/live/801/stream.m3u8"]);
+        assert_eq!(variants, ["https://edge-c.example/live/801/stream.m3u8?sid=reader-1"]);
 
         let api = get_for_tests(
             &router,
