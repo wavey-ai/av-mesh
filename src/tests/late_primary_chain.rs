@@ -469,6 +469,10 @@ fn bind_one_path(ip: Ipv4Addr) -> Vec<fast_plane::relay::ClassSocket> {
     panic!("no free ports");
 }
 
+fn env_u64(name: &str, default: u64) -> u64 {
+    std::env::var(name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+}
+
 // ------------------------------------------------------------------ clients
 
 /// An edge's UDP client service on its fast lane (as `fast_lane::LaneEdge`
@@ -774,6 +778,10 @@ pub(super) enum Case {
     /// int8 b3: an edge with no subscriber for the 4K stream (it leases the
     /// audio only), no dip: it must not switch.
     NoSub,
+    /// int8 b4: two edges, planned primaries on different chains; 6 s dips
+    /// alternating A, B, A, ... every LP_ALT5_PERIOD_S (60) s, LP_ALT5_DIPS
+    /// (5) of them: each edge returns to its planned primary between dips.
+    Alt5,
 }
 
 impl Case {
@@ -791,6 +799,7 @@ impl Case {
             "repeat" => Self::Repeat,
             "alt2" => Self::Alt2,
             "nosub" => Self::NoSub,
+            "alt5" => Self::Alt5,
             other => panic!("unknown case {other}"),
         }
     }
@@ -809,6 +818,7 @@ impl Case {
             Self::Repeat => "repeat",
             Self::Alt2 => "alt2",
             Self::NoSub => "nosub",
+            Self::Alt5 => "alt5",
         }
     }
 
@@ -835,6 +845,17 @@ impl Case {
             Self::Short300 => (16, vec![dip(8, 300, 0.5)], vec![]),
             Self::Alt2 => (42, vec![dip(8, 6_000, 0.5)], vec![dip(33, 6_000, 0.5)]),
             Self::NoSub => (20, vec![], vec![]),
+            Self::Alt5 => {
+                let period = env_u64("LP_ALT5_PERIOD_S", 60);
+                let dips = env_u64("LP_ALT5_DIPS", 5);
+                assert!(dips > 0, "LP_ALT5_DIPS must be greater than zero");
+                let at = |n: u64| 10 + period * n;
+                (
+                    at(dips - 1) + 20,
+                    (0..dips).filter(|n| n % 2 == 0).map(|n| dip(at(n), 6_000, 0.5)).collect(),
+                    (0..dips).filter(|n| n % 2 == 1).map(|n| dip(at(n), 6_000, 0.5)).collect(),
+                )
+            }
             Self::Short600 => (16, vec![dip(8, 600, 0.5)], vec![]),
             Self::Repeat => (
                 70,
@@ -920,6 +941,8 @@ pub(super) struct Run {
     pub(super) udp_viewers: Vec<(String, Vec<Option<u64>>)>,
     /// The second edge's late rule at the end.
     pub(super) edge2_late: Option<late_primary::LateSnapshot>,
+    /// Two-edge cases: each change of (edge 1 home, edge 2 home), unix µs.
+    pub(super) homes: Vec<(u64, bool, bool)>,
 }
 
 /// CPU seconds of this process's threads whose name starts with `prefix`.
@@ -1012,7 +1035,7 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
     let (edge_ports, edge_sockets) = bind_edge_class_ports(edge_ip);
     // A second edge (int8 b3's new-edge-2: chain B its primary, and a UDP
     // viewer on each edge): for alt2 and nosub, or LP_EDGE2.
-    let two_edges = matches!(case, Case::Alt2 | Case::NoSub) || std::env::var_os("LP_EDGE2").is_some();
+    let two_edges = matches!(case, Case::Alt2 | Case::NoSub | Case::Alt5) || std::env::var_os("LP_EDGE2").is_some();
     let edge2_ip = loopback(4);
     let edge2_sockets = two_edges.then(|| {
         fast_plane::relay::bind_class_sockets(
@@ -1271,12 +1294,15 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
 
     // Sample the edge: its late rule's counters, each path's video bytes.
     let edge_cache = Arc::clone(&edge.cache);
+    let edge2_cache = edge2.as_ref().map(|(node, _)| Arc::clone(&node.cache));
     let sampling = Arc::new(AtomicBool::new(true));
     let sampler = {
         let sampling = Arc::clone(&sampling);
         std::thread::spawn(move || {
             let mut late: Vec<(u64, late_primary::LateSnapshot)> = Vec::new();
             let mut bytes = Vec::new();
+            // Two-edge cases: when each edge was on its planned primary.
+            let mut homes: Vec<(u64, bool, bool)> = Vec::new();
             let mut tick = 0_u64;
             while sampling.load(Ordering::Relaxed) {
                 let now = now_unix_us();
@@ -1292,9 +1318,15 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
                         ingress.failover_secondary_repair_age_ms
                     );
                 }
+                if let Some(cache) = &edge2_cache {
+                    let home = (snapshot.home, cache.relay_ingress_snapshot().late_primary.home);
+                    if homes.last().is_none_or(|(_, a, b)| (*a, *b) != home) {
+                        homes.push((now, home.0, home.1));
+                    }
+                }
                 let changed = late.last().is_none_or(|(_, last)| {
-                    (last.promoted, last.caught_up, last.demoted, last.reverted, last.held_off, last.both_late, last.restored, last.late_detected, last.last_first_source_us)
-                        != (snapshot.promoted, snapshot.caught_up, snapshot.demoted, snapshot.reverted, snapshot.held_off, snapshot.both_late, snapshot.restored, snapshot.late_detected, snapshot.last_first_source_us)
+                    (last.promoted, last.caught_up, last.demoted, last.reverted, last.held_off, last.both_late, last.restored, last.late_detected, last.last_first_source_us, last.returned_home)
+                        != (snapshot.promoted, snapshot.caught_up, snapshot.demoted, snapshot.reverted, snapshot.held_off, snapshot.both_late, snapshot.restored, snapshot.late_detected, snapshot.last_first_source_us, snapshot.returned_home)
                 });
                 if changed || (tick % 20 == 0 && std::env::var_os("LP_TRACE").is_some()) {
                     late.push((now, snapshot));
@@ -1311,7 +1343,7 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
                 tick += 1;
                 std::thread::sleep(Duration::from_millis(5));
             }
-            (late, bytes)
+            (late, bytes, homes)
         })
     };
     let viewers_stop = Arc::new(AtomicBool::new(false));
@@ -1354,7 +1386,7 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
     let edge_cpu_s = thread_cpu_s("lp-edge") - edge_cpu_before;
     let process_cpu_s = process_cpu_s() - process_cpu_before;
     sampling.store(false, Ordering::Relaxed);
-    let (late, bytes) = sampler.join().unwrap();
+    let (late, bytes, homes) = sampler.join().unwrap();
     viewers_stop.store(true, Ordering::Relaxed);
     if let Some(thread) = unlease {
         let _ = thread.join();
@@ -1502,6 +1534,7 @@ pub(super) fn run_case_shifted(case: Case, late_rule: bool, scale: usize, repair
             })
             .collect(),
         edge2_late,
+        homes,
     }
 }
 
@@ -1574,8 +1607,8 @@ impl Run {
             .iter()
             .map(|(at, s)| {
                 format!(
-                    "t={:.0} ticks {}/{} trail {:.0} other late {:.0} (max {:.0}) | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} | late rose {:.0} trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms (here {:.0} there {:.0})",
-                    ms(*at), s.continuous_ticks, s.measured_ticks, s.trail_us as f64 / 1e3, s.other_late_us as f64 / 1e3, s.max_other_late_us as f64 / 1e3, s.late_detected, s.promoted, s.caught_up, s.demoted, s.reverted, s.held_off, s.both_late, s.restored,
+                    "t={:.0} ticks {}/{} trail {:.0} other late {:.0} (max {:.0}) | late {} promoted {} caught_up {} demoted {} reverted {} held_off {} both_late {} restored {} returned home {} | late rose {:.0} trail began {:.0} detected {:.0} first source {:.0} caught up {:.0} trail at detection {:.0} ms (here {:.0} there {:.0})",
+                    ms(*at), s.continuous_ticks, s.measured_ticks, s.trail_us as f64 / 1e3, s.other_late_us as f64 / 1e3, s.max_other_late_us as f64 / 1e3, s.late_detected, s.promoted, s.caught_up, s.demoted, s.reverted, s.held_off, s.both_late, s.restored, s.returned_home,
                     ms(s.last_late_rose_us), ms(s.last_trail_began_us), ms(s.last_detected_us), ms(s.last_first_source_us), ms(s.last_caught_up_us),
                     s.last_trail_at_detection_us as f64 / 1e3,
                     s.last_late_here_at_detection_us as f64 / 1e3,
@@ -1614,6 +1647,9 @@ impl Run {
             "parts": self.parts.iter().zip(&self.first_us).zip(self.decoded_us.iter().zip(&self.edge_decoded_us)).map(|(((epoch, number, at_us), first), (viewer, edge))| serde_json::json!([epoch, number, at_us, first, viewer, edge])).collect::<Vec<_>>(),
             "late": self.late.iter().map(|(at, s)| serde_json::json!({"t_us": at, "snapshot": s})).collect::<Vec<_>>(),
             "edge_video_bytes": self.bytes,
+            "udp_viewers": self.udp_viewers,
+            "edge2_late": self.edge2_late,
+            "planned_primary_home": self.homes,
             "lease_ra": self.lease[0],
             "lease_rb": self.lease[1],
             "failover": {"promotions": self.failover.0, "demotions": self.failover.1, "commands_sent": self.failover.2},
@@ -1646,10 +1682,64 @@ impl Run {
                 &score.missing[..score.missing.len().min(8)]
             ));
         }
+        if self.udp_viewers.len() == 2 {
+            // A viewer with a leg on each edge: each part when the first leg
+            // had it whole.
+            let both: Vec<Option<u64>> = self.udp_viewers[0]
+                .1
+                .iter()
+                .zip(&self.udp_viewers[1].1)
+                .map(|(a, b)| match (a, b) {
+                    (Some(a), Some(b)) => Some(*a.min(b)),
+                    (a, b) => a.or(*b),
+                })
+                .collect();
+            let score = Self::score_of(&self.parts, &self.first_us, &both, self.measured_from);
+            row.push_str(&format!(
+                "\n    two legs: whole {}/{}, median {:.0} ms, worst late {:.0} ms, missing {:?}",
+                score.measured - score.missing.len(),
+                score.measured,
+                score.median_ms,
+                score.worst_late_ms,
+                &score.missing[..score.missing.len().min(8)]
+            ));
+        }
+        if !self.homes.is_empty() {
+            // Per dip: were the edges split over the chains when it began
+            // (each on its planned primary, which are on different chains),
+            // and how long after it ended were they split again.
+            let at = |t_us: u64| {
+                self.homes
+                    .iter()
+                    .take_while(|(when, _, _)| *when <= t_us)
+                    .last()
+                    .map_or((true, true), |(_, a, b)| (*a, *b))
+            };
+            let mut dips: Vec<&(char, Dip)> = self.dips.iter().collect();
+            dips.sort_by_key(|(_, dip)| dip.from_ms);
+            let mut line = String::from("\n    split:");
+            for (chain, dip) in dips {
+                let began = self.start_us + dip.from_ms * 1_000;
+                let ended = self.start_us + dip.to_ms * 1_000;
+                let split = at(began) == (true, true);
+                let again = self
+                    .homes
+                    .iter()
+                    .find(|(when, a, b)| *when > ended && *a && *b)
+                    .map(|(when, _, _)| (*when - ended) as f64 / 1e6);
+                let again = match (at(ended + 1) == (true, true), again) {
+                    (true, _) => "split at its end".to_string(),
+                    (false, Some(s)) => format!("split {s:.1} s after"),
+                    (false, None) => "not split again".to_string(),
+                };
+                line.push_str(&format!(" {chain}@{}s {} at start, {again};", dip.from_ms / 1_000, if split { "split" } else { "NOT split" }));
+            }
+            row.push_str(&line);
+        }
         if let Some(late) = self.edge2_late {
             row.push_str(&format!(
-                "\n    edge2 late rule: late {} promoted {} caught up {} demoted {} reverted {} held off {} both late {} restored {} max trail {:.0} ms",
-                late.late_detected, late.promoted, late.caught_up, late.demoted, late.reverted, late.held_off, late.both_late, late.restored, late.max_trail_us as f64 / 1e3
+                "\n    edge2 late rule: late {} promoted {} caught up {} demoted {} reverted {} held off {} both late {} restored {} returned home {} max trail {:.0} ms",
+                late.late_detected, late.promoted, late.caught_up, late.demoted, late.reverted, late.held_off, late.both_late, late.restored, late.returned_home, late.max_trail_us as f64 / 1e3
             ));
         }
         row

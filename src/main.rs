@@ -2097,6 +2097,17 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     late_primary_max_per_minute: u32,
 
+    /// After a switch, return to the planned primary (--relay-primary-peer:
+    /// the topology splits a region's edges over the two chains) once it
+    /// has been on time this long: its own lateness and its trail behind
+    /// the parent switched to under half --late-primary-trail-ms
+    /// throughout. Make before break, as a switch; never within
+    /// --late-primary-hold-ms of the last switch. 0: stay (int8 b4: after
+    /// a dip every edge stayed on the surviving chain, and the next dip,
+    /// on it, hit every viewer's two legs).
+    #[arg(long, default_value_t = 10_000)]
+    late_primary_return_home_ms: u64,
+
     /// The primary's lease failover listener, where the controller sends
     /// RLDP. Default: the primary peer's address with the port of the
     /// controller's target (the deploy binds every forwarder's listener at
@@ -8244,7 +8255,12 @@ impl RelayFailoverController {
                     max_per_minute: args.late_primary_max_per_minute,
                     silence_us: args.relay_primary_silence_ms.saturating_mul(1_000),
                     demote_primary: edge && primary_target.is_some(),
+                    return_home_us: args.late_primary_return_home_ms.saturating_mul(1_000),
                 })
+            })
+            .map(|mut switch| {
+                switch.set_planned_primary(late_ips.map(|ips| ips[0]));
+                switch
             });
         if late.is_some() {
             info!(

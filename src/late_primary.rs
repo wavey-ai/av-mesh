@@ -92,6 +92,9 @@ pub struct LateConfig {
     /// RLDP). Without it a switch to the secondary keeps the primary full
     /// and ends once the primary is on time again (promote while late).
     pub demote_primary: bool,
+    /// Back to the planned primary once it has been on time this long
+    /// (0: stay on the parent switched to).
+    pub return_home_us: u64,
 }
 
 impl Default for LateConfig {
@@ -106,6 +109,7 @@ impl Default for LateConfig {
             max_per_minute: 4,
             silence_us: 100_000,
             demote_primary: true,
+            return_home_us: 10_000_000,
         }
     }
 }
@@ -199,6 +203,20 @@ pub struct LateSnapshot {
     pub last_late_rose_us: u64,
     pub last_late_here_at_detection_us: i64,
     pub last_late_there_at_detection_us: i64,
+    /// Attempts to return to the planned primary (`return_home_us`), and
+    /// the last one's start (unix µs).
+    pub returned_home: u64,
+    pub last_returned_home_us: u64,
+    /// Ticks a detection was held back past the threshold, by what held it:
+    /// the sustain not yet over, the other not moving on, the other late
+    /// itself (whose ever since the node started).
+    pub held_sustain_ticks: u64,
+    pub held_parts_ticks: u64,
+    pub held_other_late_ticks: u64,
+    /// The planned primary (the topology's: --relay-primary-peer), and
+    /// whether the node takes its sources from it now.
+    pub planned_primary: Option<std::net::IpAddr>,
+    pub home: bool,
     /// Ticks measured by lateness (the rest by parts), and the other
     /// parent's own lateness now and at most (µs).
     pub continuous_ticks: u64,
@@ -216,6 +234,9 @@ pub struct LateSwitch {
     /// Since when the full parent's own lateness here has been past
     /// `ROSE_US` (the decision record's onset).
     rose_since_us: Option<u64>,
+    /// Since when the planned primary, while switched away from it, has
+    /// been on time (`return_home_us`).
+    home_since_us: Option<u64>,
     /// (when, the other parent's newest part number) of the last `sustain`.
     advances: VecDeque<(u64, u64)>,
     late: bool,
@@ -343,6 +364,7 @@ impl LateSwitch {
             phase: Phase::Steady,
             late_since_us: None,
             rose_since_us: None,
+            home_since_us: None,
             advances: VecDeque::new(),
             late: false,
             held: false,
@@ -360,9 +382,15 @@ impl LateSwitch {
             measured_streams: Vec::new(),
             snapshot: LateSnapshot {
                 enabled: true,
+                home: true,
                 ..LateSnapshot::default()
             },
         }
+    }
+
+    /// The planned primary's address, for the decision record.
+    pub fn set_planned_primary(&mut self, ip: Option<std::net::IpAddr>) {
+        self.snapshot.planned_primary = ip;
     }
 
     pub const fn snapshot(&self) -> LateSnapshot {
@@ -639,6 +667,7 @@ impl LateSwitch {
             Phase::Steady => self.steady(measure, now_us),
         }
         self.snapshot.switched = self.full == Parent::Secondary;
+        self.snapshot.home = self.full == Parent::Primary;
         self.snapshot.overlap = matches!(self.phase, Phase::Overlap { .. });
     }
 
@@ -679,6 +708,7 @@ impl LateSwitch {
         // none (int8 b3 read a 10 s stand-in as one), it is its own case.
         let trail = measure.trail_us;
         if trail.is_none() && !measure.silent {
+            self.home_since_us = None;
             self.reset_detection();
             return;
         }
@@ -717,6 +747,9 @@ impl LateSwitch {
         } else {
             (PARTS_TRAIL_US, PARTS_SUSTAIN_US, PARTS_MIN)
         };
+        if self.full == Parent::Secondary && self.return_home(&measure, now_us) {
+            return;
+        }
         if measure.silent || trail.is_some_and(|trail| trail > threshold) {
             self.late_since_us.get_or_insert(now_us);
         } else {
@@ -743,7 +776,14 @@ impl LateSwitch {
         let sustained = self
             .late_since_us
             .is_some_and(|since| now_us.saturating_sub(since) >= sustain);
-        if !sustained || parts < min_parts {
+        // What holds a detection back, tick by tick (the decision record:
+        // int8 b4 asked which condition held each switch).
+        if !sustained {
+            self.snapshot.held_sustain_ticks += 1;
+            return;
+        }
+        if parts < min_parts {
+            self.snapshot.held_parts_ticks += 1;
             return;
         }
         // A parent that is late itself is no better: lateness upstream of
@@ -751,7 +791,15 @@ impl LateSwitch {
         // and switched back).
         // (The other a little late is still the better one: chain B's own
         // jitter refused int8 r4's new-edge-1 for 250 ms at half this.)
-        if measure.continuous && measure.other_late_us > threshold {
+        // Late itself means late past the threshold and at least half as
+        // late as the full parent: a blip of the other's own jitter (37 to
+        // 41 ms at rest in the int8 lab) does not hold back a switch from a
+        // primary 100 ms late, and both late together still refuses.
+        if measure.continuous
+            && measure.other_late_us > threshold
+            && measure.other_late_us.saturating_mul(2) >= measure.late_here_us.unwrap_or(i64::MAX)
+        {
+            self.snapshot.held_other_late_ticks += 1;
             return;
         }
         if !self.late {
@@ -784,9 +832,6 @@ impl LateSwitch {
         if measure.silent {
             self.snapshot.silent_switches += 1;
         }
-        self.starts.push_back(now_us);
-        self.switched_streams.clone_from(&self.measured_streams);
-        let to = self.full.other();
         // What to replay: the trail, or for a silent stream the time since
         // the primary's last source of it (at most 1 s).
         let behind_us = match trail {
@@ -795,12 +840,61 @@ impl LateSwitch {
                 .saturating_sub(measure.silent_last_source_us)
                 .min(1_000_000),
         };
+        self.start_switch(self.full.other(), behind_us, now_us);
+    }
+
+    /// Make before break to `to`: it goes full (replaying `behind_us` and a
+    /// margin), the other is demoted once `to` has caught up.
+    fn start_switch(&mut self, to: Parent, behind_us: u64, now_us: u64) {
+        self.starts.push_back(now_us);
+        self.switched_streams.clone_from(&self.measured_streams);
         self.window = Some((to, behind_us + REPLAY_MARGIN_US));
         if to == Parent::Primary {
             self.restore_until_us = now_us + RESTORE_REPEAT_US;
         }
         self.phase = Phase::Overlap { since_us: now_us, to };
+        self.home_since_us = None;
         self.reset_detection();
+    }
+
+    /// Switched away from the planned primary: back to it once it has been
+    /// on time for `return_home_us` (its own lateness, by its beacon, and
+    /// its trail behind the parent switched to, each under half the
+    /// threshold on every tick), not within the hold, not past the switches
+    /// a minute allows. The region's edges are split over the two chains
+    /// again, so that the next dip, on either, leaves each viewer a leg on
+    /// the other (int8 b4: all three New York edges on chain B for dip B).
+    fn return_home(&mut self, measure: &Measure, now_us: u64) -> bool {
+        if self.config.return_home_us == 0 {
+            return false;
+        }
+        let half = self.config.trail_us as i64 / 2;
+        // trail: the parent switched to against the planned one; the
+        // planned one's trail behind it is the negative.
+        let on_time = measure.continuous
+            && !measure.silent
+            && measure.trail_us.is_some_and(|trail| trail.saturating_neg() < half)
+            && measure.other_late_us < half;
+        if !on_time {
+            self.home_since_us = None;
+            return false;
+        }
+        let since = *self.home_since_us.get_or_insert(now_us);
+        if now_us.saturating_sub(since) < self.config.return_home_us {
+            return false;
+        }
+        let held = now_us < self.hold_off_until_us
+            || self
+                .last_switch_us
+                .is_some_and(|at| now_us.saturating_sub(at) < self.config.hold_us)
+            || self.starts.len() >= self.config.max_per_minute as usize;
+        if held {
+            return false;
+        }
+        self.snapshot.returned_home += 1;
+        self.snapshot.last_returned_home_us = now_us;
+        self.start_switch(Parent::Primary, 0, now_us);
+        true
     }
 
     /// Switched to the secondary with the primary kept full: back to the
@@ -879,6 +973,7 @@ impl LateSwitch {
 
     fn set_full(&mut self, full: Parent, now_us: u64) {
         self.primary_kept = false;
+        self.home_since_us = None;
         if full == Parent::Primary && self.full == Parent::Secondary {
             self.restore_until_us = now_us + RESTORE_REPEAT_US;
         }
@@ -1089,6 +1184,82 @@ mod tests {
         let snapshot = switch.snapshot();
         assert_eq!(snapshot.promoted, 0, "{snapshot:?}");
         assert!(snapshot.both_late >= 1, "{snapshot:?}");
+    }
+
+    /// int8 b4: after a dip on its planned primary's chain an edge stays on
+    /// the other only until the planned one has been on time for
+    /// `return_home_us`: then back, make before break, so that a region's
+    /// edges are split over the two chains again before the next dip. Not
+    /// while the planned primary is still late (the dip goes on), not
+    /// within the hold.
+    #[test]
+    fn an_edge_returns_to_its_planned_primary_once_it_is_on_time() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut heads = [FeedHead::default(); 2];
+        let none = |_: u64| [0, 0];
+        run_dated(&mut switch, &mut heads, 0, 3_000, |_| [2, 2], none);
+        // A 6 s dip on the primary's chain.
+        run_dated(&mut switch, &mut heads, 3_000, 6_000, |now| [2 + (now - 3_000).min(500) / 2, 2], none);
+        let snapshot = switch.snapshot();
+        assert!(snapshot.switched && !snapshot.home, "{snapshot:?}");
+        assert_eq!(snapshot.returned_home, 0, "{snapshot:?}");
+        // The dip over: on time again. Not back within 10 s of that...
+        run_dated(&mut switch, &mut heads, 9_000, 9_500, |_| [2, 2], none);
+        assert_eq!(switch.snapshot().returned_home, 0, "{:?}", switch.snapshot());
+        // ...back soon after, and the switch done (caught up, demoted).
+        run_dated(&mut switch, &mut heads, 18_500, 2_000, |_| [2, 2], none);
+        let snapshot = switch.snapshot();
+        assert_eq!((snapshot.returned_home, snapshot.promoted), (1, 1), "{snapshot:?}");
+        assert!(snapshot.home && !snapshot.switched && !snapshot.overlap, "{snapshot:?}");
+        let at_ms = snapshot.last_returned_home_us / 1_000;
+        assert!((19_000..=19_600).contains(&at_ms), "returned at {at_ms} ms");
+        assert_eq!(snapshot.reverted, 0, "{snapshot:?}");
+        // A dip on the other chain now passes this edge by.
+        run_dated(&mut switch, &mut heads, 20_500, 6_000, |now| [2, 2 + (now - 20_500).min(500) / 2], none);
+        let snapshot = switch.snapshot();
+        assert_eq!((snapshot.promoted, snapshot.returned_home), (1, 1), "{snapshot:?}");
+        assert!(snapshot.home, "{snapshot:?}");
+    }
+
+    /// The planned primary late on and off (every few seconds, for longer
+    /// than the settle): never back while it is not on time throughout.
+    #[test]
+    fn an_edge_does_not_return_to_a_planned_primary_late_now_and_then() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        let mut heads = [FeedHead::default(); 2];
+        let none = |_: u64| [0, 0];
+        run_dated(&mut switch, &mut heads, 0, 3_000, |_| [2, 2], none);
+        run_dated(&mut switch, &mut heads, 3_000, 3_000, |now| [2 + (now - 3_000).min(500) / 2, 2], none);
+        assert!(switch.snapshot().switched);
+        // 30 s: the planned primary 30 ms late for 300 ms every 4 s.
+        run_dated(&mut switch, &mut heads, 6_000, 30_000, |now| [if now % 4_000 < 300 { 32 } else { 2 }, 2], none);
+        let snapshot = switch.snapshot();
+        assert_eq!(snapshot.returned_home, 0, "{snapshot:?}");
+        assert!(snapshot.switched, "{snapshot:?}");
+    }
+
+    #[test]
+    fn a_gap_in_measurements_restarts_the_return_home_timer() {
+        let mut switch = LateSwitch::new(LateConfig::default());
+        switch.set_full(Parent::Secondary, 0);
+        let healthy = |now_us| Measure {
+            trail_us: Some(0),
+            full_last_source_us: now_us,
+            continuous: true,
+            ..Measure::default()
+        };
+        switch.steady(healthy(1_000_000), 1_000_000);
+        switch.steady(healthy(8_000_000), 8_000_000);
+        switch.steady(
+            Measure { full_last_source_us: 9_000_000, ..Measure::default() },
+            9_000_000,
+        );
+        switch.steady(healthy(11_000_000), 11_000_000);
+        assert_eq!(switch.snapshot().returned_home, 0);
+        switch.steady(healthy(20_999_999), 20_999_999);
+        assert_eq!(switch.snapshot().returned_home, 0);
+        switch.steady(healthy(21_000_000), 21_000_000);
+        assert_eq!(switch.snapshot().returned_home, 1);
     }
 
     /// The threshold's margin (coordinator, 26 Nov): false switches on
