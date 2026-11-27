@@ -277,6 +277,9 @@ struct Measure {
     /// The other parent's own lateness (continuous only): a parent late
     /// itself is not one to switch to.
     other_late_us: i64,
+    /// While away from the planned primary, its advertised source head
+    /// trails the active parent's source head beyond the return margin.
+    other_source_behind: bool,
     /// The other parent's newest source of a stream the full one sends.
     other_last_source_us: u64,
     /// The full parent sends a stream the node takes nothing while the
@@ -605,6 +608,15 @@ impl LateSwitch {
             match trail {
                 Some(trail) => {
                     measure.trail_us = Some(measure.trail_us.map_or(trail, |t: i64| t.max(trail)));
+                    if self.full == Parent::Secondary {
+                        // A long dip can shift the rolling lateness baseline.
+                        // Require actual source progress too, allowing a part
+                        // interval for beacon phase and half the configured
+                        // margin for jitter. Repair may carry a newer head.
+                        let margin_us = record.interval_us.saturating_add(self.config.trail_us / 2);
+                        let behind_us = f.source_head_deadline_us.saturating_sub(o.advert_deadline_us);
+                        measure.other_source_behind |= behind_us > margin_us;
+                    }
                 }
                 None => {
                     measure.continuous = false;
@@ -860,7 +872,8 @@ impl LateSwitch {
     /// Switched away from the planned primary: back to it once it has been
     /// on time for `return_home_us` (its own lateness, by its beacon, and
     /// its trail behind the parent switched to, each under half the
-    /// threshold on every tick), not within the hold, not past the switches
+    /// threshold on every tick and its source head caught up to within the
+    /// margin), not within the hold, not past the switches
     /// a minute allows. The region's edges are split over the two chains
     /// again, so that the next dip, on either, leaves each viewer a leg on
     /// the other (int8 b4: all three New York edges on chain B for dip B).
@@ -874,7 +887,8 @@ impl LateSwitch {
         let on_time = measure.continuous
             && !measure.silent
             && measure.trail_us.is_some_and(|trail| trail.saturating_neg() < half)
-            && measure.other_late_us < half;
+            && measure.other_late_us < half
+            && !measure.other_source_behind;
         if !on_time {
             self.home_since_us = None;
             return false;
