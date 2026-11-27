@@ -25922,9 +25922,6 @@ impl AppRouter {
                     "send_queue_drops": stats.send_queue_drops.load(Ordering::Relaxed),
                     "playout_skipped_parts": stats.playout_skipped_parts.load(Ordering::Relaxed),
                     "holes_past_playout": stats.holes_past_playout.load(Ordering::Relaxed),
-                    // rm/joins3 73f4d15: claimed parts the fast lane could not
-                    // have delivered whole, sent by the cache-fed lane.
-                    "fast_short_parts": stats.fast_short_parts.load(Ordering::Relaxed),
                     "moves_held_down": stats.moves_held_down.load(Ordering::Relaxed),
                     "region_silence_held": stats.region_silence_held.load(Ordering::Relaxed),
                     "tokens_sent": stats.tokens_sent.load(Ordering::Relaxed),
@@ -25946,6 +25943,13 @@ impl AppRouter {
         });
         // Phase AM item 8: the live gauges beside the counters.
         let mut body = body;
+        // rm/joins3 73f4d15: claimed parts the fast lane could not have
+        // delivered whole, sent by the cache-fed lane (outside the json!
+        // above: its macro recursion limit).
+        if let Some(client_udp) = body.get_mut("client_udp").filter(|value| value.is_object()) {
+            client_udp["fast_short_parts"] =
+                self.edge_udp_stats.fast_short_parts.load(Ordering::Relaxed).into();
+        }
         // rm/smooth: the paced catch-up's counters.
         if let Some(client_udp) = body.get_mut("client_udp").filter(|value| value.is_object()) {
             client_udp["catchup"] = catchup_json(&self.edge_udp_stats);
