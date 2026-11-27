@@ -92,6 +92,41 @@ pub(crate) fn raptorq_part_wire(part_bytes: u64, symbol_size: u16) -> (u64, u64)
         .unwrap_or((part_bytes + IP_UDP_BYTES, 1))
 }
 
+/// rm/place3: what one leg on the RaptorQ lane sends on the wire for each
+/// byte of media, thousandths: its parts' datagrams at the lane's base
+/// repair with their IP and UDP headers, for a 1 MB part at `symbol_size`
+/// (computed once a symbol size). A leg is charged at least this before the
+/// edge has measured the stream's own figure: at the media rate, two 247
+/// Mbit/s viewers (494) fit a 500 Mbit/s cap while their wire is 522-576
+/// (int8 place-b4).
+pub(crate) fn raptorq_wire_permille(symbol_size: u16) -> u32 {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u16, u32>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    if let Some(permille) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&symbol_size) {
+        return *permille;
+    }
+    const PART: u64 = 1_000_000;
+    let symbol = if symbol_size == 0 {
+        av_mesh::client_udp::DEFAULT_SYMBOL_SIZE
+    } else {
+        symbol_size.max(64)
+    };
+    let (wire, _) = raptorq_part_wire(PART, symbol);
+    let permille = (wire * 1_000 / PART).clamp(1_000, 4_000) as u32;
+    cache
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(symbol_size, permille);
+    permille
+}
+
+/// The same at the client lanes' default symbol size: the entry's floor for
+/// an edge that does not say its own.
+pub(crate) fn default_raptorq_wire_permille() -> u32 {
+    raptorq_wire_permille(av_mesh::client_udp::DEFAULT_SYMBOL_SIZE)
+}
+
 /// The charges of a stream's lanes, from its sustained media, the edge's
 /// client symbol size and the compact lane's extra datagrams a part (copies
 /// and window repair, measured at the edge).

@@ -310,6 +310,11 @@ pub(crate) struct HeavyAdvert {
     /// rate. The entry's fit check prices a session at this edge by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lanes: Option<crate::heavy_cost::LaneCosts>,
+    /// rm/place3: what a UDP leg sends on the wire a byte of media here,
+    /// thousandths (its streams' measured charge, at least the RaptorQ
+    /// lane's base); 0 from an older edge.
+    #[serde(default)]
+    pub(crate) udp_wire_permille: u32,
 }
 
 impl HeavyAdvert {
@@ -339,9 +344,16 @@ impl HeavyAdvert {
             http_permille: model.http_permille.max(lanes.http),
             ..*model
         });
+        // rm/place3: a UDP leg's egress at the wire rate.
+        let wire_permille = self
+            .udp_wire_permille
+            .max(crate::charge::default_raptorq_wire_permille());
         for charge in pending {
             cpu_used = cpu_used.saturating_add(model.session(charge.lane, charge.bps));
-            bps_used = bps_used.saturating_add(charge.bps);
+            bps_used = bps_used.saturating_add(match charge.lane {
+                Lane::Http => charge.bps,
+                _ => charge.bps.saturating_mul(u64::from(wire_permille)) / 1_000,
+            });
             if !paid.contains(&charge.stream_id) {
                 paid.push(charge.stream_id);
                 cpu_used = cpu_used.saturating_add(model.stream(charge.bps));
@@ -355,6 +367,7 @@ impl HeavyAdvert {
             holds: paid.contains(&stream_id),
             distress: self.distress.is_some(),
             lanes: self.lanes,
+            wire_permille,
             sessions,
         }
     }
@@ -788,7 +801,8 @@ impl Heavy {
 
     /// rm/place3: the wire bits a second one leg of `stream_id` on `lane`
     /// sends (the stream's lane charge, repair included; rm/charge), at
-    /// least its media rate `bps`.
+    /// least its media rate `bps` (a reader) or the RaptorQ lane's base wire
+    /// rate (a UDP leg).
     pub(crate) fn leg_wire_bps(&self, stream_id: u64, lane: Lane, bps: u64) -> u64 {
         let charges = self.charges.lock().unwrap_or_else(|p| p.into_inner());
         let wire = charges.get(&stream_id).map_or(0, |tracker| {
@@ -798,10 +812,35 @@ impl Heavy {
                 Lane::Http => value.http_bps,
             }
         });
-        wire.max(bps)
+        // rm/place3 (int8 place-b4): before the edge has the stream's own
+        // charge (two viewers admitted within a second of its start), a UDP
+        // leg is charged at the RaptorQ lane's base wire rate, never the
+        // media rate.
+        let floor = match lane {
+            Lane::UdpFast | Lane::UdpCache => bps
+                .saturating_mul(u64::from(crate::charge::raptorq_wire_permille(self.client_symbol_size())))
+                / 1_000,
+            Lane::Http => bps,
+        };
+        wire.max(floor)
     }
 
-    /// rm/place3: the client lanes' measured send rate, bits a second.
+    /// rm/place3: what a UDP leg sends on the wire a byte of media here,
+    /// thousandths: the highest of its heavy streams' charges, at least the
+    /// RaptorQ lane's base.
+    pub(crate) fn udp_wire_permille(&self, held: &[(u64, u64)]) -> u32 {
+        let floor = crate::charge::raptorq_wire_permille(self.client_symbol_size());
+        held.iter()
+            .filter(|(_, bps)| *bps > 0)
+            .map(|(stream_id, bps)| {
+                (self.leg_wire_bps(*stream_id, Lane::UdpCache, *bps).saturating_mul(1_000) / bps)
+                    .min(u64::from(u32::MAX)) as u32
+            })
+            .fold(floor, u32::max)
+    }
+
+    /// rm/place3: the client lanes' and the readers' measured send rate,
+    /// bits a second.
     pub(crate) fn measured_egress_bps(&self) -> u64 {
         self.egress_mark
             .lock()
@@ -1141,14 +1180,20 @@ impl AppRouter {
         let (streams, committed, bytes) = self.heavy_streams(&held, &reserved);
         let measured = self.heavy_measured_permille(cpus);
         self.heavy_learn(&held, &streams, measured);
-        self.heavy
-            .note_egress(self.edge_udp_stats.egress_wire_bytes(), Instant::now());
+        // rm/place3: the client lanes' wire and the readers' bytes (an
+        // LL-HLS reader's egress counts against the same cap).
+        let served = self.edge_load.inner.bytes_served.load(Ordering::Relaxed);
+        self.heavy.note_egress(
+            self.edge_udp_stats.egress_wire_bytes().saturating_add(served),
+            Instant::now(),
+        );
         Some(HeavyAdvert {
             cpus,
             budget_permille: config.heavy_budget(cpus),
             committed_permille: committed,
             measured_permille: measured,
             lanes: Some(self.heavy_next_leg_costs(&held, &streams)),
+            udp_wire_permille: self.heavy.udp_wire_permille(&held),
             egress_max_bps: config.egress_max_bps,
             committed_bps: bytes,
             streams,
@@ -1785,10 +1830,70 @@ mod tests {
             small: Vec::new(),
             distress: None,
             lanes: None,
+            udp_wire_permille: 0,
         };
         let room = advert.room(7, &pending.at("edge-1", 9_000, &config, later), &config.model);
         assert_eq!(room.cpu_used, 200 + 650 + 100, "the first session there pays the tee");
-        assert!(room.holds && room.bps_used == 240_000_000);
+        // rm/place3: a UDP leg at the RaptorQ lane's base wire rate.
+        let wire = 240_000_000 * u64::from(crate::charge::default_raptorq_wire_permille()) / 1_000;
+        assert!(room.holds && room.bps_used == wire, "{}", room.bps_used);
+    }
+
+    /// rm/place3 (int8 place-b4): two London viewers of the 247 Mbit/s
+    /// stream asked within 100 ms of each other, at lon-edge-1's 500 Mbit/s
+    /// cap, whose legs send 1.06-1.17 times the media on the wire. On
+    /// f754f66 both took lon-edge-1 (wire 522-576 Mbit/s, over its cap for
+    /// 47 s): the entry fitted each at the media rate (247 + 247 = 494) and
+    /// the edge, before it had the stream's charge, too. Now the second does
+    /// not fit edge-1 at the entry and fits edge-2; the edge's own check
+    /// charges a leg at least the RaptorQ lane's base wire rate before it
+    /// has the stream's figure, so two do not fit 500; and a reader (media
+    /// rate) beside one viewer does not either (the stagger pass).
+    #[test]
+    fn two_heavy_viewers_at_a_500_cap_go_to_two_edges_at_their_wire_rate() {
+        let config = HeavyConfig {
+            egress_max_bps: 500_000_000,
+            ..HeavyConfig::default()
+        };
+        let bps = 247_000_000;
+        let session = config.session(Some(bps), Lane::UdpFast).unwrap();
+        let reader = config.session(Some(bps), Lane::Http).unwrap();
+        let t0 = Instant::now();
+        for (index, factor) in [1_060_u32, 1_170].into_iter().enumerate() {
+            let pending = PendingHeavy::default();
+            let advert = HeavyAdvert {
+                cpus: 2,
+                budget_permille: config.heavy_budget(2),
+                committed_permille: 900,
+                measured_permille: 900,
+                egress_max_bps: config.egress_max_bps,
+                committed_bps: 0,
+                streams: vec![HeavyStream {
+                    stream_id: 7,
+                    bps,
+                    ..HeavyStream::default()
+                }],
+                small: Vec::new(),
+                distress: None,
+                lanes: None,
+                udp_wire_permille: factor,
+            };
+            // The first viewer, placed at edge-1; the second asks 100 ms on.
+            pending.charge("edge-1", &format!("7/a{index}"), 7, Lane::UdpFast, bps, true, t0, 10_000);
+            let later = t0 + Duration::from_millis(100);
+            let edge_1 = advert.room(7, &pending.at("edge-1", 9_000, &config, later), &config.model);
+            let edge_2 = advert.room(7, &pending.at("edge-2", 9_000, &config, later), &config.model);
+            assert!(!edge_1.fits(&session), "factor {factor}: {edge_1:?}");
+            assert!(edge_2.fits(&session), "factor {factor}: {edge_2:?}");
+            // A reader beside the viewer at edge-1 does not fit either.
+            assert!(!edge_1.fits(&reader), "factor {factor}: {edge_1:?}");
+        }
+        // The edge's own check before it has the stream's charge.
+        let state = Heavy::new(config);
+        let leg = state.leg_wire_bps(7, Lane::UdpFast, bps);
+        assert!(leg >= bps * 1_060 / 1_000, "{leg}");
+        assert!(2 * leg > config.egress_max_bps, "{leg}");
+        assert!(leg + state.leg_wire_bps(7, Lane::Http, bps) > config.egress_max_bps);
     }
 
     #[test]

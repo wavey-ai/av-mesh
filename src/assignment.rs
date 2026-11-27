@@ -94,6 +94,11 @@ pub struct CacheCandidate {
     /// The physical host the cache runs on, as its advertisement names it
     /// (`--host-tag`); `None` when it names none.
     pub host: Option<String>,
+    /// rm/place3: the upstream chain of the cache's planned primary parent,
+    /// as its advertisement names it (`--planned-chain`, from the deploy's
+    /// relay tree); `None` when it names none (an older node, or a deploy
+    /// that does not say).
+    pub chain: Option<String>,
     /// Its room for heavy sessions of the playlist (place240), with what
     /// this entry placed there since its advertisement; `None` for a cache
     /// that advertises none (an older node).
@@ -120,6 +125,12 @@ pub struct HeavyRoom {
     /// rm/place3: the cache's own cost a leg of each lane (learnt from its
     /// busy time), at the model's reference rate.
     pub lanes: Option<crate::heavy_cost::LaneCosts>,
+    /// rm/place3: what a UDP leg sends on the wire for each byte of media at
+    /// this cache, thousandths (its own figure, at least the RaptorQ lane's
+    /// base); 0: the media rate (an older node). A heavy session's egress
+    /// is judged at it, so that two 247 Mbit/s viewers do not fit a 500
+    /// Mbit/s cap their wire overruns.
+    pub wire_permille: u32,
     /// rm/place3: the sessions of this playlist the cache carries (with
     /// those placed since its advertisement): within the band, the cache
     /// with fewer goes first, so that two viewers within the band of each
@@ -160,12 +171,21 @@ impl HeavyRoom {
             .saturating_add(if self.holds { 0 } else { session.stream_cpu })
     }
 
+    /// rm/place3: the session's egress at this cache: a UDP leg at the
+    /// wire rate, a reader at its media rate.
+    pub fn wire(&self, session: &HeavySession) -> u64 {
+        match session.lane {
+            crate::heavy::Lane::Http => session.bps,
+            _ => session.bps.saturating_mul(u64::from(self.wire_permille.max(1_000))) / 1_000,
+        }
+    }
+
     /// The session fits the cache's budget and egress, and the cache is
     /// not in distress.
     pub fn fits(&self, session: &HeavySession) -> bool {
         !self.distress
             && self.cpu_used.saturating_add(self.cost(session)) <= self.cpu_budget
-            && self.bps_used.saturating_add(session.bps) <= self.bps_max
+            && self.bps_used.saturating_add(self.wire(session)) <= self.bps_max
     }
 
     /// How full the cache is with the session (thousandths): the larger of
@@ -173,7 +193,7 @@ impl HeavyRoom {
     pub fn fill(&self, session: &HeavySession) -> u32 {
         let cpu = u64::from(self.cpu_used.saturating_add(self.cost(session))) * 1_000
             / u64::from(self.cpu_budget.max(1));
-        let bps = u128::from(self.bps_used.saturating_add(session.bps)) * 1_000
+        let bps = u128::from(self.bps_used.saturating_add(self.wire(session))) * 1_000
             / u128::from(self.bps_max.max(1));
         cpu.max(bps.min(u128::from(u64::MAX)) as u64)
             .min(u64::from(u32::MAX)) as u32
@@ -329,6 +349,13 @@ pub struct AssignmentRequest<'a> {
     /// `second_leg_same_host` counts it (hosttag review, finding 5: the
     /// dead leg's sibling on its stopped host still looks fresh).
     pub left_hosts: &'a [String],
+    /// rm/place3: the planned upstream chains of the caches whose legs the
+    /// listener holds, and of those it is leaving (`skip`): a new leg goes
+    /// to a cache on another chain where one fits, so that a dip of one
+    /// chain (every edge planned on it) leaves the listener a leg, or a
+    /// replacement, on the other.
+    pub held_chains: &'a [String],
+    pub left_chains: &'a [String],
     /// The session is heavy (place240): it is placed by what it costs each
     /// cache, not by the tiers.
     pub heavy: Option<HeavySession>,
@@ -368,6 +395,8 @@ impl Default for AssignmentRequest<'_> {
             spare_held: None,
             place_at: None,
             left_hosts: &[],
+            held_chains: &[],
+            left_chains: &[],
             heavy: None,
             two_path_bps: None,
         }
@@ -404,6 +433,9 @@ pub struct AssignedCache {
     pub holds_playlist: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// rm/place3: the cache's planned upstream chain, if it names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -418,6 +450,10 @@ pub struct Assignment {
     /// A redundant leg shares its host with another leg of the listener:
     /// no edge on another host was eligible.
     pub second_leg_same_host: bool,
+    /// rm/place3: a leg was placed on an upstream chain the listener's
+    /// other legs (or the legs it is leaving) are on, because no cache on
+    /// another chain fitted.
+    pub same_chain: bool,
     /// Why fewer legs than asked were granted (B Y2, the lead's decision):
     /// `why=` of `ASSIGNED`, `"why"` of `/api/assignment`.
     pub short: Option<ShortGrant>,
@@ -487,6 +523,7 @@ pub fn assign(
             legs: 1,
             spare: false,
             second_leg_same_host: false,
+            same_chain: false,
             short: None,
         });
     }
@@ -708,17 +745,29 @@ pub fn assign(
     // edge on another host passes the gate, and the remembered leg's
     // pending charge lapses at its next advertisement.
     let mut second_leg_same_host = false;
+    let mut same_chain = false;
+    // rm/place3: on another planned upstream chain than the listener's
+    // other legs first (a dip of one chain leaves it a leg), then on another
+    // host, then either; never a cache that does not pass the gate.
     'legs: while caches.len() < usize::from(wanted) {
-        for apart in [true, false] {
+        for (chain_apart, apart) in [(true, true), (false, true), (true, false), (false, false)] {
+            if chain_apart && !has_chains(&caches, request) {
+                continue;
+            }
             let eligible = |cache: &CacheCandidate| {
                 !caches.iter().any(|leg| leg.node_id == cache.node_id)
                     && passes_gate(&ranked, cache)
+                    && (!chain_apart || cache.chain.is_some() && !shares_chain(cache, &caches, request))
                     && (!apart
                         || !shares_host(cache, &caches, request.held_hosts)
                             && !on_left_host(cache, request.left_hosts))
             };
+            let counts_chain = |cache: &CacheCandidate, caches: &[AssignedCache]| {
+                (!caches.is_empty() || request.redundant) && shares_chain(cache, caches, request)
+            };
             if let Some(cache) = stickies.iter().copied().find(|cache| eligible(cache)) {
                 second_leg_same_host |= shares_host(cache, &caches, request.held_hosts);
+                same_chain |= counts_chain(cache, &caches);
                 caches.push(assigned(cache, AssignmentReason::Sticky));
                 continue 'legs;
             }
@@ -770,6 +819,7 @@ pub fn assign(
             if let Some(index) = chosen {
                 let (_, _, cache) = ranked.remove(index);
                 second_leg_same_host |= shares_host(cache, &caches, request.held_hosts);
+                same_chain |= counts_chain(cache, &caches);
                 caches.push(assigned(cache, AssignmentReason::SecondPath));
                 continue 'legs;
             }
@@ -926,6 +976,7 @@ pub fn assign(
         legs,
         spare,
         second_leg_same_host,
+        same_chain,
         short,
     })
 }
@@ -1006,6 +1057,28 @@ fn assign_heavy(
             })
             .map(|(index, _)| index)
     };
+    // rm/place3: among the caches that fit, those on another planned
+    // upstream chain than the listener's other legs (held, being left, or
+    // granted in this answer) first; the band, the sessions and the hash
+    // then choose among them. Only when none on another chain fits is one
+    // on the same chain named (`same_chain`).
+    let apart = |pool: &[&CacheCandidate], caches: &[AssignedCache]| -> Vec<usize> {
+        let other: Vec<usize> = pool
+            .iter()
+            .enumerate()
+            .filter(|(_, cache)| cache.chain.is_some() && !shares_chain(cache, caches, request))
+            .map(|(index, _)| index)
+            .collect();
+        if other.is_empty() || !has_chains(caches, request) {
+            (0..pool.len()).collect()
+        } else {
+            other
+        }
+    };
+    let choose_in = |pool: &[&CacheCandidate], salt: &str, among: &[usize]| -> Option<usize> {
+        let picked: Vec<&CacheCandidate> = among.iter().map(|index| pool[*index]).collect();
+        choose(&picked, salt).map(|at| among[at])
+    };
     // One leg for a measured heavy session; an estimated one (no edge has
     // classed the stream yet) gets the legs it asks for, as before (the
     // client falls to one once its parts come as objects).
@@ -1038,13 +1111,15 @@ fn assign_heavy(
             pool.retain(|other| other.node_id != cache.node_id);
         }
     }
+    let mut same_chain = false;
     while caches.len() < usize::from(wanted) {
         let salt = if caches.is_empty() {
             String::new()
         } else {
             format!("/leg{}", caches.len())
         };
-        let Some(index) = choose(&pool, &salt) else {
+        let among = apart(&pool, &caches);
+        let Some(index) = choose_in(&pool, &salt, &among) else {
             if caches.is_empty() && heavy.refuse && !request.redundant {
                 return Some(Err(AssignmentError::HeavyFull));
             }
@@ -1055,6 +1130,7 @@ fn assign_heavy(
             break;
         };
         let cache = pool.remove(index);
+        same_chain |= has_chains(&caches, request) && shares_chain(cache, &caches, request);
         let reason = if !caches.is_empty() || request.redundant {
             AssignmentReason::SecondPath
         } else if cache.holds_playlist() {
@@ -1097,6 +1173,7 @@ fn assign_heavy(
         legs,
         spare,
         second_leg_same_host: false,
+        same_chain,
         short,
     }))
 }
@@ -1211,6 +1288,7 @@ pub fn assign_udp_in_region(
         legs: 1,
         spare: false,
         second_leg_same_host: false,
+        same_chain: false,
         short: short_grant(request.paths, wanted, 1, other_serving),
     })
 }
@@ -1223,7 +1301,25 @@ fn assigned(cache: &CacheCandidate, reason: AssignmentReason) -> AssignedCache {
         load_permille: cache.load_permille,
         holds_playlist: cache.holds_playlist(),
         host: cache.host.clone(),
+        chain: cache.chain.clone(),
     }
+}
+
+/// rm/place3: whether a cache is on an upstream chain that a leg of the
+/// listener (held, being left, or granted in this answer) is on. A cache
+/// that names no chain is on none.
+fn shares_chain(cache: &CacheCandidate, legs: &[AssignedCache], request: AssignmentRequest<'_>) -> bool {
+    cache.chain.as_deref().is_some_and(|chain| {
+        request.held_chains.iter().chain(request.left_chains).any(|held| held == chain)
+            || legs.iter().any(|leg| leg.chain.as_deref() == Some(chain))
+    })
+}
+
+/// rm/place3: whether the listener has a chain to keep apart from.
+fn has_chains(legs: &[AssignedCache], request: AssignmentRequest<'_>) -> bool {
+    !request.held_chains.is_empty()
+        || !request.left_chains.is_empty()
+        || legs.iter().any(|leg| leg.chain.is_some())
 }
 
 /// Whether a cache is on the host of a cache the listener has just left.
@@ -1463,6 +1559,7 @@ mod tests {
             failover_rank: None,
             pending_permille: 0,
             host: None,
+            chain: None,
             heavy: None,
             udp_charge_bps: None,
         }
@@ -1679,6 +1776,125 @@ mod tests {
         busy[2].load_permille = 810;
         let assignment = assign(two("listener-1"), AssignmentPolicy::default(), &busy).unwrap();
         assert_eq!(legs(&assignment), ["edge-1", "edge-4"]);
+    }
+
+    fn on_chain(chain: &str, cache: CacheCandidate) -> CacheCandidate {
+        CacheCandidate {
+            chain: Some(chain.into()),
+            ..cache
+        }
+    }
+
+    /// rm/place3: three edges on two planned chains (New York in the local
+    /// lab: new-edge-1 and -3 on chain A, new-edge-2 on chain B). A
+    /// two-path listener's legs are always on both chains while the B edge
+    /// passes the gate (on f536573 the legs were A+A for about a third of
+    /// listeners: udp0's new-edge-3 + new-edge-1, both capped in the first
+    /// dip); with the B edge over the gate, both on A, counted
+    /// (`same_chain`). A heavy viewer that leaves an edge on chain A for
+    /// late parts is placed on B while B fits, though the other A edge is
+    /// emptier; when B does not fit, on A, counted. A heavy session asked
+    /// for two legs before its rate is known gets one on each chain. An
+    /// edge that names no chain: placement as before.
+    #[test]
+    fn legs_go_to_edges_on_different_planned_chains_when_room_allows() {
+        let caches = [
+            on_chain("A", cache("edge-1", 100, Some(9))),
+            on_chain("B", cache("edge-2", 300, Some(9))),
+            on_chain("A", cache("edge-3", 100, Some(9))),
+        ];
+        let chain_of = |node: &str| caches.iter().find(|cache| cache.node_id == node).unwrap().chain.clone();
+        let two = |session: &'static str| AssignmentRequest {
+            paths: 2,
+            ..request(session)
+        };
+        let mut b_second = 0;
+        for index in 0..500 {
+            let session: &'static str = Box::leak(format!("listener-{index}").into_boxed_str());
+            let assignment = assign(two(session), AssignmentPolicy::default(), &caches).unwrap();
+            let legs = legs(&assignment);
+            assert_eq!(legs.len(), 2);
+            assert_ne!(chain_of(legs[0]), chain_of(legs[1]), "{session}: {legs:?}");
+            assert!(!assignment.same_chain);
+            b_second += usize::from(legs[1] == "edge-2");
+        }
+        assert!(b_second > 0);
+        // The B edge over the gate: both on A, counted.
+        let mut busy = caches.clone();
+        busy[1].load_permille = 900;
+        let assignment = assign(two("listener-1"), AssignmentPolicy::default(), &busy).unwrap();
+        let both = legs(&assignment);
+        assert_eq!(both.len(), 2, "{assignment:?}");
+        assert!(both.iter().all(|node| chain_of(node).as_deref() == Some("A")));
+        assert!(assignment.same_chain);
+        // A redundant leg beside a held one on A: on B.
+        // (The caller leaves the held and left caches out of the list.)
+        let held = ["A".to_owned()];
+        let redundant = AssignmentRequest {
+            paths: 1,
+            redundant: true,
+            held_chains: &held,
+            ..request("listener-2")
+        };
+        let assignment = assign(redundant, AssignmentPolicy::default(), &caches[1..]).unwrap();
+        assert_eq!(legs(&assignment), ["edge-2"]);
+        // Heavy: a mover leaving edge-1 (chain A) goes to B, emptier A or
+        // not, while B fits.
+        let heavy_on = |chain: &str, node: &str, used: u32| {
+            on_chain(
+                chain,
+                CacheCandidate {
+                    heavy: Some(HeavyRoom {
+                        cpu_used: used,
+                        ..heavy_room()
+                    }),
+                    ..cache(node, 100, Some(9))
+                },
+            )
+        };
+        let edges = [heavy_on("A", "edge-1", 1_400), heavy_on("B", "edge-2", 1_000), heavy_on("A", "edge-3", 850)];
+        let left = ["A".to_owned()];
+        let mover = AssignmentRequest {
+            playlist_bps: Some(240_000_000),
+            heavy: Some(VIEWER_240),
+            moving: true,
+            left_chains: &left,
+            ..request("viewer-1")
+        };
+        let assignment = assign(mover, AssignmentPolicy::default(), &edges[1..]).unwrap();
+        assert_eq!(legs(&assignment), ["edge-2"], "{assignment:?}");
+        assert!(!assignment.same_chain);
+        // B full: on A, counted.
+        let mut b_full = edges.clone();
+        b_full[1].heavy = Some(HeavyRoom {
+            cpu_used: 1_500,
+            ..heavy_room()
+        });
+        let assignment = assign(mover, AssignmentPolicy::default(), &b_full[1..]).unwrap();
+        assert_eq!(legs(&assignment), ["edge-3"], "{assignment:?}");
+        assert!(assignment.same_chain);
+        // Two legs before the rate is known: one on each chain.
+        let estimated = HeavySession {
+            refuse: false,
+            ..VIEWER_240
+        };
+        for index in 0..100 {
+            let session: &'static str = Box::leak(format!("start-{index}").into_boxed_str());
+            let ask = AssignmentRequest {
+                paths: 2,
+                heavy: Some(estimated),
+                ..request(session)
+            };
+            let assignment = assign(ask, AssignmentPolicy::default(), &edges).unwrap();
+            let legs = legs(&assignment);
+            assert_eq!(legs.len(), 2, "{assignment:?}");
+            assert_ne!(chain_of(legs[0]), chain_of(legs[1]), "{session}: {legs:?}");
+        }
+        // No chains named: as before (no preference, nothing counted).
+        let plain = [cache("edge-1", 100, Some(9)), cache("edge-2", 300, Some(9)), cache("edge-3", 100, Some(9))];
+        let assignment = assign(two("listener-1"), AssignmentPolicy::default(), &plain).unwrap();
+        assert_eq!(assignment.legs, 2);
+        assert!(!assignment.same_chain);
     }
 
     fn on_host(host: &str, cache: CacheCandidate) -> CacheCandidate {
@@ -2817,6 +3033,8 @@ mod tests {
             spare_held: None,
             place_at: None,
             left_hosts: &[],
+            held_chains: &[],
+            left_chains: &[],
             heavy: None,
             two_path_bps: None,
         }
@@ -3126,6 +3344,7 @@ mod tests {
             holds: true,
             distress: false,
             lanes: None,
+            wire_permille: 0,
             sessions: 0,
         }
     }

@@ -1823,9 +1823,12 @@ async fn after_a_source_stall_listeners_are_back_on_two_legs_within_a_second() {
 async fn two_heavy_admissions_at_once_reserve_their_cost_and_one_is_refused() {
     let cache = LiveTsCache::new(STREAM, Duration::from_millis(50), 2, 6, 64).await;
     let mesh = mesh_handle_for_tests(Arc::clone(&cache.chunk_cache)).await;
-    let mut router = app_router_for_tests(cache, Arc::clone(&mesh)).with_heavy(heavy_config(true, 300_000_000));
+    // rm/place3: a leg is charged at least the RaptorQ lane's base wire
+    // rate (about 1.28 x 247): one fits 450 Mbit/s, two do not.
+    let mut router = app_router_for_tests(cache, Arc::clone(&mesh)).with_heavy(heavy_config(true, 450_000_000));
     router.cache_mesh_role = CacheMeshRole::Edge;
     router.heavy.force_heavy(STREAM, 247_000_000);
+    let wire = 247_000_000 * u64::from(crate::charge::raptorq_wire_permille(router.heavy.client_symbol_size())) / 1_000;
     let (first, second) = tokio::join!(
         router.heavy_reserve(STREAM, heavy::Lane::UdpFast),
         router.heavy_reserve(STREAM, heavy::Lane::UdpFast),
@@ -1836,7 +1839,7 @@ async fn two_heavy_admissions_at_once_reserve_their_cost_and_one_is_refused() {
     };
     assert_eq!(refused, heavy::HeavyRefusal::Bytes);
     let advert = router.heavy_advert(vec![STREAM]).await.unwrap();
-    assert_eq!(advert.committed_bps, 247_000_000, "the admission in progress is advertised");
+    assert_eq!(advert.committed_bps, wire, "the admission in progress is advertised");
     drop(held);
     let advert = router.heavy_advert(vec![STREAM]).await.unwrap();
     assert_eq!(advert.committed_bps, 0);
@@ -2623,6 +2626,88 @@ async fn the_learnt_cost_of_a_heavy_leg_refuses_the_next_at_once() {
     first.finish().await;
     running.store(false, Ordering::Relaxed);
     let _ = machine.await;
+    region.shutdown().await;
+    RATE_BPS.store(0, Ordering::Relaxed);
+}
+
+/// rm/place3 (int8 place-b4 and held-b4): at a cap that takes one viewer's
+/// leg (at its wire rate) or one LL-HLS reader, but not both and not two
+/// legs (where two media rates would fit): a heavy reader reads its edge's playlist with the session in the
+/// query (as the entry's master now names it, no CMCD) and is counted
+/// there; a UDP viewer asked next is placed on the other edge; a second
+/// UDP viewer fits neither: the entry counts it refused (its busy answer
+/// names an edge), and that edge's own check refuses the leg. On f754f66 the entry fitted the second viewer
+/// beside the reader at the media rate (80 of 85), and the lab's reader was
+/// not counted at all (lon-edge-1 at 834-876 Mbit/s against 500).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_heavy_reader_and_viewers_share_one_egress_cap_at_the_wire_rate() {
+    let _turn = SERIAL.lock().await;
+    RATE_BPS.store(40_000_000, Ordering::Relaxed);
+    // One leg is about 40 x 1.28 = 51 Mbit/s on the wire, a reader 40: at
+    // 85 two media rates fit (80), a leg beside the reader does not (91).
+    let cap = 85_000_000;
+    let region = Region::start_with(198, 2, true, cap, None, true).await;
+    for index in 0..2 {
+        inject_measured(&region.edge(index), 600);
+    }
+    wait_heavy_and_rate(&region).await;
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    // The reader at edge-1, by its playlist URI's `sid`.
+    let edge_1 = region.edge(0);
+    let reader = get_for_tests(&edge_1.router, &format!("/live/{STREAM}/stream.m3u8?sid=p3-reader")).await;
+    assert!(reader.status.is_success(), "{}", reader.status);
+    let counted = edge_1
+        .router
+        .heavy_advert(vec![STREAM])
+        .await
+        .and_then(|advert| advert.streams.into_iter().find(|stream| stream.stream_id == STREAM))
+        .map_or(0, |stream| stream.http);
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    let ask = |session: &'static str| {
+        let entry = region.entry.clone();
+        async move {
+            let (assignment, _) = entry
+                .assign_reader(
+                    ReaderRequest {
+                        udp: true,
+                        stream_id: STREAM,
+                        session: Some(session),
+                        ..ReaderRequest::default()
+                    },
+                    true,
+                )
+                .await;
+            assignment.map(|assignment| assignment.caches[0].node_id.clone())
+        }
+    };
+    let first = ask("p3-viewer-1").await;
+    // The first viewer's leg, booked at its edge as a join would.
+    let first_node = first.clone().unwrap_or_default();
+    let first_edge = region.edge(usize::from(first_node == "edge-2"));
+    let held = first_edge.router.heavy_reserve(STREAM, heavy::Lane::UdpFast).await;
+    tokio::time::sleep(ADVERTISE_EVERY * 3).await;
+    let refused_before = region.entry.heavy.stats.entry_refused_udp.load(Ordering::Relaxed);
+    let second = ask("p3-viewer-2").await;
+    let entry_refused = region.entry.heavy.stats.entry_refused_udp.load(Ordering::Relaxed) - refused_before;
+    // The busy answer names an edge that refuses the leg `edge-busy`.
+    let second_node = second.clone().unwrap_or_default();
+    let second_leg = region
+        .edge(usize::from(second_node == "edge-2"))
+        .router
+        .heavy_reserve(STREAM, heavy::Lane::UdpFast)
+        .await
+        .err();
+    eprintln!(
+        "rm/place3 (wire): reader counted {counted} at edge-1; viewer-1 {first:?} (held {}); viewer-2 {second:?} (entry refused {entry_refused}); its leg there: {second_leg:?}",
+        held.as_ref().is_ok_and(|hold| hold.is_some())
+    );
+    assert_eq!(counted, 1, "the reader is counted at its edge");
+    assert_eq!(first.as_deref(), Ok("edge-2"), "the viewer goes to the edge without the reader");
+    assert!(held.is_ok_and(|hold| hold.is_some()));
+    assert_eq!(entry_refused, 1, "neither edge fits a second viewer: {second:?}");
+    assert_eq!(second_leg, Some(heavy::HeavyRefusal::Bytes));
+    drop(first_edge);
+    drop(edge_1);
     region.shutdown().await;
     RATE_BPS.store(0, Ordering::Relaxed);
 }
