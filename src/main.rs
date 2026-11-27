@@ -22735,6 +22735,7 @@ impl AppRouter {
                 .unwrap_or(0),
             "holes_past_playout": self.edge_udp_stats.holes_past_playout.load(Ordering::Relaxed),
             "playout_skipped_parts": self.edge_udp_stats.playout_skipped_parts.load(Ordering::Relaxed),
+            "fast_short_parts": self.edge_udp_stats.fast_short_parts.load(Ordering::Relaxed),
             "streams": streams,
         });
         response(
@@ -25921,6 +25922,9 @@ impl AppRouter {
                     "send_queue_drops": stats.send_queue_drops.load(Ordering::Relaxed),
                     "playout_skipped_parts": stats.playout_skipped_parts.load(Ordering::Relaxed),
                     "holes_past_playout": stats.holes_past_playout.load(Ordering::Relaxed),
+                    // rm/joins3 73f4d15: claimed parts the fast lane could not
+                    // have delivered whole, sent by the cache-fed lane.
+                    "fast_short_parts": stats.fast_short_parts.load(Ordering::Relaxed),
                     "moves_held_down": stats.moves_held_down.load(Ordering::Relaxed),
                     "region_silence_held": stats.region_silence_held.load(Ordering::Relaxed),
                     "tokens_sent": stats.tokens_sent.load(Ordering::Relaxed),
