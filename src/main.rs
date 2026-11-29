@@ -109,6 +109,12 @@ const DEFAULT_HLS_FAILOVER_BANDWIDTH_BPS: u64 = 4_000_000;
 const DEFAULT_HLS_RENDITION_STALE_MS: u64 = 5_000;
 const MAX_TELEMETRY_FEC_TARGETS: usize = 16;
 const DEFAULT_UDP_SOCKET_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+const DEFAULT_MAX_CACHED_STREAMS: usize = 64;
+const RELAY_SNAPSHOT_PUBLISH_INTERVAL: Duration = Duration::from_millis(100);
+const REGIONAL_EDGES_CACHE_TTL_MS: u64 = 1_000;
+const LLHLS_TAIL_BUNDLE_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_NATIVE_AUDIO_SUBSCRIPTIONS: usize = 4_096;
+const MAX_AUDIO_BLOCK_SESSIONS: usize = 16_384;
 const DEFAULT_MAX_RELAY_DOWNSTREAM_CHILDREN: usize = 4;
 const DEFAULT_RELAY_PRIMARY_SILENCE_MS: u64 = 250;
 const DEFAULT_RELAY_PRIMARY_RECOVERY_MS: u64 = 2_000;
@@ -187,6 +193,18 @@ fn parse_native_audio_session_message(payload: &[u8], prefix: &[u8]) -> Option<u
     session.parse().ok()
 }
 
+fn insert_audio_block_session<K: Eq + std::hash::Hash>(
+    block_sessions: &mut HashMap<K, (u64, Instant)>,
+    key: K,
+    session_id: u64,
+    expires_at: Instant,
+) {
+    if block_sessions.len() >= MAX_AUDIO_BLOCK_SESSIONS && !block_sessions.contains_key(&key) {
+        return;
+    }
+    block_sessions.insert(key, (session_id, expires_at));
+}
+
 #[derive(Debug, Clone, Copy)]
 struct NativeAudioSubscription {
     session_id: Option<u64>,
@@ -208,6 +226,35 @@ impl NativeAudioRelay {
             .retain(|_, subscription| subscription.expires_at > now);
     }
 
+    fn admit_subscription(
+        &mut self,
+        peer: SocketAddr,
+        session_id: Option<u64>,
+        now: Instant,
+    ) -> bool {
+        if !self.subscriptions.contains_key(&peer)
+            && self.subscriptions.len() >= MAX_NATIVE_AUDIO_SUBSCRIPTIONS
+        {
+            self.expire(now);
+            if self.subscriptions.len() >= MAX_NATIVE_AUDIO_SUBSCRIPTIONS {
+                warn!(
+                    peer = %peer,
+                    limit = MAX_NATIVE_AUDIO_SUBSCRIPTIONS,
+                    "native audio relay subscription cap reached; ignoring new subscription"
+                );
+                return false;
+            }
+        }
+        self.subscriptions.insert(
+            peer,
+            NativeAudioSubscription {
+                session_id,
+                expires_at: now + NATIVE_AUDIO_SUBSCRIPTION_TTL,
+            },
+        );
+        true
+    }
+
     async fn handle_control(
         &mut self,
         socket: &UdpSocket,
@@ -215,13 +262,9 @@ impl NativeAudioRelay {
         payload: &[u8],
     ) -> bool {
         if payload == NATIVE_AUDIO_SUBSCRIBE {
-            self.subscriptions.insert(
-                peer,
-                NativeAudioSubscription {
-                    session_id: None,
-                    expires_at: Instant::now() + NATIVE_AUDIO_SUBSCRIPTION_TTL,
-                },
-            );
+            if !self.admit_subscription(peer, None, Instant::now()) {
+                return true;
+            }
             if let Err(error) = socket.send_to(NATIVE_AUDIO_SUBSCRIBE_ACK, peer).await {
                 warn!(peer = %peer, error = %error, "failed to acknowledge native audio relay subscription");
             }
@@ -230,13 +273,9 @@ impl NativeAudioRelay {
         if let Some(session_id) =
             parse_native_audio_session_message(payload, NATIVE_AUDIO_SUBSCRIBE_V2_PREFIX)
         {
-            self.subscriptions.insert(
-                peer,
-                NativeAudioSubscription {
-                    session_id: Some(session_id),
-                    expires_at: Instant::now() + NATIVE_AUDIO_SUBSCRIPTION_TTL,
-                },
-            );
+            if !self.admit_subscription(peer, Some(session_id), Instant::now()) {
+                return true;
+            }
             let mut ack = Vec::with_capacity(NATIVE_AUDIO_SUBSCRIBE_ACK_V2_PREFIX.len() + 20);
             ack.extend_from_slice(NATIVE_AUDIO_SUBSCRIBE_ACK_V2_PREFIX);
             ack.extend_from_slice(session_id.to_string().as_bytes());
@@ -952,6 +991,9 @@ struct Args {
     #[arg(long, default_value_t = 2048)]
     slot_kb: usize,
 
+    #[arg(long, env = "AV_MESH_MAX_CACHED_STREAMS", default_value_t = DEFAULT_MAX_CACHED_STREAMS)]
+    max_cached_streams: usize,
+
     #[arg(long, default_value = "eu")]
     continent: String,
 
@@ -1357,12 +1399,13 @@ async fn main() -> Result<()> {
     );
     #[cfg(not(feature = "private-subnet-discovery"))]
     let private_discovery_status = PrivateDiscoveryStatus::unavailable();
-    let cache = LiveTsCache::new(
+    let cache = LiveTsCache::new_with_max_streams(
         args.stream_id,
         Duration::from_millis(args.part_ms),
         args.parts_per_segment,
         args.window_parts,
         args.slot_kb,
+        args.max_cached_streams,
     )
     .await;
     let link_telemetry = Arc::new(LinkTelemetry::new(
@@ -1456,7 +1499,11 @@ async fn main() -> Result<()> {
         None
     };
     let relay_dispatch = configured_relay_udp_dispatch(&args, &node_id)?;
-    let relay_forwarder = RelayDownstreamForwarder::bind(&args.relay_forwards).await?;
+    let relay_forwarder = RelayDownstreamForwarder::bind_with_buffer_bytes(
+        &args.relay_forwards,
+        args.udp_socket_buffer_bytes,
+    )
+    .await?;
     cache.update_relay_forward(
         relay_forwarder
             .as_ref()
@@ -2423,6 +2470,7 @@ struct WarmSourceDatagram {
 struct WarmSourceReplayBuffer {
     datagrams: VecDeque<WarmSourceDatagram>,
     object_order: VecDeque<media_object::ObjectKey>,
+    object_counts: HashMap<media_object::ObjectKey, usize>,
     bytes: usize,
 }
 
@@ -2460,9 +2508,11 @@ impl WarmSourceReplayBuffer {
             return mutation;
         }
 
-        if !self.object_order.contains(object_key) {
+        let count = self.object_counts.entry(object_key.clone()).or_insert(0);
+        if *count == 0 {
             self.object_order.push_back(object_key.clone());
         }
+        *count = count.saturating_add(1);
         self.bytes = self.bytes.saturating_add(wire.len());
         self.datagrams.push_back(WarmSourceDatagram {
             object_key: object_key.clone(),
@@ -2472,10 +2522,11 @@ impl WarmSourceReplayBuffer {
         mutation.added_datagrams = 1;
         mutation.added_bytes = wire.len();
 
-        while self.object_order.len() > RELAY_WARM_SOURCE_REPLAY_MAX_OBJECTS_PER_CHILD {
-            if let Some(oldest) = self.object_order.pop_front() {
-                self.remove_object(&oldest, &mut mutation);
-            }
+        while self.object_counts.len() > RELAY_WARM_SOURCE_REPLAY_MAX_OBJECTS_PER_CHILD {
+            let Some(oldest) = self.pop_oldest_live_object() else {
+                break;
+            };
+            self.remove_object(&oldest, &mut mutation);
         }
         while self.datagrams.len() > RELAY_WARM_SOURCE_REPLAY_MAX_DATAGRAMS_PER_CHILD
             || self.bytes > RELAY_WARM_SOURCE_REPLAY_MAX_BYTES_PER_CHILD
@@ -2486,14 +2537,9 @@ impl WarmSourceReplayBuffer {
             self.bytes = self.bytes.saturating_sub(evicted.wire.len());
             mutation.evicted_datagrams = mutation.evicted_datagrams.saturating_add(1);
             mutation.evicted_bytes = mutation.evicted_bytes.saturating_add(evicted.wire.len());
-            if !self
-                .datagrams
-                .iter()
-                .any(|entry| entry.object_key == evicted.object_key)
-            {
-                self.object_order.retain(|key| key != &evicted.object_key);
-            }
+            self.decrement_object_count(&evicted.object_key);
         }
+        self.prune_object_order_front();
         mutation
     }
 
@@ -2509,27 +2555,26 @@ impl WarmSourceReplayBuffer {
             }
         }
         self.object_order.clear();
+        self.object_counts.clear();
         self.bytes = 0;
         batch
     }
 
     fn remove_expired(&mut self, now_us: u64, mutation: &mut WarmSourceBufferMutation) {
-        let mut retained = VecDeque::with_capacity(self.datagrams.len());
-        while let Some(datagram) = self.datagrams.pop_front() {
-            if datagram.expires_at_us <= now_us {
-                self.bytes = self.bytes.saturating_sub(datagram.wire.len());
-                mutation.expired_datagrams = mutation.expired_datagrams.saturating_add(1);
-                mutation.expired_bytes = mutation.expired_bytes.saturating_add(datagram.wire.len());
-            } else {
-                retained.push_back(datagram);
-            }
+        while self
+            .datagrams
+            .front()
+            .is_some_and(|datagram| datagram.expires_at_us <= now_us)
+        {
+            let Some(datagram) = self.datagrams.pop_front() else {
+                break;
+            };
+            self.bytes = self.bytes.saturating_sub(datagram.wire.len());
+            mutation.expired_datagrams = mutation.expired_datagrams.saturating_add(1);
+            mutation.expired_bytes = mutation.expired_bytes.saturating_add(datagram.wire.len());
+            self.decrement_object_count(&datagram.object_key);
         }
-        self.datagrams = retained;
-        self.object_order.retain(|key| {
-            self.datagrams
-                .iter()
-                .any(|datagram| &datagram.object_key == key)
-        });
+        self.prune_object_order_front();
     }
 
     fn remove_object(
@@ -2537,17 +2582,50 @@ impl WarmSourceReplayBuffer {
         object_key: &media_object::ObjectKey,
         mutation: &mut WarmSourceBufferMutation,
     ) {
-        let mut retained = VecDeque::with_capacity(self.datagrams.len());
-        while let Some(datagram) = self.datagrams.pop_front() {
+        self.object_counts.remove(object_key);
+        let bytes = &mut self.bytes;
+        self.datagrams.retain(|datagram| {
             if &datagram.object_key == object_key {
-                self.bytes = self.bytes.saturating_sub(datagram.wire.len());
+                *bytes = bytes.saturating_sub(datagram.wire.len());
                 mutation.retired_datagrams = mutation.retired_datagrams.saturating_add(1);
                 mutation.retired_bytes = mutation.retired_bytes.saturating_add(datagram.wire.len());
+                false
             } else {
-                retained.push_back(datagram);
+                true
+            }
+        });
+    }
+
+    fn decrement_object_count(&mut self, object_key: &media_object::ObjectKey) {
+        if let Some(count) = self.object_counts.get_mut(object_key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.object_counts.remove(object_key);
             }
         }
-        self.datagrams = retained;
+    }
+
+    fn pop_oldest_live_object(&mut self) -> Option<media_object::ObjectKey> {
+        while let Some(key) = self.object_order.pop_front() {
+            if self.object_counts.contains_key(&key) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    fn prune_object_order_front(&mut self) {
+        while self
+            .object_order
+            .front()
+            .is_some_and(|key| !self.object_counts.contains_key(key))
+        {
+            self.object_order.pop_front();
+        }
+        if self.object_order.len() > self.object_counts.len().saturating_mul(2).saturating_add(8) {
+            let counts = &self.object_counts;
+            self.object_order.retain(|key| counts.contains_key(key));
+        }
     }
 }
 
@@ -2587,7 +2665,15 @@ struct RelayDownstreamForwarder {
 }
 
 impl RelayDownstreamForwarder {
+    #[cfg(test)]
     async fn bind(endpoints: &[RelayForwardEndpoint]) -> Result<Option<Arc<Self>>> {
+        Self::bind_with_buffer_bytes(endpoints, DEFAULT_UDP_SOCKET_BUFFER_BYTES).await
+    }
+
+    async fn bind_with_buffer_bytes(
+        endpoints: &[RelayForwardEndpoint],
+        requested_buffer_bytes: usize,
+    ) -> Result<Option<Arc<Self>>> {
         if endpoints.is_empty() {
             return Ok(None);
         }
@@ -2599,10 +2685,18 @@ impl RelayDownstreamForwarder {
                     endpoint.bind, endpoint.target
                 )
             })?;
+            let buffer_state = configure_udp_socket_buffers(
+                &socket,
+                requested_buffer_bytes,
+                "RelaySession downstream forwarder",
+            )?;
             info!(
                 bind = %socket.local_addr()?,
                 target = %endpoint.target,
                 role = ?endpoint.role,
+                requested_buffer_bytes = buffer_state.requested_bytes,
+                actual_send_bytes = buffer_state.send_bytes,
+                actual_receive_bytes = buffer_state.receive_bytes,
                 "RelaySession subscribed downstream forwarding path ready"
             );
             paths.push(RelayForwardPath {
@@ -3055,7 +3149,8 @@ impl RelayFailoverController {
         path: RelayIngressParentPath,
         observation: RelayDatagramObservation,
         now: Instant,
-    ) {
+    ) -> bool {
+        let mut snapshot_changed = false;
         match (path, observation.role) {
             (RelayIngressParentPath::Primary, MediaDatagramRole::Source) => {
                 self.last_primary_source = Some(now);
@@ -3071,6 +3166,7 @@ impl RelayFailoverController {
                         duration_us(now.saturating_duration_since(sent_at));
                 }
                 self.awaiting_secondary_source = false;
+                snapshot_changed = true;
             }
             _ => {}
         }
@@ -3082,9 +3178,11 @@ impl RelayFailoverController {
                     self.snapshot.max_media_gap_us = self.snapshot.max_media_gap_us.max(gap_us);
                 }
                 self.awaiting_post_promotion_object = false;
+                snapshot_changed = true;
             }
             self.last_decoded = Some(now);
         }
+        snapshot_changed
     }
 
     async fn tick(&mut self, now: Instant) {
@@ -3409,12 +3507,17 @@ async fn run_udp_fec_ingest(
     let mut expire_fec = interval(Duration::from_secs(1));
     expire_fec.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut reported_deadline_drops = 0_u64;
+    let mut last_relay_snapshot_publish = Instant::now();
     let mut failover_tick = interval(failover_heartbeat);
     failover_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
+                cache.update_relay_runtime(
+                    relay_dispatch.receiver().snapshot(),
+                    relay_forwarder.as_deref().map(RelayDownstreamForwarder::snapshot),
+                );
                 cache.rotate_if_due(true).await?;
                 info!("UDP-FEC mesh byte ingest shutting down");
                 return Ok(());
@@ -3423,7 +3526,9 @@ async fn run_udp_fec_ingest(
                 cache.rotate_if_due(false).await?;
             }
             _ = expire_fec.tick() => {
-                native_audio_relay.expire(Instant::now());
+                let now = Instant::now();
+                native_audio_relay.expire(now);
+                audio_block_sessions.retain(|_, (_, expires_at)| *expires_at > now);
                 let expired = receiver.expire_inactive();
                 if expired.objects > 0 || expired.flows > 0 {
                     debug!(
@@ -3436,7 +3541,11 @@ async fn run_udp_fec_ingest(
                 }
                 let relay_expired = relay_dispatch.receiver_mut().expire(now_unix_us());
                 let relay_snapshot = relay_dispatch.receiver().snapshot();
-                cache.update_relay_ingress(relay_snapshot);
+                cache.update_relay_runtime(
+                    relay_snapshot,
+                    relay_forwarder.as_deref().map(RelayDownstreamForwarder::snapshot),
+                );
+                last_relay_snapshot_publish = now;
                 if let Some(deadline_drops) = take_relay_deadline_drop_delta(
                     &mut reported_deadline_drops,
                     relay_snapshot.counters.deadline_drops,
@@ -3500,12 +3609,18 @@ async fn run_udp_fec_ingest(
                     &mut receiver,
                     &mut relay_dispatch,
                     relay_forwarder.as_deref(),
+                    &mut last_relay_snapshot_publish,
                 ).await?;
                 if let (Some(controller), Some(observation)) =
                     (relay_failover_controller.as_mut(), observation)
                 {
-                    controller.observe(RelayIngressParentPath::Primary, observation, Instant::now());
-                    cache.update_relay_failover_controller(controller.snapshot());
+                    if controller.observe(
+                        RelayIngressParentPath::Primary,
+                        observation,
+                        Instant::now(),
+                    ) {
+                        cache.update_relay_failover_controller(controller.snapshot());
+                    }
                 }
             }
             received = recv_optional_udp(&relay_secondary_socket, &mut relay_secondary_buf) => {
@@ -3530,12 +3645,18 @@ async fn run_udp_fec_ingest(
                     &mut receiver,
                     &mut relay_dispatch,
                     relay_forwarder.as_deref(),
+                    &mut last_relay_snapshot_publish,
                 ).await?;
                 if let (Some(controller), Some(observation)) =
                     (relay_failover_controller.as_mut(), observation)
                 {
-                    controller.observe(RelayIngressParentPath::Secondary, observation, Instant::now());
-                    cache.update_relay_failover_controller(controller.snapshot());
+                    if controller.observe(
+                        RelayIngressParentPath::Secondary,
+                        observation,
+                        Instant::now(),
+                    ) {
+                        cache.update_relay_failover_controller(controller.snapshot());
+                    }
                 }
             }
         }
@@ -3566,7 +3687,6 @@ async fn process_relay_audio_epoch_datagram(
     }
 
     let now = Instant::now();
-    block_sessions.retain(|_, (_, expires_at)| *expires_at > now);
     let identity = match inspect_multichannel_audio_datagram(
         &datagram[MULTICHANNEL_AUDIO_TRANSPORT_MAGIC.len()..],
     ) {
@@ -3577,15 +3697,17 @@ async fn process_relay_audio_epoch_datagram(
         }
     };
     let session_id = if let Some(session_id) = identity.session_id {
-        block_sessions.insert(
+        insert_audio_block_session(
+            block_sessions,
             identity.block_id,
-            (session_id, now + Duration::from_secs(15)),
+            session_id,
+            now + Duration::from_secs(15),
         );
         Some(session_id)
     } else {
         block_sessions
             .get(&identity.block_id)
-            .map(|(session_id, _)| *session_id)
+            .and_then(|(session_id, expires_at)| (*expires_at > now).then_some(*session_id))
     };
     let role = if identity.source_index.is_some() {
         MediaDatagramRole::Source
@@ -3634,6 +3756,7 @@ async fn process_udp_fec_ingest_datagram(
     receiver: &mut UdpFecReceiver,
     relay_dispatch: &mut RelayUdpDispatch,
     relay_forwarder: Option<&RelayDownstreamForwarder>,
+    last_snapshot_publish: &mut Instant,
 ) -> Result<Option<RelayDatagramObservation>> {
     let started = Instant::now();
     let result = process_udp_fec_ingest_datagram_inner(
@@ -3645,11 +3768,19 @@ async fn process_udp_fec_ingest_datagram(
         relay_forwarder,
     )
     .await;
-    cache.update_relay_runtime(
-        relay_dispatch.receiver().snapshot(),
-        relay_forwarder.map(RelayDownstreamForwarder::snapshot),
-    );
     cache.record_relay_processing(started.elapsed());
+    let decoded = matches!(
+        result,
+        Ok(Some(RelayDatagramObservation { decoded: true, .. }))
+    );
+    let now = Instant::now();
+    if decoded || now.duration_since(*last_snapshot_publish) >= RELAY_SNAPSHOT_PUBLISH_INTERVAL {
+        cache.update_relay_runtime(
+            relay_dispatch.receiver().snapshot(),
+            relay_forwarder.map(RelayDownstreamForwarder::snapshot),
+        );
+        *last_snapshot_publish = now;
+    }
     result
 }
 
@@ -3878,6 +4009,8 @@ async fn run_udp_media_fec_ingest(
     let mut native_audio_relay = NativeAudioRelay::default();
     let mut buf = vec![0u8; 65_536];
     let audio_block_ttl = Duration::from_secs(15);
+    let mut expire_tick = interval(Duration::from_secs(1));
+    expire_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
@@ -3885,9 +4018,13 @@ async fn run_udp_media_fec_ingest(
                 info!("media UDP-FEC access-unit ingest shutting down");
                 return Ok(());
             }
+            _ = expire_tick.tick() => {
+                let now = Instant::now();
+                native_audio_relay.expire(now);
+                audio_block_sessions.retain(|_, (_, expires_at)| *expires_at > now);
+            }
             received = socket.recv_from(&mut buf) => {
                 let (len, peer) = received?;
-                native_audio_relay.expire(Instant::now());
                 if native_audio_relay
                     .handle_control(&socket, peer, &buf[..len])
                     .await
@@ -3901,21 +4038,24 @@ async fn run_udp_media_fec_ingest(
                 );
                 if is_multichannel_audio_transport_datagram(&buf[..len]) {
                     let now = Instant::now();
-                    audio_block_sessions.retain(|_, (_, expires_at)| *expires_at > now);
                     let identity = inspect_multichannel_audio_datagram(
                         &buf[MULTICHANNEL_AUDIO_TRANSPORT_MAGIC.len()..len],
                     );
                     let session_id = identity.ok().and_then(|identity| {
                         if let Some(session_id) = identity.session_id {
-                            audio_block_sessions.insert(
+                            insert_audio_block_session(
+                                &mut audio_block_sessions,
                                 (peer, identity.block_id),
-                                (session_id, now + audio_block_ttl),
+                                session_id,
+                                now + audio_block_ttl,
                             );
                             Some(session_id)
                         } else {
                             audio_block_sessions
                                 .get(&(peer, identity.block_id))
-                                .map(|(session_id, _)| *session_id)
+                                .and_then(|(session_id, expires_at)| {
+                                    (*expires_at > now).then_some(*session_id)
+                                })
                         }
                     });
                     native_audio_relay.forward(&socket, &buf[..len], session_id);
@@ -4143,10 +4283,23 @@ impl MediaAccessUnitResponse {
 }
 
 #[derive(Debug, Clone)]
+struct RenderedPlaylist {
+    plain: Bytes,
+    gzip: Option<Bytes>,
+}
+
+impl RenderedPlaylist {
+    fn from_string(body: String) -> Self {
+        let plain = Bytes::from(body);
+        let gzip = compress_gzip_bytes(&plain);
+        Self { plain, gzip }
+    }
+}
+
+#[derive(Debug, Clone)]
 struct CachedPlaylist {
-    stream_id: u64,
     version: u64,
-    body: String,
+    rendered: RenderedPlaylist,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4164,8 +4317,9 @@ struct LiveTsCache {
     max_part_bytes: usize,
     state: RwLock<LiveState>,
     canonical_commit_locks: StdMutex<HashMap<u64, Arc<AsyncMutex<()>>>>,
-    part_updates: watch::Sender<u64>,
-    playlist_cache: Vec<StdRwLock<Option<CachedPlaylist>>>,
+    part_updates: DashMap<u64, watch::Sender<u64>>,
+    playlist_cache: DashMap<u64, CachedPlaylist>,
+    playlist_render_locks: DashMap<u64, Arc<AsyncMutex<()>>>,
     relay_ingress: StdRwLock<RelaySessionIngressSnapshot>,
     relay_failover_controller: StdRwLock<RelayFailoverControllerSnapshot>,
     relay_processing: AtomicDurationHistogram,
@@ -4174,6 +4328,7 @@ struct LiveTsCache {
 }
 
 impl LiveTsCache {
+    #[cfg(test)]
     async fn new(
         stream_id: u64,
         part_target: Duration,
@@ -4181,19 +4336,34 @@ impl LiveTsCache {
         window_parts: usize,
         slot_kb: usize,
     ) -> Arc<Self> {
+        Self::new_with_max_streams(
+            stream_id,
+            part_target,
+            parts_per_segment,
+            window_parts,
+            slot_kb,
+            DEFAULT_MAX_CACHED_STREAMS,
+        )
+        .await
+    }
+
+    async fn new_with_max_streams(
+        stream_id: u64,
+        part_target: Duration,
+        parts_per_segment: usize,
+        window_parts: usize,
+        slot_kb: usize,
+        max_streams: usize,
+    ) -> Arc<Self> {
         let options = CacheOptions {
-            num_playlists: 16,
+            num_playlists: max_streams.max(1),
             max_segments: 1,
             max_parts_per_segment: window_parts.saturating_mul(4).max(32),
             buffer_size_kb: slot_kb,
             ..CacheOptions::default()
         };
-        let playlist_cache = (0..options.num_playlists)
-            .map(|_| StdRwLock::new(None))
-            .collect();
         let chunk_cache = Arc::new(ChunkCache::new(options));
         let _ = chunk_cache.get_or_create_stream_idx(stream_id).await;
-        let (part_updates, _) = watch::channel(0);
         Arc::new(Self {
             chunk_cache,
             stream_id,
@@ -4203,14 +4373,43 @@ impl LiveTsCache {
             max_part_bytes: slot_kb * 1024,
             state: RwLock::new(LiveState::new()),
             canonical_commit_locks: StdMutex::new(HashMap::new()),
-            part_updates,
-            playlist_cache,
+            part_updates: DashMap::new(),
+            playlist_cache: DashMap::new(),
+            playlist_render_locks: DashMap::new(),
             relay_ingress: StdRwLock::new(RelaySessionIngressSnapshot::default()),
             relay_failover_controller: StdRwLock::new(RelayFailoverControllerSnapshot::default()),
             relay_processing: AtomicDurationHistogram::default(),
             relay_availability: RelayAvailabilityTelemetry::default(),
             link_telemetry: StdRwLock::new(None),
         })
+    }
+
+    fn subscribe_part_updates(&self, stream_id: u64) -> watch::Receiver<u64> {
+        if let Some(sender) = self.part_updates.get(&stream_id) {
+            return sender.subscribe();
+        }
+        self.part_updates
+            .entry(stream_id)
+            .or_insert_with(|| watch::channel(0).0)
+            .subscribe()
+    }
+
+    fn notify_part_update(&self, stream_id: u64, seq: u64) {
+        if let Some(sender) = self.part_updates.get(&stream_id) {
+            sender.send_replace(seq);
+        }
+    }
+
+    fn playlist_render_lock(&self, stream_id: u64) -> Arc<AsyncMutex<()>> {
+        if let Some(lock) = self.playlist_render_locks.get(&stream_id) {
+            return Arc::clone(lock.value());
+        }
+        Arc::clone(
+            self.playlist_render_locks
+                .entry(stream_id)
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .value(),
+        )
     }
 
     fn set_link_telemetry(&self, telemetry: Arc<LinkTelemetry>) {
@@ -4379,7 +4578,7 @@ impl LiveTsCache {
             "committed mesh byte part"
         );
         drop(state);
-        self.part_updates.send_replace(part.seq);
+        self.notify_part_update(self.stream_id, part.seq);
         Ok(())
     }
 
@@ -4439,6 +4638,7 @@ impl LiveTsCache {
             }
             if previous_epoch != Some(source_epoch) {
                 self.chunk_cache.zero_stream_id(stream_id).await;
+                self.playlist_cache.remove(&stream_id);
                 // A relay may restart and inherit an epoch that has already
                 // been active for minutes or hours. Its source age is not an
                 // epoch-activation delay. Measure only epochs observed after
@@ -4650,7 +4850,7 @@ impl LiveTsCache {
                 "committed canonical RaptorQ media object"
             );
             drop(state);
-            self.part_updates.send_replace(seq);
+            self.notify_part_update(stream_id, seq);
             return Ok(seq);
         }
 
@@ -4708,7 +4908,7 @@ impl LiveTsCache {
             "committed stream-prefixed mesh payload"
         );
         drop(state);
-        self.part_updates.send_replace(seq);
+        self.notify_part_update(stream_id, seq);
         Ok(seq)
     }
 
@@ -4742,17 +4942,11 @@ impl LiveTsCache {
 
             self.chunk_cache.zero_stream_id(stream_id).await;
             self.state.write().await.forget_stream(stream_id);
-            for cached_playlist in &self.playlist_cache {
-                let mut cached_playlist = cached_playlist
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cached_playlist
-                    .as_ref()
-                    .is_some_and(|cached| cached.stream_id == stream_id)
-                {
-                    *cached_playlist = None;
-                }
-            }
+            self.playlist_cache.remove(&stream_id);
+            self.playlist_render_locks
+                .remove_if(&stream_id, |_, lock| Arc::strong_count(lock) == 1);
+            self.part_updates
+                .remove_if(&stream_id, |_, tx| tx.receiver_count() == 0);
             retired += 1;
             drop(commit_guard);
 
@@ -4866,11 +5060,41 @@ impl LiveTsCache {
         })
     }
 
+    #[cfg(test)]
     async fn playlist(&self) -> String {
         self.playlist_for_stream_id(self.stream_id).await
     }
 
+    #[cfg(test)]
     async fn playlist_for_stream_id(&self, stream_id: u64) -> String {
+        let rendered = self.rendered_playlist_for_stream_id(stream_id).await;
+        String::from_utf8(rendered.plain.to_vec())
+            .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned())
+    }
+
+    async fn rendered_playlist(&self) -> RenderedPlaylist {
+        self.rendered_playlist_for_stream_id(self.stream_id).await
+    }
+
+    async fn rendered_playlist_for_stream_id(&self, stream_id: u64) -> RenderedPlaylist {
+        let Some((stream_idx, _last)) = self.stream_position_for_id(stream_id).await else {
+            let media_kind = self
+                .media_kind_hint(stream_id)
+                .await
+                .unwrap_or(LiveMediaKind::Fmp4);
+            let include_map = media_kind == LiveMediaKind::Fmp4
+                && self.get_init_for_stream_id(stream_id).await.is_some();
+            return RenderedPlaylist::from_string(self.empty_playlist(0, media_kind, include_map));
+        };
+        let version = self.chunk_cache.version(stream_idx).unwrap_or_default();
+        if let Some(playlist) = self.cached_playlist(stream_id, version) {
+            return playlist;
+        }
+
+        // Singleflight per-stream render lock + double-checked lookup so a
+        // thundering herd waking on a new part renders and compresses once.
+        let render_lock = self.playlist_render_lock(stream_id);
+        let _render_guard = render_lock.lock().await;
         let Some((stream_idx, last)) = self.stream_position_for_id(stream_id).await else {
             let media_kind = self
                 .media_kind_hint(stream_id)
@@ -4878,10 +5102,10 @@ impl LiveTsCache {
                 .unwrap_or(LiveMediaKind::Fmp4);
             let include_map = media_kind == LiveMediaKind::Fmp4
                 && self.get_init_for_stream_id(stream_id).await.is_some();
-            return self.empty_playlist(0, media_kind, include_map);
+            return RenderedPlaylist::from_string(self.empty_playlist(0, media_kind, include_map));
         };
         let version = self.chunk_cache.version(stream_idx).unwrap_or_default();
-        if let Some(playlist) = self.cached_playlist(stream_id, stream_idx, version) {
+        if let Some(playlist) = self.cached_playlist(stream_id, version) {
             return playlist;
         }
         let first = last.saturating_sub(self.window_parts.saturating_sub(1));
@@ -5055,22 +5279,31 @@ impl LiveTsCache {
         let fallback_segment_duration_ms =
             u64::from(nominal_part_duration_ms) * self.parts_per_segment as u64;
         let segment_target_ms = {
-            let mut state = self.state.write().await;
-            if let Some(observed_duration_ms) = observed_segment_duration_ms {
-                state
+            let existing = self
+                .state
+                .read()
+                .await
+                .stream_max_segment_duration_ms
+                .get(&stream_id)
+                .copied();
+            let needs_update = observed_segment_duration_ms
+                .is_some_and(|observed| existing.is_none_or(|current| observed > current));
+            if needs_update {
+                let observed_duration_ms = observed_segment_duration_ms.unwrap();
+                let mut state = self.state.write().await;
+                let entry = state
                     .stream_max_segment_duration_ms
                     .entry(stream_id)
                     .and_modify(|duration_ms| {
                         *duration_ms = (*duration_ms).max(observed_duration_ms);
                     })
                     .or_insert(observed_duration_ms);
+                (*entry).max(fallback_segment_duration_ms)
+            } else {
+                existing
+                    .unwrap_or(fallback_segment_duration_ms)
+                    .max(fallback_segment_duration_ms)
             }
-            state
-                .stream_max_segment_duration_ms
-                .get(&stream_id)
-                .copied()
-                .unwrap_or(fallback_segment_duration_ms)
-                .max(fallback_segment_duration_ms)
         };
         let target_duration = hls_target_duration_from_millis(segment_target_ms);
 
@@ -5154,12 +5387,9 @@ impl LiveTsCache {
         self.cache_playlist(stream_id, stream_idx, version, out)
     }
 
-    fn cached_playlist(&self, stream_id: u64, stream_idx: usize, version: u64) -> Option<String> {
-        let cached = self.playlist_cache.get(stream_idx)?.read().ok()?;
-        cached
-            .as_ref()
-            .filter(|cached| cached.stream_id == stream_id && cached.version == version)
-            .map(|cached| cached.body.clone())
+    fn cached_playlist(&self, stream_id: u64, version: u64) -> Option<RenderedPlaylist> {
+        let cached = self.playlist_cache.get(&stream_id)?;
+        (cached.version == version).then(|| cached.rendered.clone())
     }
 
     fn cache_playlist(
@@ -5168,20 +5398,18 @@ impl LiveTsCache {
         stream_idx: usize,
         version: u64,
         body: String,
-    ) -> String {
-        if self.chunk_cache.version(stream_idx) != Some(version) {
-            return body;
-        }
-        if let Some(cache) = self.playlist_cache.get(stream_idx) {
-            if let Ok(mut cached) = cache.write() {
-                *cached = Some(CachedPlaylist {
-                    stream_id,
+    ) -> RenderedPlaylist {
+        let rendered = RenderedPlaylist::from_string(body);
+        if self.chunk_cache.version(stream_idx) == Some(version) {
+            self.playlist_cache.insert(
+                stream_id,
+                CachedPlaylist {
                     version,
-                    body: body.clone(),
-                });
-            }
+                    rendered: rendered.clone(),
+                },
+            );
         }
-        body
+        rendered
     }
 
     fn empty_playlist(
@@ -5230,6 +5458,17 @@ impl LiveTsCache {
     }
 
     async fn remember_media_kind(&self, stream_id: u64, media_kind: LiveMediaKind) {
+        if self
+            .state
+            .read()
+            .await
+            .stream_media_kinds
+            .get(&stream_id)
+            .copied()
+            == Some(media_kind)
+        {
+            return;
+        }
         let mut state = self.state.write().await;
         state.stream_media_kinds.insert(stream_id, media_kind);
     }
@@ -5240,6 +5479,16 @@ impl LiveTsCache {
     }
 
     async fn remember_stream_init(&self, stream_id: u64, init: Bytes) {
+        if self
+            .state
+            .read()
+            .await
+            .stream_inits
+            .get(&stream_id)
+            .is_some_and(|existing| existing.as_ref() == init.as_ref())
+        {
+            return;
+        }
         {
             let mut state = self.state.write().await;
             state.stream_inits.insert(stream_id, init.clone());
@@ -5384,7 +5633,7 @@ impl LiveTsCache {
         start_at_oldest: bool,
     ) -> Option<(u64, Bytes, u64)> {
         let deadline = Instant::now() + Duration::from_millis(LLHLS_TAIL_WAIT_MS);
-        let mut updates = self.part_updates.subscribe();
+        let mut updates = self.subscribe_part_updates(stream_id);
         loop {
             if let Some(part) = self
                 .next_part_after_for_stream_id(stream_id, after, start_at_oldest)
@@ -5409,7 +5658,7 @@ impl LiveTsCache {
         position: HlsReloadPosition,
     ) -> bool {
         let deadline = Instant::now() + Duration::from_millis(HLS_PLAYLIST_WAIT_MS);
-        let mut updates = self.part_updates.subscribe();
+        let mut updates = self.subscribe_part_updates(stream_id);
         loop {
             if self
                 .hls_reload_position_available(stream_id, position)
@@ -7471,6 +7720,10 @@ impl EdgeLoad {
         self.egress.snapshot()
     }
 
+    fn is_overloaded(&self) -> bool {
+        self.egress.is_overloaded()
+    }
+
     fn record_rejection(&self) {
         self.egress.record_rejection();
     }
@@ -7884,10 +8137,28 @@ impl DemandTracker {
 }
 
 #[derive(Debug, Clone)]
+struct HealthyRegionalEdge {
+    node_id: String,
+    playback_base_url: String,
+    utilization: u64,
+    active_readers: u64,
+}
+
+#[derive(Debug, Default)]
+struct CachedRegionalEdges {
+    refreshed_unix_ms: u64,
+    generation: u64,
+    by_region: HashMap<String, Arc<Vec<HealthyRegionalEdge>>>,
+}
+
+#[derive(Debug, Clone)]
 struct TelemetryAggregator {
     snapshots: Arc<RwLock<HashMap<String, MeshSnapshot>>>,
     stale_nodes: Arc<RwLock<Vec<TelemetryNodeHealth>>>,
     stale_after_ms: u64,
+    snapshots_generation: Arc<AtomicU64>,
+    cached_regional_edges: Arc<StdRwLock<CachedRegionalEdges>>,
+    empty_regional_edges: Arc<Vec<HealthyRegionalEdge>>,
 }
 
 impl Default for TelemetryAggregator {
@@ -7902,6 +8173,9 @@ impl TelemetryAggregator {
             snapshots: Arc::new(RwLock::new(HashMap::new())),
             stale_nodes: Arc::new(RwLock::new(Vec::new())),
             stale_after_ms,
+            snapshots_generation: Arc::new(AtomicU64::new(0)),
+            cached_regional_edges: Arc::new(StdRwLock::new(CachedRegionalEdges::default())),
+            empty_regional_edges: Arc::new(Vec::new()),
         }
     }
 
@@ -7925,6 +8199,91 @@ impl TelemetryAggregator {
             .write()
             .await
             .retain(|node| node.node_id != node_id);
+        self.snapshots_generation.fetch_add(1, Ordering::Release);
+    }
+
+    async fn healthy_edges_for_region(&self, region: &str) -> Arc<Vec<HealthyRegionalEdge>> {
+        let now_ms = now_unix_ms();
+        let generation = self.snapshots_generation.load(Ordering::Acquire);
+        let cache_ttl_ms = if self.stale_after_ms > 0 {
+            REGIONAL_EDGES_CACHE_TTL_MS.min(self.stale_after_ms)
+        } else {
+            REGIONAL_EDGES_CACHE_TTL_MS
+        };
+        {
+            let cache = self
+                .cached_regional_edges
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if cache.generation == generation
+                && cache.refreshed_unix_ms > 0
+                && now_ms.saturating_sub(cache.refreshed_unix_ms) < cache_ttl_ms
+            {
+                return cache
+                    .by_region
+                    .get(region)
+                    .cloned()
+                    .unwrap_or_else(|| Arc::clone(&self.empty_regional_edges));
+            }
+        }
+
+        let mut by_region: HashMap<String, Vec<HealthyRegionalEdge>> = HashMap::new();
+        {
+            let snapshots = self.snapshots.read().await;
+            for snapshot in snapshots.values() {
+                if self.is_stale(snapshot, now_ms) || snapshot.node.draining {
+                    continue;
+                }
+                let Some(edge) = snapshot.edge_service.as_ref() else {
+                    continue;
+                };
+                if edge.cache_mesh_role != "edge" || edge.draining || edge.egress_overloaded {
+                    continue;
+                }
+                let Some(base_url) = edge.playback_base_url.as_ref() else {
+                    continue;
+                };
+                let utilization = if edge.egress_capacity_bps == 0 {
+                    u64::MAX
+                } else {
+                    edge.egress_observed_bps
+                        .saturating_mul(1_000_000)
+                        .saturating_div(edge.egress_capacity_bps)
+                };
+                by_region
+                    .entry(snapshot.node.region.clone())
+                    .or_default()
+                    .push(HealthyRegionalEdge {
+                        node_id: edge.node_id.clone(),
+                        playback_base_url: base_url.clone(),
+                        utilization,
+                        active_readers: edge.active_readers,
+                    });
+            }
+        }
+        let mut arc_by_region = HashMap::with_capacity(by_region.len());
+        for (region_key, mut edges) in by_region {
+            edges.sort_by(|left, right| {
+                left.utilization
+                    .cmp(&right.utilization)
+                    .then_with(|| left.active_readers.cmp(&right.active_readers))
+                    .then_with(|| left.node_id.cmp(&right.node_id))
+            });
+            arc_by_region.insert(region_key, Arc::new(edges));
+        }
+
+        let result = arc_by_region
+            .get(region)
+            .cloned()
+            .unwrap_or_else(|| Arc::clone(&self.empty_regional_edges));
+        let mut cache = self
+            .cached_regional_edges
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.refreshed_unix_ms = now_ms.max(1);
+        cache.generation = generation;
+        cache.by_region = arc_by_region;
+        result
     }
 
     #[cfg(test)]
@@ -7953,6 +8312,7 @@ impl TelemetryAggregator {
         snapshots.retain(|_, snapshot| !self.is_stale(snapshot, now_ms));
         let fresh_remote_count = snapshots.len();
         if !stale_nodes.is_empty() {
+            self.snapshots_generation.fetch_add(1, Ordering::Release);
             self.remember_stale_nodes(stale_nodes).await;
         }
         let remembered_stale_nodes = self.stale_nodes.read().await.clone();
@@ -11327,42 +11687,16 @@ impl AppRouter {
     }
 
     async fn same_region_alternative_edges(&self, path: &str, query: Option<&str>) -> Vec<String> {
-        let local = self.local_mesh_snapshot().await;
-        let (snapshots, _) = self.telemetry.snapshots_with_local(local).await;
-        let mut candidates = snapshots
-            .into_iter()
-            .filter(|snapshot| {
-                snapshot.node.node_id != self.node.node_id
-                    && snapshot.node.region == self.node.region
-                    && !snapshot.node.draining
-            })
-            .filter_map(|snapshot| snapshot.edge_service)
-            .filter(|edge| {
-                edge.cache_mesh_role == "edge" && !edge.draining && !edge.egress_overloaded
-            })
-            .filter_map(|edge| {
-                let base_url = edge.playback_base_url.as_deref()?;
-                let url = playback_request_url(base_url, path, query)?;
-                let utilization = if edge.egress_capacity_bps == 0 {
-                    u64::MAX
-                } else {
-                    edge.egress_observed_bps
-                        .saturating_mul(1_000_000)
-                        .saturating_div(edge.egress_capacity_bps)
-                };
-                Some((utilization, edge.active_readers, edge.node_id, url))
-            })
-            .collect::<Vec<_>>();
-        candidates.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.cmp(&right.2))
-        });
+        let edges = self
+            .telemetry
+            .healthy_edges_for_region(&self.node.region)
+            .await;
         let mut seen = HashSet::new();
-        candidates
-            .into_iter()
-            .filter_map(|(_, _, _, url)| seen.insert(url.clone()).then_some(url))
+        edges
+            .iter()
+            .filter(|edge| edge.node_id != self.node.node_id)
+            .filter_map(|edge| playback_request_url(&edge.playback_base_url, path, query))
+            .filter(|url| seen.insert(url.clone()))
             .take(8)
             .collect()
     }
@@ -11384,7 +11718,7 @@ impl AppRouter {
         media_path: &str,
         gzip: bool,
     ) -> HandlerResponse {
-        let overloaded = self.edge_load.admission_snapshot().overloaded;
+        let overloaded = self.edge_load.is_overloaded();
         let alternatives = self.same_region_alternative_edges(media_path, None).await;
         let stream_id = parse_stream_playlist_path(media_path).unwrap_or(self.cache.stream_id);
         if let Some(configured) = self.hls_renditions.variants(stream_id) {
@@ -11945,37 +12279,64 @@ impl AppRouter {
         }
     }
 
-    async fn known_active_stream_ids(&self) -> Vec<u64> {
-        let local = self.local_mesh_snapshot().await;
-        let (snapshots, _) = self.telemetry.snapshots_with_local(local).await;
+    async fn known_active_stream_ids_from_snapshots(
+        &self,
+        snapshots: &[MeshSnapshot],
+    ) -> Vec<u64> {
         let mut stream_ids = self.cache.active_stream_ids().await;
         for snapshot in snapshots {
-            stream_ids.extend(snapshot_stream_ids(&snapshot));
+            stream_ids.extend(snapshot_stream_ids(snapshot));
         }
         stream_ids.sort_unstable();
         stream_ids.dedup();
         stream_ids
     }
 
+    #[cfg(test)]
     async fn request_planned_local_replicas(&self, reason: &'static str) -> Vec<u64> {
+        let local = self.local_mesh_snapshot().await;
+        let (snapshots, _) = self.telemetry.snapshots_with_local(local).await;
+        self.request_planned_local_replicas_with_snapshots(&snapshots, reason)
+            .await
+    }
+
+    async fn request_planned_local_replicas_with_snapshots(
+        &self,
+        snapshots: &[MeshSnapshot],
+        reason: &'static str,
+    ) -> Vec<u64> {
         let mut requested = Vec::new();
-        for stream_id in self.known_active_stream_ids().await {
-            if self.request_planned_local_replica(stream_id, reason).await {
+        for stream_id in self.known_active_stream_ids_from_snapshots(snapshots).await {
+            if self
+                .request_planned_local_replica_with_snapshots(stream_id, snapshots, reason)
+                .await
+            {
                 requested.push(stream_id);
             }
         }
         requested
     }
 
+    #[cfg(test)]
     async fn request_planned_local_replica(&self, stream_id: u64, reason: &'static str) -> bool {
         let local = self.local_mesh_snapshot().await;
         let (snapshots, _) = self.telemetry.snapshots_with_local(local).await;
+        self.request_planned_local_replica_with_snapshots(stream_id, &snapshots, reason)
+            .await
+    }
+
+    async fn request_planned_local_replica_with_snapshots(
+        &self,
+        stream_id: u64,
+        snapshots: &[MeshSnapshot],
+        reason: &'static str,
+    ) -> bool {
         let local_bytes = self
             .cache
             .estimated_storage_bytes_for_stream(stream_id)
             .await;
         let planned_replicas =
-            self.plan_replicas_from_snapshots(stream_id, local_bytes, &snapshots, &[]);
+            self.plan_replicas_from_snapshots(stream_id, local_bytes, snapshots, &[]);
         if !planned_replicas
             .iter()
             .any(|placement| placement.target_node_id == self.node.node_id)
@@ -12021,12 +12382,10 @@ impl AppRouter {
         }
     }
 
-    async fn run_edge_lifecycle(&self) {
+    async fn run_edge_lifecycle_with_snapshots(&self, snapshots: &[MeshSnapshot]) {
         if !self.edge_lifecycle_config.enabled {
             return;
         }
-        let local = self.local_mesh_snapshot().await;
-        let (snapshots, _) = self.telemetry.snapshots_with_local(local).await;
         let nodes = snapshots
             .iter()
             .filter_map(|snapshot| {
@@ -12094,9 +12453,14 @@ async fn run_replication_planner(
         tokio::select! {
             _ = shutdown_rx.changed() => return,
             _ = ticker.tick() => {
-                router.run_edge_lifecycle().await;
+                let local = router.local_mesh_snapshot().await;
+                let (snapshots, _) = router.telemetry.snapshots_with_local(local).await;
+                router.run_edge_lifecycle_with_snapshots(&snapshots).await;
                 let requested_streams = router
-                    .request_planned_local_replicas("baseline-replication")
+                    .request_planned_local_replicas_with_snapshots(
+                        &snapshots,
+                        "baseline-replication",
+                    )
                     .await;
                 for stream_id in requested_streams {
                     debug!(
@@ -12168,9 +12532,9 @@ impl Router for AppRouter {
                         .wait_for_hls_reload_position(self.cache.stream_id, position)
                         .await;
                 }
-                let playlist = self.cache.playlist().await;
+                let playlist = self.cache.rendered_playlist().await;
                 let response =
-                    playlist_response(Bytes::from(playlist), gzip_playlists).with_no_store();
+                    playlist_response_rendered(playlist, gzip_playlists).with_no_store();
                 Ok(self.record_edge_response(method, path, query, response, started))
             }
             "/live/master.m3u8" => {
@@ -12246,9 +12610,9 @@ impl Router for AppRouter {
                             .wait_for_hls_reload_position(stream_id, position)
                             .await;
                     }
-                    let playlist = self.cache.playlist_for_stream_id(stream_id).await;
+                    let playlist = self.cache.rendered_playlist_for_stream_id(stream_id).await;
                     let response =
-                        playlist_response(Bytes::from(playlist), gzip_playlists).with_no_store();
+                        playlist_response_rendered(playlist, gzip_playlists).with_no_store();
                     return Ok(self.record_edge_response(method, path, query, response, started));
                 }
 
@@ -12833,6 +13197,7 @@ impl Router for AppRouter {
                 // every five milliseconds.
                 let mut read = self.edge_load.begin_read(true);
                 let mut bytes_served = 0_usize;
+                let mut last_activity = Instant::now();
                 loop {
                     let Some(bundle) = self
                         .cache
@@ -12843,6 +13208,10 @@ impl Router for AppRouter {
                         )
                         .await
                     else {
+                        if last_activity.elapsed() >= LLHLS_TAIL_BUNDLE_STREAM_IDLE_TIMEOUT {
+                            read.finish(bytes_served);
+                            return stream_writer.finish().await;
+                        }
                         continue;
                     };
                     let frame = match encode_tail_bundle_stream_frame(bundle) {
@@ -12857,6 +13226,7 @@ impl Router for AppRouter {
                         read.finish(bytes_served);
                         return Err(error);
                     }
+                    last_activity = Instant::now();
                     bytes_served = bytes_served.saturating_add(frame_len);
                     read.record_bytes(frame_len);
                     next_sequence = match next_sequence.checked_add(part_count as u64) {
@@ -13139,6 +13509,32 @@ fn response(
     }
 }
 
+fn compress_gzip_bytes(body: &[u8]) -> Option<Bytes> {
+    let mut encoder = GzEncoder::new(Vec::with_capacity(body.len()), Compression::fast());
+    encoder.write_all(body).ok()?;
+    encoder.finish().ok().map(Bytes::from)
+}
+
+fn playlist_response_rendered(rendered: RenderedPlaylist, gzip: bool) -> HandlerResponse {
+    let mut response = response(
+        StatusCode::OK,
+        Some(rendered.plain),
+        Some("application/vnd.apple.mpegurl"),
+    );
+    response
+        .headers
+        .push(("vary".into(), "Accept-Encoding".into()));
+    if gzip {
+        if let Some(compressed) = rendered.gzip {
+            response.body = Some(compressed);
+            response
+                .headers
+                .push(("content-encoding".into(), "gzip".into()));
+        }
+    }
+    response
+}
+
 fn playlist_response(body: Bytes, gzip: bool) -> HandlerResponse {
     let mut response = response(
         StatusCode::OK,
@@ -13152,14 +13548,11 @@ fn playlist_response(body: Bytes, gzip: bool) -> HandlerResponse {
         return response;
     }
 
-    let mut encoder = GzEncoder::new(Vec::with_capacity(body.len()), Compression::fast());
-    if encoder.write_all(&body).is_ok() {
-        if let Ok(compressed) = encoder.finish() {
-            response.body = Some(Bytes::from(compressed));
-            response
-                .headers
-                .push(("content-encoding".into(), "gzip".into()));
-        }
+    if let Some(compressed) = compress_gzip_bytes(&body) {
+        response.body = Some(compressed);
+        response
+            .headers
+            .push(("content-encoding".into(), "gzip".into()));
     }
     response
 }
@@ -15066,11 +15459,7 @@ mod tests {
             1
         );
         assert!(cache.chunk_cache.get_stream_idx(stream_id).await.is_none());
-        assert!(cache.playlist_cache.iter().all(|cached| cached
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_none_or(|entry| entry.stream_id != stream_id)));
+        assert!(!cache.playlist_cache.contains_key(&stream_id));
         assert!(!cache
             .canonical_commit_locks
             .lock()

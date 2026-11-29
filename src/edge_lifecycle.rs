@@ -46,7 +46,7 @@ pub struct EdgeLifecycleNode {
     pub draining: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EdgeLifecycleAction {
     Provision { region: String },
     Close { node_id: String, region: String },
@@ -94,7 +94,12 @@ impl EdgeLifecyclePlanner {
                 .filter(|node| !node.draining)
                 .min_by(|left, right| left.node_id.cmp(&right.node_id));
 
-            let pressure = overloaded || readers >= config.scale_up_active_readers;
+            let pressure = overloaded
+                || (live_nodes > 0
+                    && readers
+                        >= config
+                            .scale_up_active_readers
+                            .saturating_mul(live_nodes as u64));
             let samples = if pressure {
                 let samples = self.pressure_samples.entry(region.to_owned()).or_default();
                 *samples = samples.saturating_add(1);
@@ -127,6 +132,7 @@ impl EdgeLifecyclePlanner {
             {
                 continue;
             }
+            let leader_id = leader.map(|node| node.node_id.as_str());
             let candidate = region_nodes
                 .iter()
                 .filter(|node| !node.draining && node.active_readers == 0)
@@ -135,11 +141,14 @@ impl EdgeLifecyclePlanner {
                     now_unix_ms.saturating_sub(activity) >= idle_ms
                 })
                 .min_by(|left, right| {
+                    let left_is_leader = Some(left.node_id.as_str()) == leader_id;
+                    let right_is_leader = Some(right.node_id.as_str()) == leader_id;
                     let left_activity = left.last_response_unix_ms.unwrap_or(left.updated_unix_ms);
                     let right_activity =
                         right.last_response_unix_ms.unwrap_or(right.updated_unix_ms);
-                    left_activity
-                        .cmp(&right_activity)
+                    left_is_leader
+                        .cmp(&right_is_leader)
+                        .then_with(|| left_activity.cmp(&right_activity))
                         .then_with(|| left.node_id.cmp(&right.node_id))
                 });
             if let Some(node) = candidate {
@@ -150,7 +159,7 @@ impl EdgeLifecyclePlanner {
             }
         }
 
-        actions.sort_by(|left, right| format!("{left:?}").cmp(&format!("{right:?}")));
+        actions.sort();
         actions
     }
 }
@@ -221,7 +230,32 @@ mod tests {
         assert_eq!(
             planner.plan(&config, &nodes, "edge-a", 61_000),
             vec![EdgeLifecycleAction::Close {
-                node_id: "edge-a".into(),
+                node_id: "edge-b".into(),
+                region: "uk".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn reader_scale_up_threshold_scales_with_live_edge_count() {
+        let config = EdgeLifecycleConfig {
+            enabled: true,
+            max_edges_per_region: 4,
+            scale_up_active_readers: 80,
+            ..EdgeLifecycleConfig::default()
+        };
+        let mut planner = EdgeLifecyclePlanner::default();
+        // 2 live nodes with 50 readers each = 100 aggregate < 80 * 2 = 160 -> no scale up.
+        let balanced = [node("edge-a", 50, false, 100_000), node("edge-b", 50, false, 100_000)];
+        assert!(planner.plan(&config, &balanced, "edge-a", 100_000).is_empty());
+        assert!(planner.plan(&config, &balanced, "edge-a", 105_000).is_empty());
+
+        // 2 live nodes with 80 readers each = 160 >= 80 * 2 -> scales up after 2 samples.
+        let saturated = [node("edge-a", 80, false, 110_000), node("edge-b", 80, false, 110_000)];
+        assert!(planner.plan(&config, &saturated, "edge-a", 110_000).is_empty());
+        assert_eq!(
+            planner.plan(&config, &saturated, "edge-a", 115_000),
+            vec![EdgeLifecycleAction::Provision {
                 region: "uk".into()
             }]
         );

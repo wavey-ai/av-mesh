@@ -514,11 +514,38 @@ struct CompletedObject {
     parent_sessions: HashSet<u64>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SessionAuthView {
+    session_id: u64,
+    generation: TopologyGeneration,
+    subscription_id: SubscriptionId,
+    parent_path: ParentPath,
+    controlled_qualification: bool,
+}
+
+impl From<&AuthenticatedRelayParentSession> for SessionAuthView {
+    fn from(session: &AuthenticatedRelayParentSession) -> Self {
+        Self {
+            session_id: session.session_id,
+            generation: session.generation,
+            subscription_id: session.subscription_id,
+            parent_path: session.parent_path,
+            controlled_qualification: session.controlled_qualification,
+        }
+    }
+}
+
 /// Bounded cross-parent object receiver.
 #[derive(Debug)]
 pub struct RelayObjectReceiver {
     config: RelayObjectReceiverConfig,
     sessions: HashMap<u64, AuthenticatedRelayParentSession>,
+    session_last_activity_us: HashMap<u64, u64>,
+    session_registered_seq: HashMap<u64, u64>,
+    next_session_seq: u64,
+    primary_sessions: usize,
+    secondary_sessions: usize,
+    controlled_sessions: usize,
     objects: HashMap<ObjectKey, ActiveObject>,
     logical_keys: HashMap<LogicalObjectIdentity, ObjectKey>,
     completed: HashMap<ObjectKey, CompletedObject>,
@@ -536,6 +563,12 @@ impl RelayObjectReceiver {
         Ok(Self {
             config,
             sessions: HashMap::new(),
+            session_last_activity_us: HashMap::new(),
+            session_registered_seq: HashMap::new(),
+            next_session_seq: 0,
+            primary_sessions: 0,
+            secondary_sessions: 0,
+            controlled_sessions: 0,
             objects: HashMap::new(),
             logical_keys: HashMap::new(),
             completed: HashMap::new(),
@@ -565,31 +598,11 @@ impl RelayObjectReceiver {
 
     #[must_use]
     pub fn snapshot(&self) -> RelayIngressSnapshot {
-        let primary_sessions = self
-            .sessions
-            .values()
-            .filter(|session| session.parent_path == ParentPath::Primary)
-            .count();
-        let secondary_sessions = self
-            .sessions
-            .values()
-            .filter(|session| {
-                matches!(
-                    session.parent_path,
-                    ParentPath::Secondary | ParentPath::PromotedSecondary
-                )
-            })
-            .count();
-        let controlled_sessions = self
-            .sessions
-            .values()
-            .filter(|session| session.controlled_qualification)
-            .count();
         RelayIngressSnapshot {
-            primary_sessions,
-            secondary_sessions,
-            authenticated_sessions: self.sessions.len().saturating_sub(controlled_sessions),
-            controlled_sessions,
+            primary_sessions: self.primary_sessions,
+            secondary_sessions: self.secondary_sessions,
+            authenticated_sessions: self.sessions.len().saturating_sub(self.controlled_sessions),
+            controlled_sessions: self.controlled_sessions,
             active_objects: self.objects.len(),
             completed_objects: self.completed.len(),
             active_object_bytes: self.buffered_object_bytes,
@@ -605,7 +618,8 @@ impl RelayObjectReceiver {
         session: AuthenticatedRelayParentSession,
     ) -> Result<(), RelayIngressError> {
         debug_assert!(!session.controlled_qualification);
-        self.register_parent_session_inner(session)
+        let _ = self.register_parent_session_inner(session)?;
+        Ok(())
     }
 
     /// Register an explicitly controlled qualification session. Production
@@ -615,29 +629,143 @@ impl RelayObjectReceiver {
         &mut self,
         session: ControlledRelayParentSession,
     ) -> Result<(), RelayIngressError> {
-        self.register_parent_session_inner(session.0)
+        let _ = self.register_parent_session_inner(session.0)?;
+        Ok(())
+    }
+
+    /// Explicitly unregister a parent session so churned peers release table capacity.
+    pub fn unregister_parent_session(&mut self, session_id: u64) -> bool {
+        self.remove_session_inner(session_id)
+    }
+
+    /// Expire parent sessions that have been idle for at least `idle_timeout_us`
+    /// and have no active object assemblies in flight.
+    pub fn expire_idle_sessions(&mut self, now_us: u64, idle_timeout_us: u64) -> usize {
+        if idle_timeout_us == 0 || self.sessions.is_empty() {
+            return 0;
+        }
+        let active_sessions: HashSet<u64> = self
+            .objects
+            .values()
+            .flat_map(|active| active.parent_sessions.iter().copied())
+            .collect();
+        let expired: Vec<u64> = self
+            .session_last_activity_us
+            .iter()
+            .filter_map(|(&session_id, &last_activity_us)| {
+                (!active_sessions.contains(&session_id)
+                    && now_us.saturating_sub(last_activity_us) >= idle_timeout_us)
+                    .then_some(session_id)
+            })
+            .collect();
+        let mut removed = 0;
+        for session_id in expired {
+            if self.remove_session_inner(session_id) {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     fn register_parent_session_inner(
         &mut self,
         session: AuthenticatedRelayParentSession,
-    ) -> Result<(), RelayIngressError> {
+    ) -> Result<Option<u64>, RelayIngressError> {
         if let Some(existing) = self.sessions.get(&session.session_id) {
             return if existing == &session {
-                Ok(())
+                Ok(None)
             } else {
                 Err(RelayIngressError::ParentSessionConflict(session.session_id))
             };
         }
+        let mut evicted = None;
         if self.sessions.len() >= self.config.max_parent_sessions {
-            return Err(RelayIngressError::LimitExceeded {
-                field: "parent_sessions",
-                actual: self.sessions.len().saturating_add(1),
-                maximum: self.config.max_parent_sessions,
-            });
+            evicted = self.evict_oldest_idle_session();
+            if self.sessions.len() >= self.config.max_parent_sessions {
+                return Err(RelayIngressError::LimitExceeded {
+                    field: "parent_sessions",
+                    actual: self.sessions.len().saturating_add(1),
+                    maximum: self.config.max_parent_sessions,
+                });
+            }
         }
-        self.sessions.insert(session.session_id, session);
-        Ok(())
+        let session_id = session.session_id;
+        self.increment_session_counts(&session);
+        self.sessions.insert(session_id, session);
+        self.next_session_seq = self.next_session_seq.saturating_add(1);
+        self.session_registered_seq
+            .insert(session_id, self.next_session_seq);
+        Ok(evicted)
+    }
+
+    fn evict_oldest_idle_session(&mut self) -> Option<u64> {
+        let active_sessions: HashSet<u64> = self
+            .objects
+            .values()
+            .flat_map(|active| active.parent_sessions.iter().copied())
+            .collect();
+        let victim = self
+            .sessions
+            .keys()
+            .copied()
+            .filter(|session_id| !active_sessions.contains(session_id))
+            .min_by_key(|session_id| {
+                (
+                    self.session_last_activity_us
+                        .get(session_id)
+                        .copied()
+                        .unwrap_or(0),
+                    self.session_registered_seq
+                        .get(session_id)
+                        .copied()
+                        .unwrap_or(0),
+                )
+            })?;
+        self.remove_session_inner(victim).then_some(victim)
+    }
+
+    fn remove_session_inner(&mut self, session_id: u64) -> bool {
+        let Some(removed) = self.sessions.remove(&session_id) else {
+            return false;
+        };
+        self.decrement_session_counts(&removed);
+        self.session_last_activity_us.remove(&session_id);
+        self.session_registered_seq.remove(&session_id);
+        for active in self.objects.values_mut() {
+            active.parent_sessions.remove(&session_id);
+        }
+        for completed in self.completed.values_mut() {
+            completed.parent_sessions.remove(&session_id);
+        }
+        true
+    }
+
+    fn increment_session_counts(&mut self, session: &AuthenticatedRelayParentSession) {
+        match session.parent_path {
+            ParentPath::Primary => {
+                self.primary_sessions = self.primary_sessions.saturating_add(1);
+            }
+            ParentPath::Secondary | ParentPath::PromotedSecondary => {
+                self.secondary_sessions = self.secondary_sessions.saturating_add(1);
+            }
+        }
+        if session.controlled_qualification {
+            self.controlled_sessions = self.controlled_sessions.saturating_add(1);
+        }
+    }
+
+    fn decrement_session_counts(&mut self, session: &AuthenticatedRelayParentSession) {
+        match session.parent_path {
+            ParentPath::Primary => {
+                self.primary_sessions = self.primary_sessions.saturating_sub(1);
+            }
+            ParentPath::Secondary | ParentPath::PromotedSecondary => {
+                self.secondary_sessions = self.secondary_sessions.saturating_sub(1);
+            }
+        }
+        if session.controlled_qualification {
+            self.controlled_sessions = self.controlled_sessions.saturating_sub(1);
+        }
     }
 
     /// Admit one reliable announcement from an authenticated assigned parent.
@@ -663,8 +791,9 @@ impl RelayObjectReceiver {
         now_us: u64,
     ) -> Result<RelayAnnouncementOutcome, RelayIngressError> {
         self.expire_if_due(now_us);
-        let session = self.session(session_id)?.clone();
-        validate_session_announcement(&session, &announcement)?;
+        let session = SessionAuthView::from(self.session(session_id)?);
+        validate_session_announcement(session, &announcement)?;
+        self.session_last_activity_us.insert(session_id, now_us);
         announcement.coding.validate(self.config.relay_limits)?;
         if announcement.initial_repair_symbols > self.config.relay_limits.max_extra_repair_symbols {
             return Err(RelayIngressError::LimitExceeded {
@@ -689,7 +818,7 @@ impl RelayObjectReceiver {
             add_parent_to_set(
                 &self.sessions,
                 &mut completed.parent_sessions,
-                &session,
+                session_id,
                 self.config.max_parents_per_object,
             )?;
             return Ok(RelayAnnouncementOutcome::AlreadyComplete);
@@ -706,7 +835,7 @@ impl RelayObjectReceiver {
             add_parent_to_set(
                 &self.sessions,
                 &mut active.parent_sessions,
-                &session,
+                session_id,
                 self.config.max_parents_per_object,
             )?;
             active.last_activity_us = now_us;
@@ -758,35 +887,6 @@ impl RelayObjectReceiver {
         Ok(RelayAnnouncementOutcome::Started)
     }
 
-    fn ensure_controlled_announcement(
-        &mut self,
-        session_id: u64,
-        wire: &[u8],
-        now_us: u64,
-    ) -> Result<(), RelayIngressError> {
-        let session = self.session(session_id)?.clone();
-        if !session.controlled_qualification {
-            return Err(RelayIngressError::AnnouncementRequired);
-        }
-        let symbol = decode_datagram(wire, self.config.relay_limits)?;
-        validate_session_symbol(&session, &symbol)?;
-        let announcement = ObjectAnnouncement {
-            generation: symbol.generation,
-            subscription_id: symbol.subscription_id,
-            key: symbol.object_key,
-            kind: symbol.object_kind,
-            deadline: symbol.deadline,
-            coding: symbol.coding,
-            // RLS1 does not carry repair-cursor state. These fields remain zero
-            // in qualification-derived announcements and are never used to
-            // produce additional repair symbols at the receiver.
-            initial_repair_symbols: 0,
-            next_packet_sequence: 0,
-        };
-        self.try_announce_object(session_id, announcement, now_us)?;
-        Ok(())
-    }
-
     /// Decode and admit one RLS1 datagram from a registered authenticated
     /// parent. `now_us` uses the same clock domain as the announced deadline.
     pub fn push_wire_datagram(
@@ -795,8 +895,19 @@ impl RelayObjectReceiver {
         wire: &[u8],
         now_us: u64,
     ) -> Result<RelayIngressOutcome, RelayIngressError> {
+        self.push_wire_datagram_inner(session_id, wire, now_us, false)
+    }
+
+    fn push_wire_datagram_inner(
+        &mut self,
+        session_id: u64,
+        wire: &[u8],
+        now_us: u64,
+        allow_controlled_announcement: bool,
+    ) -> Result<RelayIngressOutcome, RelayIngressError> {
         self.counters.datagrams_received = self.counters.datagrams_received.saturating_add(1);
-        let result = self.try_push_wire_datagram(session_id, wire, now_us);
+        let result =
+            self.try_push_wire_datagram(session_id, wire, now_us, allow_controlled_announcement);
         if let Err(error) = &result {
             self.record_rejection(error, true);
         }
@@ -808,12 +919,41 @@ impl RelayObjectReceiver {
         session_id: u64,
         wire: &[u8],
         now_us: u64,
+        allow_controlled_announcement: bool,
     ) -> Result<RelayIngressOutcome, RelayIngressError> {
-        let session = self.session(session_id)?.clone();
+        let session = SessionAuthView::from(self.session(session_id)?);
         let symbol = decode_datagram(wire, self.config.relay_limits)?;
 
         self.expire_if_due(now_us);
-        validate_session_symbol(&session, &symbol)?;
+        validate_session_symbol(session, &symbol)?;
+        self.session_last_activity_us.insert(session_id, now_us);
+
+        if allow_controlled_announcement && session.controlled_qualification {
+            let needs_announcement = if let Some(completed) = self.completed.get(&symbol.object_key)
+            {
+                !completed.parent_sessions.contains(&session_id)
+            } else if let Some(active) = self.objects.get(&symbol.object_key) {
+                !active.parent_sessions.contains(&session_id)
+            } else {
+                true
+            };
+            if needs_announcement {
+                let announcement = ObjectAnnouncement {
+                    generation: symbol.generation,
+                    subscription_id: symbol.subscription_id,
+                    key: symbol.object_key.clone(),
+                    kind: symbol.object_kind,
+                    deadline: symbol.deadline,
+                    coding: symbol.coding,
+                    // RLS1 does not carry repair-cursor state. These fields remain zero
+                    // in qualification-derived announcements and are never used to
+                    // produce additional repair symbols at the receiver.
+                    initial_repair_symbols: 0,
+                    next_packet_sequence: 0,
+                };
+                self.try_announce_object(session_id, announcement, now_us)?;
+            }
+        }
 
         let logical = LogicalObjectIdentity::from(&symbol.object_key);
         if self
@@ -825,7 +965,7 @@ impl RelayObjectReceiver {
         }
 
         if let Some(completed) = self.completed.get(&symbol.object_key) {
-            validate_completed_symbol(completed, &session, &symbol)?;
+            validate_completed_symbol(completed, session, &symbol)?;
             self.counters.duplicate_datagrams = self.counters.duplicate_datagrams.saturating_add(1);
             match symbol.role {
                 MediaDatagramRole::Source => {
@@ -849,7 +989,14 @@ impl RelayObjectReceiver {
         // races decode completion is classified as a duplicate instead of a
         // deadline or authentication failure.
         if symbol.deadline.is_expired_at(now_us) {
-            self.expire(now_us);
+            let has_expired_active = self
+                .objects
+                .get(&symbol.object_key)
+                .is_some_and(|state| state.announcement.deadline.is_expired_at(now_us));
+            if has_expired_active && self.remove_active_object(&symbol.object_key, true).is_some() {
+                self.counters.expired_objects = self.counters.expired_objects.saturating_add(1);
+            }
+            self.expire_if_due(now_us);
             return Err(RelayIngressError::DeadlineExpired);
         }
 
@@ -1074,36 +1221,37 @@ impl RelayObjectReceiver {
 fn add_parent_to_set(
     sessions: &HashMap<u64, AuthenticatedRelayParentSession>,
     parent_sessions: &mut HashSet<u64>,
-    candidate: &AuthenticatedRelayParentSession,
+    candidate_id: u64,
     max_parents: usize,
 ) -> Result<(), RelayIngressError> {
-    if parent_sessions.contains(&candidate.session_id) {
+    if parent_sessions.contains(&candidate_id) {
         return Ok(());
     }
+    let candidate = sessions
+        .get(&candidate_id)
+        .ok_or(RelayIngressError::ParentSessionMissing(candidate_id))?;
     if parent_sessions.len() >= max_parents {
         return Err(RelayIngressError::ParentLimitExceeded);
     }
     for existing_id in parent_sessions.iter() {
-        let existing = sessions
-            .get(existing_id)
-            .expect("object parent sessions remain registered");
+        let Some(existing) = sessions.get(existing_id) else {
+            continue;
+        };
         if existing.identity.peer == candidate.identity.peer
             && !(existing.controlled_qualification && candidate.controlled_qualification)
         {
-            return Err(RelayIngressError::ParentSessionConflict(
-                candidate.session_id,
-            ));
+            return Err(RelayIngressError::ParentSessionConflict(candidate_id));
         }
         if existing.parent_path == candidate.parent_path {
             return Err(RelayIngressError::ParentRoleConflict);
         }
     }
-    parent_sessions.insert(candidate.session_id);
+    parent_sessions.insert(candidate_id);
     Ok(())
 }
 
 fn validate_session_announcement(
-    session: &AuthenticatedRelayParentSession,
+    session: SessionAuthView,
     announcement: &ObjectAnnouncement,
 ) -> Result<(), RelayIngressError> {
     if announcement.generation != session.generation
@@ -1115,7 +1263,7 @@ fn validate_session_announcement(
 }
 
 fn validate_session_symbol(
-    session: &AuthenticatedRelayParentSession,
+    session: SessionAuthView,
     symbol: &relay_session::RelayDatagram,
 ) -> Result<(), RelayIngressError> {
     if symbol.generation != session.generation
@@ -1129,7 +1277,7 @@ fn validate_session_symbol(
 
 fn validate_completed_symbol(
     completed: &CompletedObject,
-    session: &AuthenticatedRelayParentSession,
+    session: SessionAuthView,
     symbol: &relay_session::RelayDatagram,
 ) -> Result<(), RelayIngressError> {
     if !completed.parent_sessions.contains(&session.session_id)
@@ -1228,7 +1376,9 @@ impl RelayUdpDispatch {
             return Err(RelayIngressError::UdpPeerConflict(peer));
         }
         let session_id = session.session_id;
-        self.receiver.register_parent_session(session)?;
+        if let Some(evicted) = self.receiver.register_parent_session_inner(session)? {
+            self.purge_peer_mappings_for_session(evicted);
+        }
         self.sessions_by_peer.insert(peer, session_id);
         Ok(())
     }
@@ -1248,10 +1398,51 @@ impl RelayUdpDispatch {
             return Err(RelayIngressError::UdpPeerConflict(peer));
         }
         let session_id = session.session_id();
-        self.receiver.register_controlled_parent_session(session)?;
+        if let Some(evicted) = self.receiver.register_parent_session_inner(session.0)? {
+            self.purge_peer_mappings_for_session(evicted);
+        }
         self.sessions_by_peer.insert(peer, session_id);
         self.controlled_announcement_sessions.insert(session_id);
         Ok(())
+    }
+
+    /// Remove one peer address binding and unregister its parent session.
+    pub fn unbind_peer(&mut self, peer: SocketAddr) -> Option<u64> {
+        let session_id = self.sessions_by_peer.remove(&peer)?;
+        if !self
+            .sessions_by_peer
+            .values()
+            .any(|existing| *existing == session_id)
+        {
+            self.controlled_announcement_sessions.remove(&session_id);
+            self.receiver.unregister_parent_session(session_id);
+        }
+        Some(session_id)
+    }
+
+    /// Remove all peer bindings for `session_id` and unregister the session.
+    pub fn unbind_session(&mut self, session_id: u64) -> bool {
+        self.purge_peer_mappings_for_session(session_id);
+        self.receiver.unregister_parent_session(session_id)
+    }
+
+    /// Expire idle parent sessions and clean up their UDP peer bindings.
+    pub fn expire_idle_sessions(&mut self, now_us: u64, idle_timeout_us: u64) -> usize {
+        let removed = self.receiver.expire_idle_sessions(now_us, idle_timeout_us);
+        if removed > 0 {
+            let active_sessions = &self.receiver.sessions;
+            self.sessions_by_peer
+                .retain(|_, session_id| active_sessions.contains_key(session_id));
+            self.controlled_announcement_sessions
+                .retain(|session_id| active_sessions.contains_key(session_id));
+        }
+        removed
+    }
+
+    fn purge_peer_mappings_for_session(&mut self, session_id: u64) {
+        self.sessions_by_peer
+            .retain(|_, existing| *existing != session_id);
+        self.controlled_announcement_sessions.remove(&session_id);
     }
 
     /// Classify legacy RQD2 framing separately from RLS1 relay-session framing.
@@ -1271,19 +1462,10 @@ impl RelayUdpDispatch {
                 .record_rejection(&RelayIngressError::AuthenticationRequired, true);
             return Err(RelayIngressError::AuthenticationRequired);
         };
-        if self.controlled_announcement_sessions.contains(&session_id) {
-            if let Err(error) = self
-                .receiver
-                .ensure_controlled_announcement(session_id, datagram, now_us)
-            {
-                self.receiver.counters.datagrams_received =
-                    self.receiver.counters.datagrams_received.saturating_add(1);
-                self.receiver.record_rejection(&error, true);
-                return Err(error);
-            }
-        }
+        let allow_controlled_announcement =
+            self.controlled_announcement_sessions.contains(&session_id);
         self.receiver
-            .push_wire_datagram(session_id, datagram, now_us)
+            .push_wire_datagram_inner(session_id, datagram, now_us, allow_controlled_announcement)
             .map(RelayUdpDispatchOutcome::Relay)
     }
 }
@@ -1822,5 +2004,40 @@ mod tests {
         assert_eq!(snapshot.counters.datagrams_rejected, 2);
         assert_eq!(snapshot.counters.authentication_drops, 1);
         assert_eq!(snapshot.counters.duplicate_datagrams, 0);
+    }
+
+    #[test]
+    fn udp_dispatch_evicts_idle_sessions_on_churn_and_supports_unbinding() {
+        let config = RelayObjectReceiverConfig {
+            max_parent_sessions: 2,
+            ..RelayObjectReceiverConfig::default()
+        };
+        let receiver = RelayObjectReceiver::new(config).expect("receiver");
+        let mut dispatch = RelayUdpDispatch::new(receiver);
+        let peer_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let peer_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+        let peer_c: SocketAddr = "127.0.0.1:41003".parse().unwrap();
+
+        dispatch
+            .bind_authenticated_peer(peer_a, private_parent(1, "peer-a", ParentPath::Primary))
+            .expect("peer a");
+        dispatch
+            .bind_authenticated_peer(peer_b, private_parent(2, "peer-b", ParentPath::Secondary))
+            .expect("peer b");
+        // Adding peer_c at capacity evicts the oldest idle session (peer_a / session 1).
+        dispatch
+            .bind_authenticated_peer(peer_c, private_parent(3, "peer-c", ParentPath::Primary))
+            .expect("peer c");
+        assert_eq!(dispatch.receiver().state().parent_sessions, 2);
+        assert_eq!(dispatch.receiver().snapshot().primary_sessions, 1);
+        assert_eq!(dispatch.receiver().snapshot().secondary_sessions, 1);
+        assert!(matches!(
+            dispatch.push(peer_a, b"RLS1 stale", 10),
+            Err(RelayIngressError::AuthenticationRequired)
+        ));
+
+        assert_eq!(dispatch.unbind_peer(peer_b), Some(2));
+        assert_eq!(dispatch.receiver().state().parent_sessions, 1);
+        assert_eq!(dispatch.receiver().snapshot().secondary_sessions, 0);
     }
 }

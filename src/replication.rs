@@ -92,12 +92,6 @@ pub enum ReplicaReason {
     DemandContinent { continent: String },
 }
 
-#[derive(Debug, Clone, Copy)]
-enum Scope<'a> {
-    Region(&'a str),
-    Continent(&'a str),
-}
-
 impl ReplicationPolicy {
     pub fn plan_replicas(
         &self,
@@ -106,52 +100,73 @@ impl ReplicationPolicy {
         existing_replicas: &HashSet<String>,
         demand: &[DemandSignal],
     ) -> Vec<ReplicaPlacement> {
-        let existing = existing_replicas
+        let mut nodes_by_id: HashMap<&str, &MeshNode> = HashMap::with_capacity(nodes.len());
+        let mut nodes_by_region: HashMap<&str, Vec<&MeshNode>> = HashMap::new();
+        let mut nodes_by_continent: HashMap<&str, Vec<&MeshNode>> = HashMap::new();
+        for node in nodes {
+            nodes_by_id.insert(node.node_id.as_str(), node);
+            nodes_by_region
+                .entry(node.region.as_str())
+                .or_default()
+                .push(node);
+            nodes_by_continent
+                .entry(node.continent.as_str())
+                .or_default()
+                .push(node);
+        }
+
+        let mut replicas = existing_replicas
             .iter()
-            .filter_map(|node_id| nodes.iter().find(|node| node.node_id == *node_id))
+            .filter_map(|node_id| nodes_by_id.get(node_id.as_str()).copied())
             .collect::<Vec<_>>();
         let mut selected = Vec::new();
         let mut selected_ids = HashSet::new();
 
         if self.baseline_per_continent > 0 {
             let continents = ordered_counts(nodes.iter().map(|node| node.continent.as_str()));
-            for continent in continents.keys() {
+            for &continent in continents.keys() {
+                let scope_nodes = nodes_by_continent
+                    .get(continent)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 self.fill_scope(
                     stream,
-                    nodes,
+                    scope_nodes,
                     existing_replicas,
                     &mut selected_ids,
                     &mut selected,
-                    Scope::Continent(continent),
+                    &mut replicas,
                     self.baseline_per_continent,
                     ReplicaReason::BaselineContinent {
                         continent: continent.to_string(),
                     },
-                    &existing,
                 );
             }
         }
 
         if self.baseline_per_region > 0 {
             let regions = ordered_counts(nodes.iter().map(|node| node.region.as_str()));
-            for region in regions.keys() {
+            for &region in regions.keys() {
+                let scope_nodes = nodes_by_region
+                    .get(region)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
                 self.fill_scope(
                     stream,
-                    nodes,
+                    scope_nodes,
                     existing_replicas,
                     &mut selected_ids,
                     &mut selected,
-                    Scope::Region(region),
+                    &mut replicas,
                     self.baseline_per_region,
                     ReplicaReason::BaselineRegion {
                         region: region.to_string(),
                     },
-                    &existing,
                 );
             }
         }
 
-        let mut demand_by_region: HashMap<(&str, &str), DemandTotals> = HashMap::new();
+        let mut demand_by_region: BTreeMap<(&str, &str), DemandTotals> = BTreeMap::new();
         for signal in demand
             .iter()
             .filter(|signal| signal.stream_id == stream.stream_id)
@@ -168,45 +183,43 @@ impl ReplicationPolicy {
                 continue;
             }
 
-            if !has_replica_in_scope(
-                nodes,
-                existing_replicas,
-                &selected_ids,
-                Scope::Region(region),
-            ) && self.fill_scope(
-                stream,
-                nodes,
-                existing_replicas,
-                &mut selected_ids,
-                &mut selected,
-                Scope::Region(region),
-                1,
-                ReplicaReason::DemandRegion {
-                    region: region.to_string(),
-                },
-                &existing,
-            ) {
-                continue;
-            }
-
-            if !has_replica_in_scope(
-                nodes,
-                existing_replicas,
-                &selected_ids,
-                Scope::Continent(continent),
-            ) {
-                self.fill_scope(
+            let region_nodes = nodes_by_region
+                .get(region)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !has_replica_in_scope(region_nodes, existing_replicas, &selected_ids)
+                && self.fill_scope(
                     stream,
-                    nodes,
+                    region_nodes,
                     existing_replicas,
                     &mut selected_ids,
                     &mut selected,
-                    Scope::Continent(continent),
+                    &mut replicas,
+                    1,
+                    ReplicaReason::DemandRegion {
+                        region: region.to_string(),
+                    },
+                )
+            {
+                continue;
+            }
+
+            let continent_nodes = nodes_by_continent
+                .get(continent)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if !has_replica_in_scope(continent_nodes, existing_replicas, &selected_ids) {
+                self.fill_scope(
+                    stream,
+                    continent_nodes,
+                    existing_replicas,
+                    &mut selected_ids,
+                    &mut selected,
+                    &mut replicas,
                     1,
                     ReplicaReason::DemandContinent {
                         continent: continent.to_string(),
                     },
-                    &existing,
                 );
             }
         }
@@ -215,38 +228,38 @@ impl ReplicationPolicy {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn fill_scope(
+    fn fill_scope<'a>(
         &self,
         stream: &StreamInfo,
-        nodes: &[MeshNode],
+        scope_nodes: &[&'a MeshNode],
         existing_replicas: &HashSet<String>,
         selected_ids: &mut HashSet<String>,
         selected: &mut Vec<ReplicaPlacement>,
-        scope: Scope<'_>,
+        replicas: &mut Vec<&'a MeshNode>,
         target_count: usize,
         reason: ReplicaReason,
-        existing: &[&MeshNode],
     ) -> bool {
         let mut added = false;
-        while count_replicas_in_scope(nodes, existing_replicas, selected_ids, scope) < target_count
+        while count_replicas_in_scope(scope_nodes, existing_replicas, selected_ids) < target_count
             && selected.len() < self.max_new_replicas_per_plan
         {
             let Some(candidate) = self.choose_candidate(
                 stream,
-                nodes,
+                scope_nodes,
                 existing_replicas,
                 selected_ids,
-                scope,
-                existing,
+                replicas,
             ) else {
                 break;
             };
+            let score = score_candidate_against_refs(candidate, replicas);
             selected_ids.insert(candidate.node_id.clone());
+            replicas.push(candidate);
             selected.push(ReplicaPlacement {
                 stream_id: stream.stream_id,
                 target_node_id: candidate.node_id.clone(),
                 reason: reason.clone(),
-                score: score_candidate(candidate, existing, selected, nodes),
+                score,
             });
             added = true;
         }
@@ -256,34 +269,24 @@ impl ReplicationPolicy {
     fn choose_candidate<'a>(
         &self,
         stream: &StreamInfo,
-        nodes: &'a [MeshNode],
+        scope_nodes: &[&'a MeshNode],
         existing_replicas: &HashSet<String>,
         selected_ids: &HashSet<String>,
-        scope: Scope<'_>,
-        existing: &[&MeshNode],
+        replicas: &[&MeshNode],
     ) -> Option<&'a MeshNode> {
-        let candidates = nodes
+        let candidates = scope_nodes
             .iter()
-            .filter(|node| scope_matches(node, scope))
+            .copied()
             .filter(|node| !existing_replicas.contains(&node.node_id))
             .filter(|node| !selected_ids.contains(&node.node_id))
             .filter(|node| node.can_store(stream))
             .collect::<Vec<_>>();
 
-        let selected = selected_ids
-            .iter()
-            .filter_map(|node_id| nodes.iter().find(|node| node.node_id == *node_id))
-            .collect::<Vec<_>>();
-        let replicas = existing
-            .iter()
-            .copied()
-            .chain(selected.iter().copied())
-            .collect::<Vec<_>>();
         let far_enough = candidates
             .iter()
             .copied()
             .filter(|node| {
-                min_distance_to_node_refs(node, &replicas) >= self.min_mirror_distance_km
+                min_distance_to_node_refs(node, replicas) >= self.min_mirror_distance_km
             })
             .collect::<Vec<_>>();
         let pool = if far_enough.is_empty() {
@@ -293,8 +296,8 @@ impl ReplicationPolicy {
         };
 
         pool.into_iter().max_by(|left, right| {
-            score_candidate_against_refs(left, &replicas)
-                .partial_cmp(&score_candidate_against_refs(right, &replicas))
+            score_candidate_against_refs(left, replicas)
+                .partial_cmp(&score_candidate_against_refs(right, replicas))
                 .unwrap_or(std::cmp::Ordering::Equal)
         })
     }
@@ -320,14 +323,12 @@ fn ordered_counts<'a>(values: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str
 }
 
 fn count_replicas_in_scope(
-    nodes: &[MeshNode],
+    scope_nodes: &[&MeshNode],
     existing_replicas: &HashSet<String>,
     selected_ids: &HashSet<String>,
-    scope: Scope<'_>,
 ) -> usize {
-    nodes
+    scope_nodes
         .iter()
-        .filter(|node| scope_matches(node, scope))
         .filter(|node| {
             existing_replicas.contains(&node.node_id) || selected_ids.contains(&node.node_id)
         })
@@ -335,42 +336,11 @@ fn count_replicas_in_scope(
 }
 
 fn has_replica_in_scope(
-    nodes: &[MeshNode],
+    scope_nodes: &[&MeshNode],
     existing_replicas: &HashSet<String>,
     selected_ids: &HashSet<String>,
-    scope: Scope<'_>,
 ) -> bool {
-    count_replicas_in_scope(nodes, existing_replicas, selected_ids, scope) > 0
-}
-
-fn scope_matches(node: &MeshNode, scope: Scope<'_>) -> bool {
-    match scope {
-        Scope::Region(region) => node.region == region,
-        Scope::Continent(continent) => node.continent == continent,
-    }
-}
-
-fn score_candidate(
-    node: &MeshNode,
-    existing: &[&MeshNode],
-    selected: &[ReplicaPlacement],
-    nodes: &[MeshNode],
-) -> f64 {
-    let selected = selected
-        .iter()
-        .filter_map(|placement| {
-            nodes
-                .iter()
-                .find(|candidate| candidate.node_id == placement.target_node_id)
-        })
-        .collect::<Vec<_>>();
-    let replicas = existing
-        .iter()
-        .copied()
-        .chain(selected.iter().copied())
-        .collect::<Vec<_>>();
-
-    score_candidate_against_refs(node, &replicas)
+    count_replicas_in_scope(scope_nodes, existing_replicas, selected_ids) > 0
 }
 
 fn score_candidate_against_refs(node: &MeshNode, replicas: &[&MeshNode]) -> f64 {
