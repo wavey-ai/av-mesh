@@ -13,8 +13,8 @@ dependencies = [
 
 [[package]]
 name = "access-unit"
-version = "0.1.3"
-source = "git+https://github.com/wavey-ai/access-unit.git#ae7aa5f0baa6c2827e17ce19319d57181bdb401a"
+version = "0.1.5"
+source = "git+https://github.com/wavey-ai/access-unit.git#4f186cba75bff2f613c9f4cf0ad5f9b35f8b129b"
 dependencies = [
  "bytes",
 ]
@@ -181,6 +181,7 @@ name = "av-mesh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arc-swap",
  "async-trait",
  "av-web-service",
  "base64 0.22.1",
@@ -192,18 +193,22 @@ dependencies = [
  "discovery",
  "ed25519-dalek",
  "flate2",
+ "frame-header",
  "futures-util",
  "h3",
  "h3-quinn",
  "h3-webtransport",
  "http 1.4.2",
- "hyper 1.13.0",
+ "http-body-util",
+ "hyper 1.11.1",
  "hyper-util",
+ "libc",
  "linode",
  "media-capability",
  "media-object",
  "message-packetizer",
- "playlists 0.1.6 (git+https://github.com/wavey-ai/playlists.git?rev=516b8386d7d16e9554e44eaf72cda454f3a141dc)",
+ "playlists 0.2.0",
+ "raptorq",
  "raptorq-datagram-fec",
  "raptorq-fec-transport",
  "rcgen",
@@ -213,21 +218,24 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "socket2 0.6.5",
  "soundkit-fmp4",
  "synchronized-stems-media",
  "talkback-media",
  "tcp-changes",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+ "xxhash-rust",
 ]
 
 [[package]]
 name = "av-web-service"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e8e85948ee59d7bcc505ec117d689a3558b7416b#e8e85948ee59d7bcc505ec117d689a3558b7416b"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -248,19 +256,20 @@ dependencies = [
  "http 1.4.2",
  "http-body-util",
  "http-pack",
- "hyper 1.13.0",
+ "hyper 1.11.1",
  "hyper-rustls",
  "hyper-util",
  "mime_guess",
  "percent-encoding",
- "playlists 0.1.6 (git+https://github.com/wavey-ai/playlists.git)",
+ "playlists 0.1.6",
  "quinn",
  "regex",
  "rustls 0.23.42",
  "rustls-pemfile",
  "serde",
  "serde_json",
- "sha2 0.11.2",
+ "sha2 0.11.1",
+ "socket2 0.6.5",
  "tempfile",
  "thiserror 2.0.19",
  "tls-helpers 0.2.0",
@@ -281,7 +290,7 @@ dependencies = [
 [[package]]
 name = "av-web-service-core"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e8e85948ee59d7bcc505ec117d689a3558b7416b#e8e85948ee59d7bcc505ec117d689a3558b7416b"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=29220c03f833da52d5d5beb80774f0146e7803fa#29220c03f833da52d5d5beb80774f0146e7803fa"
 dependencies = [
  "bytes",
  "futures-core",
@@ -1886,9 +1895,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.13.0"
+version = "1.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "229c6ff5584df4c6becbfe00567128bac768c8cd32ebc8a8366bd81ed072e8f3"
+checksum = "27b501faa50e7a26c3d3560ca625132f4078a17771f4810baf70475ae48cbe43"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -1929,7 +1938,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33ca68d021ef39cf6463ab54c1d0f5daf03377b70561305bb89a8f83aab66e0f"
 dependencies = [
  "http 1.4.2",
- "hyper 1.13.0",
+ "hyper 1.11.1",
  "hyper-util",
  "rustls 0.23.42",
  "tokio",
@@ -1944,7 +1953,7 @@ version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2b90d566bffbce6a75bd8b09a05aa8c2cb1fabb6cb348f8840c9e4c90a0d83b0"
 dependencies = [
- "hyper 1.13.0",
+ "hyper 1.11.1",
  "hyper-util",
  "pin-project-lite",
  "tokio",
@@ -1963,7 +1972,7 @@ dependencies = [
  "futures-util",
  "http 1.4.2",
  "http-body 1.1.0",
- "hyper 1.13.0",
+ "hyper 1.11.1",
  "ipnet",
  "libc",
  "percent-encoding",
@@ -2872,13 +2881,13 @@ checksum = "19f132c84eca552bf34cab8ec81f1c1dcc229b811638f9d283dceabe58c5569e"
 [[package]]
 name = "playlists"
 version = "0.1.6"
-source = "git+https://github.com/wavey-ai/playlists.git?rev=516b8386d7d16e9554e44eaf72cda454f3a141dc#516b8386d7d16e9554e44eaf72cda454f3a141dc"
+source = "git+https://github.com/wavey-ai/playlists.git#32c5c81130ba059282eed1cb647099ed41e592a0"
 dependencies = [
- "access-unit 0.1.3 (git+https://github.com/wavey-ai/access-unit.git)",
+ "access-unit 0.1.5",
+ "arc-swap",
  "bytes",
  "chrono",
  "flate2",
- "raptorq-datagram-fec",
  "thiserror 1.0.69",
  "tls-helpers 0.2.0",
  "tokio",
@@ -2888,14 +2897,19 @@ dependencies = [
 
 [[package]]
 name = "playlists"
-version = "0.1.6"
-source = "git+https://github.com/wavey-ai/playlists.git#e107101ec81ac580682331403fce30c7aba7ac63"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/playlists.git?rev=4ce6c033c148578877153e34df7091d3ede6eb36#4ce6c033c148578877153e34df7091d3ede6eb36"
 dependencies = [
- "access-unit 0.1.3 (git+https://github.com/wavey-ai/access-unit.git)",
+ "access-unit 0.1.5",
  "arc-swap",
  "bytes",
  "chrono",
  "flate2",
+ "libc",
+ "media-object",
+ "raptorq",
+ "raptorq-datagram-fec",
+ "socket2 0.6.5",
  "thiserror 1.0.69",
  "tls-helpers 0.2.0",
  "tokio",
@@ -3391,6 +3405,7 @@ checksum = "4d4215fb79ef19442a0c71616aabb0715a386e6a16ed9031775ee3e3f20e7502"
 [[package]]
 name = "raptorq-datagram-fec"
 version = "0.1.6"
+source = "git+https://github.com/wavey-ai/raptor-fec.git?rev=b6e23355679270a18de0b889cb4e68229da8c10c#b6e23355679270a18de0b889cb4e68229da8c10c"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3532,7 +3547,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.11.1",
  "hyper-rustls",
  "hyper-util",
  "js-sys",
@@ -4007,9 +4022,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
@@ -4184,7 +4199,7 @@ name = "soundkit-fmp4"
 version = "0.1.0"
 source = "git+https://github.com/wavey-ai/soundkit.git?rev=03847d279d8c79848e751caf4101c769cc2b3f00#03847d279d8c79848e751caf4101c769cc2b3f00"
 dependencies = [
- "access-unit 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "access-unit 0.1.3",
  "bytes",
  "frame-header",
  "soundkit",
@@ -4765,7 +4780,7 @@ dependencies = [
  "http 1.4.2",
  "http-body 1.1.0",
  "http-body-util",
- "hyper 1.13.0",
+ "hyper 1.11.1",
  "hyper-timeout",
  "hyper-util",
  "percent-encoding",
@@ -5113,9 +5128,9 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "want"
-version = "0.3.2"
+version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
+checksum = "bfa7760aed19e106de2c7c0b581b509f2f25d3dacaf737cb82ac61bc6d760b0e"
 dependencies = [
  "try-lock",
 ]
@@ -5196,7 +5211,7 @@ version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08ade634d8b5d26d475c3d2ccc6a582479f97d988fe697a8de4060d08c95ac9d"
 dependencies = [
- "access-unit 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
+ "access-unit 0.1.3",
  "bytes",
  "libopus-rs",
 ]

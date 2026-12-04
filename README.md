@@ -30,16 +30,24 @@ channel.
 The first implementation keeps the mesh transport intentionally small:
 
 - `playlists::mesh` provides UDP-FEC cache discovery and slot replication using
-  the reusable `raptorq-datagram-fec` crate. Seed peers and private-subnet
-  broadcast discovery only bootstrap the peer set. Normal mesh `HELLO` frames
-  gossip known peer addresses after that.
+  the reusable `raptorq-datagram-fec` crate. The mesh takes datagrams only from
+  authorized peers: those listed with `--peer` and those that private-subnet
+  broadcast discovery adds. Mesh `HELLO` frames gossip peer addresses, but a
+  gossiped or unknown sender joins only if it is authorized, so a distributor
+  lists its edges and an edge lists its distributors. Refused datagrams count
+  in `rx_unauthorized_datagrams`.
 - Cache nodes use `--cache-mesh-role edge|distributor|peer`. An edge is a leaf.
   It receives from same-region distributors and never forwards cache data.
   Production cache nodes enable same-region validation for the mesh protocol.
   Use `--cache-mesh-region` when the cache region differs from telemetry region.
-  `--cache-mesh-max-parents` defaults to 2 and bounds repair requests. A
-  distributor sends objects to at most 8 children by default with
-  `--cache-mesh-max-children`.
+  `--cache-mesh-max-parents` defaults to 2 and bounds the parents of each
+  playlist. A distributor sends objects to at most 8 children in one tick by
+  default with `--cache-mesh-max-children`.
+- Replication follows each stream's contiguous watermark. A canonical object the
+  relay never recovers holds that watermark for `--canonical-gap-hold-ms`
+  (default 1000, converted to parts of the stream, in microseconds). The watermark then skips
+  the lost parts and replication continues. Keep the hold at or above the
+  contributor relay media deadline. A value of 0 disables skipping.
 - Optional `private-subnet-discovery` support can add mesh peers discovered on a
   10.x private subnet by the existing `discovery` crate's VLAN broadcast path.
   `linode-private-discovery` is an alias for the same generic feature. Use this
@@ -155,7 +163,8 @@ The first implementation keeps the mesh transport intentionally small:
 - Playback requests can supply a CMCD `sid` value.
   An overloaded edge continues admitted sessions and rejects new sessions with HTTP 429.
   The response identifies healthy same-region edges with `Link` and `X-Needletail-Alternate-Edges`.
-  The master playlist also contains duplicate variants for healthy DAG edges.
+  The Multivariant Playlist names the caches that can serve the reader. See
+  [Regional LL-HLS caches](#regional-ll-hls-caches).
 - `/api/mesh` also exposes `mesh_fec` runtime outcomes. These outcomes include
   source and repair datagrams, protected and wire bytes, and decoded objects.
   They also include repair recovery, late sources, incomplete or expired
@@ -168,6 +177,269 @@ The first implementation keeps the mesh transport intentionally small:
   capacity, edge traffic, errors, stream lag, alerts, and transport settings. It
   also exposes cache-mesh FEC outcomes and per-node LL-HLS latency histograms.
   Scrapes use the same bounded telemetry snapshot as `/api/mesh`.
+
+## Regional LL-HLS caches
+
+A region has distributors, which receive media from the relay DAG, and edges,
+which serve readers. The unit that the region replicates, advertises and
+assigns is the LL-HLS playlist of a stream with its parts.
+
+### Replication on demand
+
+An edge holds a playlist only while it has readers for it.
+
+- The first request for a playlist subscribes the edge at its distributors.
+  The request waits up to 1.5 s for the first parts and is then answered.
+- A distributor pushes a playlist to an edge only while the edge holds a
+  subscription lease (`--cache-mesh-lease-ms`, default 5,000). The edge renews
+  three times in each lease while requests keep arriving.
+- A new copy receives a warm-up window, newest part first, after the live
+  parts of each tick. `--cache-mesh-warm-parts` sets its length (default: the
+  playlist window). `--cache-mesh-warm-kbps` limits its rate for each edge
+  (default 20,000). Only the first parent sends it.
+- `--cache-mesh-demand-idle-ms` (default 30,000) after the last request the
+  edge releases the playlist. The distributors stop pushing it, and the edge
+  frees the parts.
+- A node has `--playlist-slots` slots (default 16). A relay and a distributor
+  hold every stream that passes through them, so this is the number of
+  streams of a region. A node whose slots all hold a live stream refuses the
+  parts of a new stream and names it in a warning; a stream that has had no
+  part for 10 s gives up its slot. An edge holds one playlist less than the
+  slots for its readers. It does not subscribe to one more: it answers that
+  reader 429 with the other caches, as it does for a reader that it cannot
+  admit.
+- A playlist that has readers is held by `--playlist-copies` edges (default
+  2). The edge that ranks first for the playlist, by a hash of the stream and
+  the edge names, takes the standby copy. A reader whose cache fails finds
+  the playlist warm at its first alternate.
+- A stream that is a rendition of a ladder (`--hls-rendition`) brings the
+  other renditions with it: an edge holds the whole ladder while it has a
+  reader of one rendition.
+- An edge chooses two parents for each playlist with a rendezvous hash of its
+  node id, the stream id and the distributor address. Playlists and edges
+  spread over the distributors of a region, and a distributor that has been
+  silent for two seconds is not chosen.
+- `--cache-mesh-replication all` restores the earlier behavior: every
+  distributor pushes every playlist to every edge. The `peer` role always
+  uses it.
+
+A part carries its own playlist entry: its duration, whether it starts with a
+key frame, and when the contributor published it. An edge reads the entry from
+each part that arrives, so its playlist has the same parts, independent-part
+flags, segment boundaries and program date and time as the playlist of its
+distributor.
+
+A part also carries its place in the playlist, when the contributor stamps
+it: Media Sequence Number, part index, declared part target and declared
+target duration. A stamped stream has the same playlist on every cache of
+every region, with the same `EXT-X-MEDIA-SEQUENCE`, `PART-TARGET` and
+`EXT-X-TARGETDURATION`. A cache holds a playlist request until its copy is
+playable, lists at least seven target durations of segments, keeps a part or
+a segment for three target durations after it leaves the playlist, and never
+lets the Media Sequence Number go down. A blocking reload (`_HLS_msn`,
+`_HLS_part`) is answered 400 when it asks too far ahead and 503 after three
+target durations. A stream or a part that does not exist is answered 404 at
+once. Each rendition of a ladder reports the others with
+`EXT-X-RENDITION-REPORT`, and carries the date of its Media Sequence Number
+times the segment duration as `EXT-X-PROGRAM-DATE-TIME`, so that a segment
+has one date in every rendition and on every cache.
+
+A node measures the loss of each cache-network peer and reports it. A sender
+protects each object by the measured loss of the path. An edge asks one
+parent for a missing part, and for that part only.
+
+A 4K part travels over the cache network in symbols of up to 16 kB, which IP
+fragments. A node needs `net.ipv4.ipfrag_time=1`,
+`net.ipv4.ipfrag_high_thresh=67108864` and `net.ipv4.ipfrag_max_dist=0`, or
+2% loss or a few milliseconds of jitter on that network stops 4K. Run a
+service with `MALLOC_MMAP_THRESHOLD_=65536`, `MALLOC_TRIM_THRESHOLD_=1048576`
+and `MALLOC_ARENA_MAX=2`, or glibc keeps the memory of freed 4K parts.
+
+### Part, segment and window: time, in microseconds
+
+The node's timeline is held in microseconds, so that the smallest parts are
+exact: a 2.5 ms Opus part (120 samples at 48 kHz) is 2500 µs, a 48-sample PCM
+part 1000 µs, a 12-sample part 250 µs.
+
+- `--part-us` (env `AV_LL_HLS_PART_US`, default 2500) is the nominal part of
+  the node. `--part-ms` (env `AV_LL_HLS_PART_MS`) is kept as an alias in whole
+  milliseconds; `--part-us` wins when both are given.
+- `--segment-ms` (default 1000) and `--window-ms` (default 12000) are the
+  nominal segment and the playlist window as lengths of time. The old counts
+  `--parts-per-segment` and `--window-parts` still work and win when given.
+- `--part-hold-back-ms` (default 0) is a floor for PART-HOLD-BACK, which is
+  otherwise three part targets.
+
+A contributor declares each part's duration with the metadata key
+`duration-us` (or `duration-samples` and `sample-rate`) and its playlist stamp
+with `hls-part-target-us` and `hls-target-duration-us`. A node prefers those
+and falls back to the old whole-millisecond keys (`duration-ms`,
+`hls-part-target-ms`, `hls-target-duration-ms`). Playlists render PART-TARGET,
+PART-HOLD-BACK, EXT-X-PART DURATION and EXTINF as exact decimal seconds with up
+to six decimals (`0.0025`, `0.001`, `0.00025`, `1.000`), and the parts of a
+segment add up to its EXTINF exactly. Tail responses carry
+`x-part-duration-us` and `x-response-duration-us` beside the millisecond
+headers.
+
+The windows that were counted in parts are lengths of time: the canonical gap
+hold, the edge hole repair grace (three parts, 3 to 15 ms), minimum interval
+(ten parts, 5 to 50 ms) and window (500 ms), the exact-part wait ahead limit
+(3 s), the stale threshold, the replica lag alarm (more than 30 ms and more than six parts behind, so
+that one video frame of difference between two snapshots is not an alarm), the
+admission charge
+of a reader (one request a part plus two reloads a second), the hop journal
+(`--hop-journal-seconds`, default 30, unless `--hop-journal-capacity` is
+given) and the per-flow windows of the UDP FEC ingest (250 ms decoding, 1 s
+remembered, sized for parts down to 0.25 ms).
+
+The window of a playlist is a length of time. A stream whose parts are longer
+covers the same time with fewer parts, and the node keeps only four of those
+windows in memory. One node that is sized for 2.5 ms audio parts can therefore
+hold 4K video. A stream whose parts are shorter than the nominal part covers
+it with more parts. `--min-part-us` (default 250, `AV_LL_HLS_MIN_PART_US`)
+sizes the ring of each playlist slot for the shortest part that a node
+accepts: the window (at least seven segments) and three target durations after
+it, in parts that short, and never less than four windows of nominal parts. At
+the defaults that is 60,000 entries per slot (about 7 MB of index per slot,
+before media), where four nominal windows were 19,200. A stream of 0.5 ms PCM
+then keeps a 12 s playlist and one of 0.25 ms PCM 11 s, where both were cut to
+4,800 parts (2.4 s and 1.2 s, under the 3 s HOLD-BACK). `--min-part-us 0`
+keeps the old ring; a stream of shorter parts then keeps three target
+durations, or what the ring holds. Give a node with sub-millisecond nominal
+parts fewer `--playlist-slots` or a shorter `--window-ms`.
+
+`--mesh-max-symbol-size` lets a large part use a multiple of
+`--mesh-symbol-size`, so that it is at most about 64 datagrams. A 5 ms audio
+part keeps the small symbol. On a 1 vCPU edge that served four 4K readers,
+symbols scaled up to 16,000 bytes halved the processor use and reduced reader
+latency p99 from 33 ms to 5 ms against fixed 900-byte symbols.
+
+### Limits and admission
+
+Each node declares its limits, and enforces them:
+
+| Flag | Limit |
+| --- | --- |
+| `--egress-capacity-bps`, `--egress-admission-percent` | Egress. New sessions are admitted up to the admission share (default 85%). |
+| `--edge-session-limit` | Playback sessions served at one time. Zero sets no limit. |
+| `--egress-request-capacity` | Playback requests a second that the node serves. Default 8,000 for each worker thread. |
+
+A session is admitted against the bit rate of the playlist that it asks for:
+the highest rate that the node has measured for that playlist. The rate is
+measured over at least four seconds of parts. Until a new copy has that much,
+the node uses the highest rate that the caches of its region advertise for the
+playlist. The node rejects a new session when the sessions already admitted
+leave less than that.
+A session is charged the larger of that bit rate and its share of the request
+capacity: the egress capacity times its requests a second over the request
+capacity. A reader of 5 ms audio parts sends 200 requests a second, and a
+node on one vCPU serves about 60 such readers whatever their bit rate.
+The HTTP server runs on its own runtime at lower priority
+(`--http-worker-threads`), so that requests do not hold back the cache
+network of the node.
+
+This acts on the first request and does not wait for the measured egress to
+rise. Measured egress above the admission share for three seconds also stops
+admission, as before. A rejected request receives HTTP 429 with the other
+caches of the region that can take it.
+
+### Entry point
+
+Every distributor and edge of a region is an entry point for its readers.
+The answer is a pure function of what the caches of the region advertise and
+of the session identifier, so entry points agree without shared state. They
+agree once they have seen the same advertisements, which takes one telemetry
+interval.
+
+Each cache advertises, in its telemetry snapshot, the playlists that it holds
+with the newest part and the reader count of each, its load in thousandths of
+its admission limit, and whether it drains.
+
+| Request | Answer |
+| --- | --- |
+| `GET /live/<stream>/master.m3u8?sid=<session>` | Multivariant Playlist. The assigned cache is the first variant. The next caches are the failover order: caches that hold the playlist, then the edges in the order in which they take its standby copy. Each cache is one Content Steering pathway. With `--failover-entry NAME=URL` the last pathway is the entry point of a neighbouring region, which redirects the reader to the cache that it assigns (`assign=1`). With `--hls-rendition`, every rendition of the ladder is listed for every pathway. |
+| `GET /live/<stream>/steering.json?sid=<session>` | Content Steering manifest. The player sends `_HLS_pathway`, and the list starts with that cache while it is healthy. |
+| `GET /api/assignment?stream=<stream>&sid=<session>` | The assignment with the reason for each cache, and the state of every cache of the region. |
+
+The session comes from the CMCD `sid`, or from the `sid` query parameter.
+
+The rules, in order:
+
+1. `cache=<node id>` pins the reader to that cache. The answer names only that
+   cache, whatever its load. A cache of another region is not found.
+2. A reader that already uses a cache keeps it while the cache is healthy and
+   does not drain. The entry point also remembers the cache that it assigned
+   to a session for two minutes.
+3. A new reader goes to a cache that holds the playlist and is below the
+   spread target (`--assignment-spread-percent`, default 60).
+4. When every holder is above the spread target, the reader goes to a cache
+   without the playlist. That cache subscribes: a copy is added when demand
+   arrives.
+5. When every cache is above the spread target, the reader goes to any cache
+   that still admits sessions.
+
+Within a rule the choice is a rendezvous hash of the session, weighted by free
+capacity. A cache with a stale advertisement, a draining cache and a full
+cache are not assigned. The age of an advertisement is the time since this
+node received a new one: the clocks of two nodes are not compared, and a node
+whose clock is seconds wrong assigns and is assigned like any other.
+
+The relay lanes are different. A relay object carries its deadline as a time
+of day, `--relay-deadline-ms` after its publication on the clock of the
+contributor, and each relay and distributor compares it with its own clock.
+A node whose clock is more than the deadline ahead of the contributor drops
+every object. Keep the clocks of contributors, relays and distributors within
+a fraction of a second of each other. A new reader is also not assigned to a cache that has
+less room than the bit rate of the playlist: a cache can have room for an
+audio reader and not for a 4K reader. `--assignment-alternates` (default 2)
+sets the number of caches after the first.
+
+### Drain and failure
+
+The nodes of the cache network say hello every 100 ms. An edge that has heard
+no parent for 400 ms has lost its source. It answers playlist and part
+requests with 503 and the other caches, and does not hold a request until the
+reader gives up. It still serves the parts that it holds.
+
+`POST /api/control/drain-node` with `{"node_id": "<node>"}` drains a cache, and
+`/api/control/resume-node` ends the drain. A draining cache:
+
+- advertises that it drains, so entry points stop assigning it and steer its
+  readers to other caches;
+- answers each playlist reload of an admitted session with HTTP 307 to the
+  same request at another cache, and still serves the parts that the reader
+  was told about;
+- rejects a new session with HTTP 429 and the other caches.
+
+When a cache fails, a reader uses the next cache of its playlist. Caches of a
+region name parts alike, so the reader continues at the next part.
+
+`needletail-reader` is a reader that follows these rules. It reads through an
+entry point, records which cache served each part and every move, and reports
+parts that arrived later than a player buffer allows:
+
+```sh
+cargo run --release --bin needletail-reader -- \
+  --entry https://10.77.1.11:19444 --stream 1 --session viewer-1 \
+  --tls-ca ca.crt --server-name mesh.needletail.test \
+  --duration-seconds 30 --steering
+```
+
+Add `--cache <node id>` to pin the reader, and `--readers N` for N sessions.
+
+### Known limits
+
+- Caches number the segments of a video playlist alike only when the
+  key-frame interval is `--parts-per-segment` parts. With another interval a
+  cache that joined later uses other segment numbers. Part names, segment
+  boundaries and the program date and time still agree. The contributor
+  should stamp the segment number on each key-frame part.
+- A Content Steering manifest can only order the pathways that the
+  Multivariant Playlist named. A cache that starts later is used by sessions
+  that start later.
+- Warming a 4K copy takes processor time from a 1 vCPU edge. At 50 Mbit/s the
+  edge stopped serving its other readers for about a second. The default
+  warm-up rate is 20 Mbit/s for that reason.
 
 ## Local two-region prototype
 
@@ -198,9 +470,10 @@ cargo run --features private-subnet-discovery -- \
   --private-discovery-mesh-port 9101
 ```
 
-`--peer` remains useful as a seed list. Private discovery adds peers at runtime
-from UDP broadcast announcements, then normal mesh `HELLO` frames gossip peer
-addresses. Telemetry fills in the observable node topology for the operator UI.
+`--peer` lists and authorizes peers; a node that no peer lists is refused by
+it. Private discovery adds and authorizes peers at runtime from UDP broadcast
+announcements, and mesh `HELLO` frames gossip the addresses of authorized
+peers. Telemetry fills in the observable node topology for the operator UI.
 
 For Linode-backed provisioning and private-subnet discovery together:
 
@@ -375,8 +648,8 @@ the decimal-string playlist/stream id as `streamId`. The blocking tail route is
 commit without a polling sleep. A bounded wait can return `204` when the stream
 has not arrived. That request also creates mesh demand.
 
-The cache and replication unit remains `--part-ms` (or
-`AV_LL_HLS_PART_MS`). Set `--response-ms` or `AV_LL_HLS_RESPONSE_MS` to make
+The cache and replication unit remains the part (`--part-us`, or
+`--part-ms`). Set `--response-ms` or `AV_LL_HLS_RESPONSE_MS` to make
 the tail combine consecutive units by default. For example, 5 ms cache units
 and `AV_LL_HLS_RESPONSE_MS=200` return 40 ordered units per blocking response.
 Controlled clients can override the service default with `parts=<count>` for
@@ -644,8 +917,9 @@ This is not the final multi-protocol edge deployment yet. The current milestone
 proves the shared-cache behavior needed by the requested mesh:
 
 1. A node can discover configured peers with UDP-FEC `HELLO` frames, gossip
-   those peer addresses through the mesh, and with the optional private-subnet
-   discovery feature it can add 10.x subnet peers discovered by UDP broadcast.
+   those peer addresses through the mesh (a gossiped peer joins only if it is
+   authorized), and with the optional private-subnet discovery feature it can
+   add and authorize 10.x subnet peers discovered by UDP broadcast.
 2. A node can ingest opaque stream bytes from UDP-FEC or a contributor frontend
    such as `av-contrib`, then write media parts to a `playlists::ChunkCache`.
 3. Peers replicate those slots over the shared Wavey RaptorQ-FEC datagram

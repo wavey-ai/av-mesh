@@ -17,6 +17,7 @@ linode-private-discovery = ["private-subnet-discovery", "linode-provisioner"]
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
+arc-swap = "1.9"
 bytes = "1.9"
 chrono = "0.4.44"
 clap = { version = "4.5", features = ["derive", "env"] }
@@ -24,18 +25,21 @@ crc32fast = "1.4"
 dashmap = "6.2"
 discovery = { version = "0.1.5", optional = true }
 flate2 = "1.0"
+frame-header = "0.2.2"
 futures-util = "0.3"
 h3 = "0.0.8"
 h3-quinn = { version = "0.0.10", features = ["datagram"] }
 h3-webtransport = "0.1.2"
 http = "1"
+http-body-util = "0.1"
 hyper = { version = "1.6", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }
 linode = { git = "https://github.com/wavey-ai/linode.git", rev = "df7374666fa1534a04c229d09411ba5832fd5fac", optional = true }
 message-packetizer = "0.1.0"
 media-object = "0.1.1"
 media-capability = "0.1.1"
-playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "516b8386d7d16e9554e44eaf72cda454f3a141dc", features = ["mesh"] }
+playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "4ce6c033c148578877153e34df7091d3ede6eb36", features = ["mesh", "compact-object"] }
+raptorq = "2.0.1"
 raptorq-datagram-fec = "0.1.6"
 raptorq-fec-transport = "0.1.4"
 relay-session = { version = "0.1.1", default-features = false }
@@ -44,16 +48,20 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+libc = "0.2"
 socket2 = "0.6"
 synchronized-stems-media = "0.1.1"
 soundkit-fmp4 = { git = "https://github.com/wavey-ai/soundkit.git", rev = "03847d279d8c79848e751caf4101c769cc2b3f00" }
 tcp-changes = "0.1.0"
 tokio = { version = "1.45", features = ["full"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 talkback-media = "0.1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "e8e85948ee59d7bcc505ec117d689a3558b7416b", features = ["h3-tokio-quiche"] }
+xxhash-rust = { version = "0.8.17", features = ["xxh3"] }
+web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "29220c03f833da52d5d5beb80774f0146e7803fa", features = ["h3-tokio-quiche"] }
 
 [dev-dependencies]
 base64 = "0.22"
@@ -61,4 +69,7 @@ ed25519-dalek = "2.2"
 rcgen = "0.13"
 
 [patch.crates-io]
-raptorq-datagram-fec = { path = "../raptor-fec/crates/raptorq-datagram-fec" }
+# The packet sequence tracker of 0.1.6 grows without limit after the first
+# lost or reordered datagram of a flow. The fix is on the branch
+# `bounded-sequence-tracker` of raptor-fec until a release has it.
+raptorq-datagram-fec = { git = "https://github.com/wavey-ai/raptor-fec.git", rev = "b6e23355679270a18de0b889cb4e68229da8c10c" }
