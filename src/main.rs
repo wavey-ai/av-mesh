@@ -534,6 +534,10 @@ const ASSIGNMENT_PATH: &str = "/api/assignment";
 const HOPS_PATH: &str = "/api/hops";
 /// The node's build, process and readiness (`node_status`).
 const NODE_STATUS_PATH: &str = "/api/node";
+/// Alias for node status on admin/ops surface.
+const API_STATUS_PATH: &str = "/api/status";
+/// Edge auth metrics and per-tenant usage snapshot.
+const AUTH_STATUS_PATH: &str = "/api/auth/status";
 /// The stall journal of the node, as NDJSON.
 const STALLS_PATH: &str = "/api/stalls";
 /// Reply events journaled for one part: the first few readers show the
@@ -643,6 +647,7 @@ fn region_listener_permille(snapshots: &[MeshSnapshot], region: &str) -> Option<
 }
 
 const MESH_WEBSOCKET_PATH: &str = "/ws/mesh";
+const MESH_WEBSOCKET_API_PATH: &str = "/api/mesh/ws";
 const MISSION_CONTROL_DIST_ENV: &str = "NEEDLETAIL_MISSION_CONTROL_DIST";
 const PLAYER_DIST_ENV: &str = "NEEDLETAIL_PLAYER_DIST";
 const OPERATIONS_SNAPSHOT_SCHEMA: &str = "needletail.operations-snapshot.v1";
@@ -658,6 +663,8 @@ const LIVE_FMP4_CONTENT_TYPE: &str = "video/mp4";
 const LIVE_AUDIO_FMP4_CONTENT_TYPE: &str = "audio/mp4";
 const AUDIO_EPOCH_SUBSCRIPTION: &[u8] = b"WAVEY-AUDIO-EPOCH/1";
 const AUDIO_EPOCH_SUBSCRIPTION_V2_PREFIX: &[u8] = b"WAVEY-AUDIO-EPOCH/2 ";
+const WEBTRANSPORT_PUBLISH_AUTH_PREFIX: &[u8] = b"WAVEY-PUBLISH-AUTH/1 ";
+const WEBTRANSPORT_ADMIN_AUTH_PREFIX: &[u8] = b"WAVEY-ADMIN-AUTH/1 ";
 const AUDIO_EPOCH_BROADCAST_CAPACITY: usize = 2048;
 const NATIVE_AUDIO_SUBSCRIBE: &[u8] = b"WAVEY-DAW-SUBSCRIBE/1";
 const NATIVE_AUDIO_SUBSCRIBE_ACK: &[u8] = b"WAVEY-DAW-SUBSCRIBED/1";
@@ -677,16 +684,239 @@ struct AudioEpochDatagram {
     bytes: Bytes,
 }
 
-fn parse_audio_epoch_subscription(payload: &[u8]) -> Option<Option<u64>> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AudioEpochSubscription<'a> {
+    stream_id: Option<u64>,
+    ticket: Option<&'a str>,
+}
+
+fn parse_audio_epoch_subscription(payload: &[u8]) -> Option<AudioEpochSubscription<'_>> {
     if payload == AUDIO_EPOCH_SUBSCRIPTION {
-        return Some(None);
+        return Some(AudioEpochSubscription {
+            stream_id: None,
+            ticket: None,
+        });
     }
-    let session = payload.strip_prefix(AUDIO_EPOCH_SUBSCRIPTION_V2_PREFIX)?;
-    let session = std::str::from_utf8(session).ok()?;
+    let rest = payload.strip_prefix(AUDIO_EPOCH_SUBSCRIPTION_V2_PREFIX)?;
+    let rest = std::str::from_utf8(rest).ok()?;
+    let (session, ticket) = match rest.split_once(' ') {
+        Some((s, t)) => {
+            let t = t.trim();
+            if t.is_empty() || t.contains(char::is_whitespace) {
+                return None;
+            }
+            (s, Some(t))
+        }
+        None => (rest, None),
+    };
     if session.is_empty() || !session.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    session.parse().ok().map(Some)
+    Some(AudioEpochSubscription {
+        stream_id: Some(session.parse().ok()?),
+        ticket,
+    })
+}
+
+fn parse_webtransport_publish_auth(payload: &[u8]) -> Option<(u64, &str)> {
+    let rest = payload.strip_prefix(WEBTRANSPORT_PUBLISH_AUTH_PREFIX)?;
+    let rest = std::str::from_utf8(rest).ok()?;
+    let (stream, ticket) = rest.split_once(' ')?;
+    let ticket = ticket.trim();
+    if stream.is_empty()
+        || !stream.bytes().all(|b| b.is_ascii_digit())
+        || ticket.is_empty()
+        || ticket.contains(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((stream.parse().ok()?, ticket))
+}
+
+fn parse_webtransport_admin_auth(payload: &[u8]) -> Option<&str> {
+    let rest = payload.strip_prefix(WEBTRANSPORT_ADMIN_AUTH_PREFIX)?;
+    let ticket = std::str::from_utf8(rest).ok()?.trim();
+    if ticket.is_empty() || ticket.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(ticket)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum AdminRoutesMode {
+    /// Public and admin routes share the main listener (default when
+    /// `--admin-bind` is unset). When `EdgeAuthGate` is enabled, admin routes
+    /// require a `PERM_ADMIN` ticket.
+    #[default]
+    Shared,
+    /// Public playback listener when `--admin-bind` is configured separately:
+    /// admin/ops routes are hidden (404) on this port.
+    PublicOnly,
+    /// Dedicated `--admin-bind` listener serving admin/ops routes and `/up`.
+    AdminOnly,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct AuthStatusResponse {
+    enabled: bool,
+    metrics: needletail_edge_auth::AuthMetricsSnapshot,
+    usage: Vec<needletail_edge_auth::TenantUsageDelta>,
+}
+
+struct MeterSessionGuard {
+    gate: needletail_edge_auth::EdgeAuthGate,
+    tenant_id: u64,
+    stream_id: u64,
+}
+
+impl MeterSessionGuard {
+    fn start(gate: needletail_edge_auth::EdgeAuthGate, tenant_id: u64, stream_id: u64) -> Self {
+        gate.meter().session_started(tenant_id, stream_id);
+        Self {
+            gate,
+            tenant_id,
+            stream_id,
+        }
+    }
+}
+
+impl Drop for MeterSessionGuard {
+    fn drop(&mut self) {
+        self.gate
+            .meter()
+            .session_ended(self.tenant_id, self.stream_id);
+    }
+}
+
+fn is_admin_route(path: &str) -> bool {
+    path.starts_with("/api/control/")
+        || path == "/api/control"
+        || path == "/api/mesh"
+        || path.starts_with("/api/mesh/")
+        || path == MESH_WEBSOCKET_PATH
+        || path == MESH_WEBSOCKET_API_PATH
+        || path == API_STATUS_PATH
+        || path == NODE_STATUS_PATH
+        || path == "/api/stats"
+        || path == MESH_METRICS_PATH
+        || path == HOPS_PATH
+        || path == STALLS_PATH
+        || path == AUTH_STATUS_PATH
+}
+
+fn is_mesh_websocket_path(path: &str) -> bool {
+    path == MESH_WEBSOCKET_PATH || path == MESH_WEBSOCKET_API_PATH
+}
+
+fn now_unix_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn auth_error_status(err: needletail_edge_auth::AuthError) -> StatusCode {
+    use needletail_edge_auth::AuthError;
+    match err {
+        AuthError::MissingToken
+        | AuthError::MalformedEncoding
+        | AuthError::InvalidMagic
+        | AuthError::UnsupportedVersion(_)
+        | AuthError::UnknownKey(_)
+        | AuthError::InvalidMac
+        | AuthError::Expired => StatusCode::UNAUTHORIZED,
+        AuthError::MissingPermission
+        | AuthError::StreamMismatch
+        | AuthError::TenantSuspended
+        | AuthError::TenantEpochRevoked
+        | AuthError::StreamEpochRevoked
+        | AuthError::SessionRevoked
+        | AuthError::TenantCapExceeded => StatusCode::FORBIDDEN,
+    }
+}
+
+fn auth_error_response(err: needletail_edge_auth::AuthError) -> HandlerResponse {
+    let status = auth_error_status(err);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "error": err.to_string(),
+    }))
+    .unwrap_or_else(|_| format!("{err}\n").into_bytes());
+    let mut resp = response(status, Some(Bytes::from(body)), Some("application/json")).with_no_store();
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers.push(("www-authenticate".into(), "Bearer".into()));
+    }
+    resp
+}
+
+fn parse_edge_auth_key_spec(
+    spec: &str,
+    version: u64,
+) -> Result<needletail_edge_auth::AuthControlSnapshot> {
+    let (kid, key_b64) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("--edge-auth-key must be formatted as <kid>:<base64url-32B>"))?;
+    let mut keys = HashMap::with_capacity(1);
+    keys.insert(kid.trim().to_owned(), key_b64.trim().to_owned());
+    let wire = needletail_edge_auth::AuthControlSnapshotWire {
+        version,
+        generated_at_sec: now_unix_sec(),
+        keys,
+        ..Default::default()
+    };
+    needletail_edge_auth::AuthControlSnapshot::from_wire(&wire)
+        .map_err(|err| anyhow::anyhow!("invalid --edge-auth-key: {err}"))
+}
+
+fn query_ticket(query: Option<&str>) -> Option<&str> {
+    query_value(query, "t")
+        .or_else(|| query_value(query, "token"))
+        .filter(|val| !val.is_empty())
+}
+
+fn append_ticket_query(uri: String, ticket: Option<&str>) -> String {
+    let Some(ticket) = ticket else {
+        return uri;
+    };
+    let sep = if uri.contains('?') { '&' } else { '?' };
+    format!("{uri}{sep}t={ticket}")
+}
+
+fn rewrite_media_playlist_with_ticket(playlist: &str, ticket: &str) -> String {
+    let mut out = String::with_capacity(playlist.len() + 256);
+    for line in playlist.split_inclusive('\n') {
+        let (content, newline) = match line.strip_suffix('\n') {
+            Some(c) => (c, "\n"),
+            None => (line, ""),
+        };
+        if content.starts_with('#') {
+            if let Some(uri_pos) = content.find("URI=\"") {
+                let after = uri_pos + 5;
+                if let Some(end_rel) = content[after..].find('"') {
+                    let uri = &content[after..after + end_rel];
+                    let sep = if uri.contains('?') { '&' } else { '?' };
+                    out.push_str(&content[..after + end_rel]);
+                    out.push(sep);
+                    out.push_str("t=");
+                    out.push_str(ticket);
+                    out.push_str(&content[after + end_rel..]);
+                    out.push_str(newline);
+                    continue;
+                }
+            }
+            out.push_str(content);
+            out.push_str(newline);
+        } else if !content.trim().is_empty() {
+            let sep = if content.contains('?') { '&' } else { '?' };
+            out.push_str(content);
+            out.push(sep);
+            out.push_str("t=");
+            out.push_str(ticket);
+            out.push_str(newline);
+        } else {
+            out.push_str(content);
+            out.push_str(newline);
+        }
+    }
+    out
 }
 
 fn parse_native_audio_session_message(payload: &[u8], prefix: &[u8]) -> Option<u64> {
@@ -3653,6 +3883,32 @@ struct Args {
 
     #[arg(long, default_value_t = 30_000)]
     provision_timeout_ms: u64,
+
+    /// Control-plane URL polled every 1 second for `AuthControlSnapshotWire`
+    /// (enables fail-closed `EdgeAuthGate` on playback, ingest, and admin paths).
+    #[arg(long, env = "NEEDLETAIL_EDGE_AUTH_URL")]
+    edge_auth_url: Option<String>,
+
+    /// Bearer token sent to `--edge-auth-url` and `--edge-usage-url`.
+    #[arg(long, env = "NEEDLETAIL_EDGE_AUTH_BEARER")]
+    edge_auth_bearer: Option<String>,
+
+    /// Optional static bootstrap signing key formatted as `<kid>:<32B-base64url>`
+    /// (usable alone for dev/tests or alongside `--edge-auth-url`).
+    #[arg(long, env = "NEEDLETAIL_EDGE_AUTH_KEY")]
+    edge_auth_key: Option<String>,
+
+    /// Optional control-plane URL receiving authoritative per-tenant `TenantMeter`
+    /// usage deltas every 15 seconds.
+    #[arg(long, env = "NEEDLETAIL_EDGE_USAGE_URL")]
+    edge_usage_url: Option<String>,
+
+    /// Optional separate bind address for admin/ops routes (`/api/control/*`,
+    /// `/api/mesh*`, `/api/status`, `/api/stats`, `/metrics`, `/api/hops`,
+    /// `/api/stalls`, `/api/auth/status`). When unset and edge auth is active,
+    /// those routes require a `PERM_ADMIN` ticket on the public listener.
+    #[arg(long, env = "NEEDLETAIL_ADMIN_BIND")]
+    admin_bind: Option<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4766,6 +5022,60 @@ async fn main() -> Result<()> {
         None
     };
     mesh_transport.fast_path = fast_path_report.snapshot();
+    let (edge_auth_shutdown_tx, edge_auth_shutdown_rx) = watch::channel(false);
+    let edge_auth: Option<needletail_edge_auth::EdgeAuthGate> =
+        if args.edge_auth_url.is_some() || args.edge_auth_key.is_some() {
+            let initial_snap = match args.edge_auth_key.as_deref() {
+                Some(spec) => {
+                    // Use version 0 when a remote snapshot URL is also configured so the
+                    // first polled control-plane snapshot (version >= 1) swaps cleanly in.
+                    let bootstrap_version = if args.edge_auth_url.is_some() { 0 } else { 1 };
+                    parse_edge_auth_key_spec(spec, bootstrap_version)?
+                }
+                None => needletail_edge_auth::AuthControlSnapshot::default(),
+            };
+            Some(needletail_edge_auth::EdgeAuthGate::new(initial_snap))
+        } else {
+            None
+        };
+    let edge_auth_poller_task = match (&edge_auth, &args.edge_auth_url) {
+        (Some(gate), Some(url)) => {
+            let mut sync_cfg = needletail_edge_auth::sync::SnapshotSyncConfig::new(url.clone());
+            sync_cfg.bearer_token = args.edge_auth_bearer.clone();
+            info!(url = %url, "edge-auth 1s snapshot poller enabled");
+            Some(needletail_edge_auth::sync::spawn_snapshot_poller(
+                gate.clone(),
+                sync_cfg,
+                edge_auth_shutdown_rx.clone(),
+            ))
+        }
+        _ => None,
+    };
+    let edge_usage_reporter_task = match (&edge_auth, &args.edge_usage_url) {
+        (Some(gate), Some(url)) => {
+            let usage_cfg = needletail_edge_auth::sync::UsageReportConfig {
+                url: url.clone(),
+                node_id: node_id.clone(),
+                bearer_token: args.edge_auth_bearer.clone(),
+                report_interval: Duration::from_secs(15),
+                request_timeout: Duration::from_secs(5),
+            };
+            info!(url = %url, "edge-auth 15s usage reporter enabled");
+            Some(needletail_edge_auth::sync::spawn_usage_reporter(
+                gate.clone(),
+                usage_cfg,
+                edge_auth_shutdown_rx.clone(),
+            ))
+        }
+        (None, Some(url)) => {
+            warn!(
+                url = %url,
+                "--edge-usage-url ignored because edge auth is not enabled (--edge-auth-url / --edge-auth-key)"
+            );
+            None
+        }
+        _ => None,
+    };
     let router = AppRouter::new(
         Arc::clone(&cache),
         usize::try_from(args.response_ms.map_or(1, |response_ms| {
@@ -4847,6 +5157,12 @@ async fn main() -> Result<()> {
         to_mean: args.client_udp_rebalance_to_mean,
     };
     let router = router
+        .with_edge_auth(edge_auth.clone())
+        .with_admin_routes_mode(if args.admin_bind.is_some() {
+            AdminRoutesMode::PublicOnly
+        } else {
+            AdminRoutesMode::Shared
+        })
         .with_region_rebalance(args.client_udp_rebalance.then_some(rebalance_config))
         .with_rebalance(
             (args.client_udp_rebalance
@@ -5036,6 +5352,7 @@ async fn main() -> Result<()> {
                 prompt_sender: args.client_udp_prompt_sender,
                 assign: args.client_udp_assign,
                 assign_confirms_per_source: args.client_udp_assign_confirms_per_source,
+                edge_auth: router.edge_auth.clone(),
             },
             Arc::clone(&router.edge_udp_stats),
             edge_cut_through.clone(),
@@ -5049,6 +5366,23 @@ async fn main() -> Result<()> {
         Duration::from_millis(args.replication_plan_interval_ms),
         ingest_shutdown_rx.clone(),
     ));
+    let admin_server = if let Some(admin_bind) = args.admin_bind {
+        let admin_router = router.clone().with_admin_routes_mode(AdminRoutesMode::AdminOnly);
+        Some(
+            H2H3Server::builder()
+                .with_tls(cert.clone(), key.clone())
+                .with_bind_address(admin_bind.ip())
+                .with_port(admin_bind.port())
+                .enable_h2(true)
+                .enable_h3(false)
+                .enable_webtransport(false)
+                .enable_websocket(args.edge_websocket)
+                .with_router(Box::new(admin_router))
+                .build()?,
+        )
+    } else {
+        None
+    };
     let mut server_builder = H2H3Server::builder()
         .with_tls(cert, key)
         .with_port(args.http_port)
@@ -5077,6 +5411,19 @@ async fn main() -> Result<()> {
         .await
         .context("the HTTP server task ended")??;
     let _ = handle.ready_rx.await;
+    let admin_handle = if let Some(admin_server) = admin_server {
+        let admin_handle = http_runtime
+            .spawn(async move { admin_server.start().await })
+            .await
+            .context("the admin HTTP server task ended")??;
+        let _ = admin_handle.ready_rx.await;
+        if let Some(admin_bind) = args.admin_bind {
+            println!("admin:   https://{admin_bind}");
+        }
+        Some((admin_handle.shutdown_tx, admin_handle.finished_rx))
+    } else {
+        None
+    };
 
     println!("node:    {} ({})", node_id, args.region);
     println!("mesh:    {}", mesh_handle.local_addr());
@@ -5187,9 +5534,20 @@ async fn main() -> Result<()> {
         );
     }
     mesh_handle.shutdown();
+    let _ = edge_auth_shutdown_tx.send(true);
     let _ = ingest_shutdown_tx.send(());
+    if let Some((admin_shutdown_tx, admin_finished_rx)) = admin_handle {
+        let _ = admin_shutdown_tx.send(());
+        let _ = admin_finished_rx.await;
+    }
     let _ = handle.shutdown_tx.send(());
     let _ = handle.finished_rx.await;
+    if let Some(task) = edge_auth_poller_task {
+        let _ = task.await;
+    }
+    if let Some(task) = edge_usage_reporter_task {
+        let _ = task.await;
+    }
     if ingest_failure.is_none() {
         let _ = fec_ingest_task.await;
     }
@@ -21958,6 +22316,13 @@ struct AppRouter {
     /// Place240: heavy sessions' settings, the entry's pending charges and
     /// the edge's distress.
     heavy: Arc<heavy::Heavy>,
+    /// Optional fail-closed edge auth gate (56B fast-MAC tickets + 1s snapshot
+    /// revocations + authoritative `TenantMeter`).
+    edge_auth: Option<needletail_edge_auth::EdgeAuthGate>,
+    /// Controls whether admin/ops routes share the public listener (`Shared`),
+    /// are hidden from the public listener (`PublicOnly`), or are served on a
+    /// dedicated `--admin-bind` listener (`AdminOnly`).
+    admin_routes_mode: AdminRoutesMode,
 }
 
 /// How long one `GET /api/node` object serves.
@@ -22409,7 +22774,19 @@ impl AppRouter {
             regional_view_ttl: Duration::ZERO,
             node_status: NodeStatusSource::default(),
             heavy: Arc::default(),
+            edge_auth: None,
+            admin_routes_mode: AdminRoutesMode::Shared,
         }
+    }
+
+    fn with_edge_auth(mut self, edge_auth: Option<needletail_edge_auth::EdgeAuthGate>) -> Self {
+        self.edge_auth = edge_auth;
+        self
+    }
+
+    fn with_admin_routes_mode(mut self, mode: AdminRoutesMode) -> Self {
+        self.admin_routes_mode = mode;
+        self
     }
 
     fn with_heavy(mut self, config: heavy::HeavyConfig) -> Self {
@@ -24686,6 +25063,7 @@ impl AppRouter {
         {
             return Self::unknown_stream_response();
         }
+        let ticket = query_ticket(query);
         let pin = query_value(query, "cache")
             .and_then(percent_decode_query_value)
             .filter(|pin| !pin.is_empty());
@@ -24762,6 +25140,7 @@ impl AppRouter {
                     }) else {
                         continue;
                     };
+                    let uri = append_ticket_query(uri, ticket);
                     if let Some(variant) =
                         make_hls_rendition_variant(uri, *rendition, codecs.as_deref())
                             .and_then(|variant| with_pathway(variant, cache))
@@ -24784,9 +25163,12 @@ impl AppRouter {
                     }
                     let mut listed = false;
                     for (rendition, codecs) in &active {
-                        let uri = format!(
-                            "{base_url}/live/{}/stream.m3u8?{request}",
-                            rendition.stream_id
+                        let uri = append_ticket_query(
+                            format!(
+                                "{base_url}/live/{}/stream.m3u8?{request}",
+                                rendition.stream_id
+                            ),
+                            ticket,
                         );
                         if let Some(variant) =
                             make_hls_rendition_variant(uri, *rendition, codecs.as_deref())
@@ -24820,6 +25202,7 @@ impl AppRouter {
                 let Some(uri) = self.assigned_playlist_uri(cache, media_path) else {
                     continue;
                 };
+                let uri = append_ticket_query(uri, ticket);
                 let Ok(variant) = VariantStream::new(uri, bandwidth_bps) else {
                     continue;
                 };
@@ -24841,7 +25224,10 @@ impl AppRouter {
                         request.push_str("&sid=");
                         request.push_str(&percent_encode_query_value(session_id));
                     }
-                    let uri = format!("{base_url}{media_path}?{request}");
+                    let uri = append_ticket_query(
+                        format!("{base_url}{media_path}?{request}"),
+                        ticket,
+                    );
                     let Ok(variant) = VariantStream::new(uri, bandwidth_bps) else {
                         continue;
                     };
@@ -24871,8 +25257,11 @@ impl AppRouter {
                 .map(|cache| cache.node_id.as_str())
                 .chain(failover_pathways.iter().map(String::as_str))
                 .collect::<Vec<_>>();
-            let steering = ContentSteering::new(steering_uri(session_id, pin.as_deref(), &known))
-                .and_then(|steering| steering.with_initial_pathway(caches[0].node_id.clone()));
+            let steering = ContentSteering::new(append_ticket_query(
+                steering_uri(session_id, pin.as_deref(), &known),
+                ticket,
+            ))
+            .and_then(|steering| steering.with_initial_pathway(caches[0].node_id.clone()));
             if let Ok(steered) =
                 steering.and_then(|steering| playlist.clone().with_content_steering(steering))
             {
@@ -26497,20 +26886,746 @@ async fn run_replication_planner(
     }
 }
 
+impl AppRouter {
+    fn auth_header_str(req: &Request<()>) -> Option<&str> {
+        req.headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+    }
+
+    fn authorize_admin_http(
+        &self,
+        req: &Request<()>,
+    ) -> std::result::Result<Option<needletail_edge_auth::AuthorizedSession>, HandlerResponse> {
+        match self.admin_routes_mode {
+            AdminRoutesMode::PublicOnly => {
+                return Err(response(StatusCode::NOT_FOUND, None, None).with_no_store());
+            }
+            AdminRoutesMode::AdminOnly => return Ok(None),
+            AdminRoutesMode::Shared => {}
+        }
+        let Some(gate) = self.edge_auth.as_ref() else {
+            return Ok(None);
+        };
+        let Some(ticket) = needletail_edge_auth::extract_ticket_from_http(
+            Self::auth_header_str(req),
+            req.uri().query(),
+        ) else {
+            return Err(auth_error_response(needletail_edge_auth::AuthError::MissingToken));
+        };
+        match gate.authorize_b64(
+            ticket,
+            needletail_edge_auth::PERM_ADMIN,
+            0,
+            now_unix_sec(),
+        ) {
+            Ok(session) => Ok(Some(session)),
+            Err(err) => Err(auth_error_response(err)),
+        }
+    }
+
+    fn authorize_playback_http(
+        &self,
+        req: &Request<()>,
+    ) -> std::result::Result<
+        Option<(needletail_edge_auth::AuthorizedSession, u64)>,
+        HandlerResponse,
+    > {
+        let Some(gate) = self.edge_auth.as_ref() else {
+            return Ok(None);
+        };
+        let path = req.uri().path();
+        let query = req.uri().query();
+        let Some(ticket) =
+            needletail_edge_auth::extract_ticket_from_http(Self::auth_header_str(req), query)
+        else {
+            return Err(auth_error_response(needletail_edge_auth::AuthError::MissingToken));
+        };
+        let now_sec = now_unix_sec();
+        let stream_ids: Vec<u64> = if path == LLHLS_TAIL_BUNDLE_PATH
+            || path == LLHLS_TAIL_BUNDLE_STREAM_PATH
+        {
+            match parse_llhls_tail_stream_ids(query) {
+                Ok(ids) => ids,
+                Err(()) => {
+                    // Fail closed on invalid ticket before exposing 400 parse errors.
+                    gate.authorize_b64(ticket, needletail_edge_auth::PERM_LISTEN, 0, now_sec)
+                        .map_err(auth_error_response)?;
+                    return Ok(None);
+                }
+            }
+        } else if let Some((stream_id, _)) = parse_media_unit_path(path) {
+            vec![stream_id]
+        } else if let Some(stream_id) = parse_steering_path(path, self.cache.stream_id) {
+            vec![stream_id]
+        } else if let Some(media_path) = hls_failover_media_path(path) {
+            vec![parse_stream_playlist_path(&media_path).unwrap_or(self.cache.stream_id)]
+        } else {
+            let ids = playback_stream_ids(path, query, self.cache.stream_id);
+            if ids.is_empty() {
+                vec![0]
+            } else {
+                ids
+            }
+        };
+        let mut first_session = None;
+        for &sid in &stream_ids {
+            let session = gate
+                .authorize_b64(ticket, needletail_edge_auth::PERM_LISTEN, sid, now_sec)
+                .map_err(auth_error_response)?;
+            if first_session.is_none() {
+                first_session = Some((session, sid));
+            }
+        }
+        Ok(first_session)
+    }
+
+    fn auth_status_response(&self) -> HandlerResult<HandlerResponse> {
+        let payload = match self.edge_auth.as_ref() {
+            Some(gate) => AuthStatusResponse {
+                enabled: true,
+                metrics: gate.metrics_snapshot(),
+                usage: gate.meter().snapshot(),
+            },
+            None => AuthStatusResponse {
+                enabled: false,
+                metrics: needletail_edge_auth::AuthMetricsSnapshot::default(),
+                usage: Vec::new(),
+            },
+        };
+        let json =
+            serde_json::to_vec(&payload).map_err(|err| ServerError::Handler(Box::new(err)))?;
+        Ok(response(
+            StatusCode::OK,
+            Some(Bytes::from(json)),
+            Some("application/json"),
+        )
+        .with_no_store())
+    }
+
+    fn authorize_audio_epoch_subscription(
+        &self,
+        sub: &AudioEpochSubscription<'_>,
+        now_sec: u64,
+    ) -> std::result::Result<
+        Option<(u64, needletail_edge_auth::AuthorizedSession)>,
+        needletail_edge_auth::AuthError,
+    > {
+        let Some(gate) = self.edge_auth.as_ref() else {
+            return Ok(None);
+        };
+        let Some(stream_id) = sub.stream_id else {
+            // Unscoped WAVEY-AUDIO-EPOCH/1 broadcast-all is rejected when auth is active.
+            return Err(needletail_edge_auth::AuthError::MissingPermission);
+        };
+        let Some(ticket) = sub.ticket else {
+            return Err(needletail_edge_auth::AuthError::MissingToken);
+        };
+        let session =
+            gate.authorize_b64(ticket, needletail_edge_auth::PERM_LISTEN, stream_id, now_sec)?;
+        Ok(Some((stream_id, session)))
+    }
+
+    async fn run_audio_epoch_subscription<F>(
+        &self,
+        payload: &[u8],
+        mut send_datagram: F,
+    ) -> std::result::Result<(), needletail_edge_auth::AuthError>
+    where
+        F: FnMut(Bytes) -> std::result::Result<(), String>,
+    {
+        let Some(sub) = parse_audio_epoch_subscription(payload) else {
+            return Err(needletail_edge_auth::AuthError::MalformedEncoding);
+        };
+        let authorized = self.authorize_audio_epoch_subscription(&sub, now_unix_sec())?;
+        let _meter_guard = match (&self.edge_auth, authorized) {
+            (Some(gate), Some((stream_id, session))) => {
+                Some(MeterSessionGuard::start(gate.clone(), session.tenant_id, stream_id))
+            }
+            _ => None,
+        };
+        let requested_session_id = sub.stream_id;
+        let mut audio_epochs = self.audio_epochs.subscribe();
+        let mut liveness_tick = interval(Duration::from_secs(1));
+        liveness_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        info!(
+            ?requested_session_id,
+            authenticated = authorized.is_some(),
+            "WebTransport multichannel audio epoch session started"
+        );
+        loop {
+            tokio::select! {
+                _ = liveness_tick.tick(), if authorized.is_some() => {
+                    if let (Some(gate), Some((_, auth_session))) = (&self.edge_auth, authorized) {
+                        if let Err(err) = gate.is_session_alive(&auth_session, now_unix_sec()) {
+                            debug!(error = %err, "WebTransport audio epoch session revoked");
+                            return Err(err);
+                        }
+                    }
+                }
+                recv = audio_epochs.recv() => match recv {
+                    Ok(datagram) => {
+                        if requested_session_id.is_some()
+                            && datagram.session_id != requested_session_id
+                        {
+                            continue;
+                        }
+                        if let (Some(gate), Some((stream_id, auth_session))) =
+                            (&self.edge_auth, authorized)
+                        {
+                            if let Err(err) = gate.is_session_alive(&auth_session, now_unix_sec()) {
+                                debug!(error = %err, "WebTransport audio epoch session revoked");
+                                return Err(err);
+                            }
+                            let bytes_len = datagram.bytes.len() as u64;
+                            if let Err(error) = send_datagram(datagram.bytes) {
+                                debug!("WebTransport audio epoch session closed: {error}");
+                                break;
+                            }
+                            gate.meter()
+                                .record_egress_bytes(auth_session.tenant_id, stream_id, bytes_len);
+                        } else if let Err(error) = send_datagram(datagram.bytes) {
+                            debug!("WebTransport audio epoch session closed: {error}");
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!(
+                            skipped,
+                            "WebTransport audio epoch receiver skipped stale datagrams"
+                        );
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn authorize_webtransport_publish(
+        &self,
+        stream_id: Option<u64>,
+        publish_auth: Option<needletail_edge_auth::AuthorizedSession>,
+    ) -> std::result::Result<(), needletail_edge_auth::AuthError> {
+        let Some(gate) = self.edge_auth.as_ref() else {
+            return Ok(());
+        };
+        let Some(auth) = publish_auth else {
+            return Err(needletail_edge_auth::AuthError::MissingToken);
+        };
+        if (auth.perms & needletail_edge_auth::PERM_PUBLISH) != needletail_edge_auth::PERM_PUBLISH {
+            return Err(needletail_edge_auth::AuthError::MissingPermission);
+        }
+        if let Some(sid) = stream_id {
+            if (auth.flags & needletail_edge_auth::FLAG_WILDCARD_STREAM) == 0
+                && auth.stream_id != sid
+            {
+                return Err(needletail_edge_auth::AuthError::StreamMismatch);
+            }
+        }
+        gate.is_session_alive(&auth, now_unix_sec())
+    }
+
+    async fn webtransport_handle_bidi_with_auth(
+        &self,
+        bytes: Bytes,
+        publish_auth: &mut Option<needletail_edge_auth::AuthorizedSession>,
+        admin_auth: &mut Option<needletail_edge_auth::AuthorizedSession>,
+    ) -> HandlerResult<Bytes> {
+        if let Some((stream_id, ticket)) = parse_webtransport_publish_auth(&bytes) {
+            let resp = match self.edge_auth.as_ref() {
+                Some(gate) => match gate.authorize_b64(
+                    ticket,
+                    needletail_edge_auth::PERM_PUBLISH,
+                    stream_id,
+                    now_unix_sec(),
+                ) {
+                    Ok(session) => {
+                        *publish_auth = Some(session);
+                        serde_json::json!({ "ok": true, "role": "publish", "stream_id": stream_id })
+                    }
+                    Err(err) => serde_json::json!({ "error": format!("unauthorized: {err}") }),
+                },
+                None => serde_json::json!({ "ok": true, "role": "publish", "stream_id": stream_id }),
+            };
+            return serde_json::to_vec(&resp)
+                .map(Bytes::from)
+                .map_err(|err| ServerError::Handler(Box::new(err)));
+        }
+        if let Some(ticket) = parse_webtransport_admin_auth(&bytes) {
+            let resp = match self.edge_auth.as_ref() {
+                Some(gate) => match gate.authorize_b64(
+                    ticket,
+                    needletail_edge_auth::PERM_ADMIN,
+                    0,
+                    now_unix_sec(),
+                ) {
+                    Ok(session) => {
+                        *admin_auth = Some(session);
+                        serde_json::json!({ "ok": true, "role": "admin" })
+                    }
+                    Err(err) => serde_json::json!({ "error": format!("unauthorized: {err}") }),
+                },
+                None => serde_json::json!({ "ok": true, "role": "admin" }),
+            };
+            return serde_json::to_vec(&resp)
+                .map(Bytes::from)
+                .map_err(|err| ServerError::Handler(Box::new(err)));
+        }
+        if let Some(gate) = self.edge_auth.as_ref() {
+            if let Ok(Some(unit)) = decode_serialized_media_access_unit(bytes.clone()) {
+                if let Err(err) =
+                    self.authorize_webtransport_publish(Some(unit.metadata.stream_id), *publish_auth)
+                {
+                    return serde_json::to_vec(&MeshProtocolResponse::error(format!(
+                        "unauthorized media ingest: {err}"
+                    )))
+                    .map(Bytes::from)
+                    .map_err(|err| ServerError::Handler(Box::new(err)));
+                }
+                let cached = self
+                    .cache
+                    .add_media_access_unit(unit.metadata, unit.payload)
+                    .await
+                    .map_err(|err| ServerError::Config(err.to_string()))?;
+                return serde_json::to_vec(&MeshProtocolResponse::media_access_unit(
+                    MediaAccessUnitResponse::from_cached(&cached),
+                ))
+                .map(Bytes::from)
+                .map_err(|err| ServerError::Handler(Box::new(err)));
+            }
+            let Some(admin) = *admin_auth else {
+                return serde_json::to_vec(&MeshProtocolResponse::error(
+                    "unauthorized: admin ticket required",
+                ))
+                .map(Bytes::from)
+                .map_err(|err| ServerError::Handler(Box::new(err)));
+            };
+            if let Err(err) = gate.is_session_alive(&admin, now_unix_sec()) {
+                return serde_json::to_vec(&MeshProtocolResponse::error(format!(
+                    "unauthorized: {err}"
+                )))
+                .map(Bytes::from)
+                .map_err(|err| ServerError::Handler(Box::new(err)));
+            }
+        }
+        self.webtransport_response_from_bytes(bytes).await
+    }
+}
+
 #[async_trait]
 impl Router for AppRouter {
     async fn route(&self, req: Request<()>) -> HandlerResult<HandlerResponse> {
         let started = Instant::now();
+        let method = req.method().clone();
+        let path = req.uri().path().to_owned();
+        let query = req.uri().query().map(str::to_owned);
+
+        if method == Method::OPTIONS {
+            let response = response(StatusCode::NO_CONTENT, None, None);
+            return Ok(self.record_edge_response(
+                &method,
+                &path,
+                query.as_deref(),
+                response,
+                started,
+            ));
+        }
+
+        if self.admin_routes_mode == AdminRoutesMode::AdminOnly
+            && !is_admin_route(&path)
+            && path != "/up"
+        {
+            return Ok(response(StatusCode::NOT_FOUND, None, None).with_no_store());
+        }
+
+        if is_admin_route(&path) {
+            if let Err(denied) = self.authorize_admin_http(&req) {
+                return Ok(denied);
+            }
+        }
+
+        let is_playback = is_playback_media_path(&path) || parse_media_unit_path(&path).is_some();
+        let authorized_playback = if is_playback {
+            match self.authorize_playback_http(&req) {
+                Ok(auth) => auth,
+                Err(denied) => {
+                    return Ok(self.record_edge_response(
+                        &method,
+                        &path,
+                        query.as_deref(),
+                        denied,
+                        started,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
+
+        let result = self.route_inner(req, started).await?;
+
+        if let (Some(gate), Some((session, stream_id))) =
+            (self.edge_auth.as_ref(), authorized_playback)
+        {
+            gate.meter().record_request(session.tenant_id, stream_id);
+            if result.status.is_success() && method != Method::HEAD {
+                let body_len = result.body.as_ref().map_or(0, |b| b.len() as u64);
+                gate.meter()
+                    .record_egress_bytes(session.tenant_id, stream_id, body_len);
+            }
+        }
+
+        Ok(result)
+    }
+
+    async fn route_body(
+        &self,
+        req: Request<()>,
+        mut body: BodyStream,
+    ) -> HandlerResult<HandlerResponse> {
+        let path = req.uri().path().to_string();
+        if path.starts_with("/api/control/") {
+            if let Err(denied) = self.authorize_admin_http(&req) {
+                return Ok(denied);
+            }
+            if req.method() != Method::POST {
+                return Ok(response(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    Some(Bytes::from_static(b"use POST for control commands\n")),
+                    Some("text/plain"),
+                ));
+            }
+
+            let request = read_control_request(&mut body).await?;
+            let Some(kind) = control_kind_from_path(&path) else {
+                return Ok(response(StatusCode::NOT_FOUND, None, None));
+            };
+            // A node's drain, close or resume names the node: a stray POST
+            // without one would drain every node that hears it. Nothing is
+            // recorded, applied or published.
+            if kind.targets_one_node() && request.node_id.is_none() {
+                let json = serde_json::to_vec(&serde_json::json!({
+                    "error": format!("node_id is required for {}", kind.as_str()),
+                }))
+                .map_err(|err| ServerError::Handler(Box::new(err)))?;
+                return Ok(response(
+                    StatusCode::BAD_REQUEST,
+                    Some(Bytes::from(json)),
+                    Some("application/json"),
+                )
+                .with_no_store());
+            }
+            let command = self.execute_control(kind, request).await;
+            let json =
+                serde_json::to_vec(&command).map_err(|err| ServerError::Handler(Box::new(err)))?;
+            return Ok(response(
+                StatusCode::ACCEPTED,
+                Some(Bytes::from(json)),
+                Some("application/json"),
+            )
+            .with_no_store());
+        }
+
+        self.route(req).await
+    }
+
+    fn has_body_handler(&self, path: &str) -> bool {
+        path.starts_with("/api/control/")
+    }
+
+    fn is_streaming(&self, path: &str) -> bool {
+        path == MESH_EVENTS_PATH || path == LLHLS_TAIL_BUNDLE_STREAM_PATH
+    }
+
+    async fn route_stream(
+        &self,
+        req: Request<()>,
+        mut stream_writer: Box<dyn StreamWriter>,
+    ) -> HandlerResult<()> {
+        let path = req.uri().path();
+        let query = req.uri().query();
+        if path == MESH_EVENTS_PATH {
+            let admin_session = match self.authorize_admin_http(&req) {
+                Ok(session) => session,
+                Err(rejection) => {
+                    let mut builder = Response::builder().status(rejection.status);
+                    if let Some(content_type) = &rejection.content_type {
+                        builder = builder.header("content-type", content_type.as_ref());
+                    }
+                    for (name, value) in &rejection.headers {
+                        builder = builder.header(name.as_ref(), value.as_ref());
+                    }
+                    let response = builder.body(()).map_err(ServerError::Http)?;
+                    stream_writer.send_response(response).await?;
+                    if req.method() != Method::HEAD {
+                        if let Some(body) = rejection.body {
+                            stream_writer.send_data(body).await?;
+                        }
+                    }
+                    return stream_writer.finish().await;
+                }
+            };
+            let response = Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .header("cache-control", "no-store, max-age=0")
+                .body(())
+                .map_err(ServerError::Http)?;
+            stream_writer.send_response(response).await?;
+
+            let mut ticker = interval(Duration::from_secs(1));
+            loop {
+                if let (Some(gate), Some(session)) = (self.edge_auth.as_ref(), admin_session) {
+                    if gate.is_session_alive(&session, now_unix_sec()).is_err() {
+                        return stream_writer.finish().await;
+                    }
+                }
+                stream_writer
+                    .send_data(self.mesh_sse_event().await?)
+                    .await?;
+                ticker.tick().await;
+            }
+        }
+
+        if self.admin_routes_mode == AdminRoutesMode::AdminOnly {
+            let response = Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(())
+                .map_err(ServerError::Http)?;
+            stream_writer.send_response(response).await?;
+            return stream_writer.finish().await;
+        }
+
+        let authorized_playback = if is_playback_media_path(path) {
+            match self.authorize_playback_http(&req) {
+                Ok(auth) => auth,
+                Err(rejection) => {
+                    self.edge_load.record_response(
+                        req.method(),
+                        path,
+                        query,
+                        &rejection,
+                        Duration::ZERO,
+                    );
+                    let mut builder = Response::builder().status(rejection.status);
+                    if let Some(content_type) = &rejection.content_type {
+                        builder = builder.header("content-type", content_type.as_ref());
+                    }
+                    for (name, value) in &rejection.headers {
+                        builder = builder.header(name.as_ref(), value.as_ref());
+                    }
+                    let response = builder.body(()).map_err(ServerError::Http)?;
+                    stream_writer.send_response(response).await?;
+                    if req.method() != Method::HEAD {
+                        if let Some(body) = rejection.body {
+                            stream_writer.send_data(body).await?;
+                        }
+                    }
+                    return stream_writer.finish().await;
+                }
+            }
+        } else {
+            None
+        };
+
+        if is_playback_media_path(path) && hls_failover_media_path(path).is_none() {
+            let session_id = playback_session_id(req.headers(), query);
+            if let Some(rejection) = self
+                .playback_admission_response(path, query, session_id.as_deref())
+                .await
+            {
+                self.edge_load.record_response(
+                    req.method(),
+                    path,
+                    query,
+                    &rejection,
+                    Duration::ZERO,
+                );
+                let mut builder = Response::builder().status(rejection.status);
+                if let Some(content_type) = &rejection.content_type {
+                    builder = builder.header("content-type", content_type.as_ref());
+                }
+                for (name, value) in &rejection.headers {
+                    builder = builder.header(name.as_ref(), value.as_ref());
+                }
+                let response = builder.body(()).map_err(ServerError::Http)?;
+                stream_writer.send_response(response).await?;
+                if req.method() != Method::HEAD {
+                    if let Some(body) = rejection.body {
+                        stream_writer.send_data(body).await?;
+                    }
+                }
+                return stream_writer.finish().await;
+            }
+        }
+        match req.uri().path() {
+            LLHLS_TAIL_BUNDLE_STREAM_PATH => {
+                let query = req.uri().query();
+                let parsed = parse_llhls_tail_stream_ids(query).and_then(|stream_ids| {
+                    let part_count = parse_llhls_tail_part_count(
+                        query,
+                        self.llhls_default_tail_parts,
+                        self.cache.window_parts.saturating_mul(4).max(32),
+                    )?;
+                    let start_sequence = parse_llhls_tail_start_sequence(query)?;
+                    Ok((stream_ids, part_count, start_sequence))
+                });
+                let (stream_ids, part_count, mut next_sequence) = match parsed {
+                    Ok(parsed) => parsed,
+                    Err(()) => {
+                        let response = Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .header("content-type", "text/plain; charset=utf-8")
+                            .header("cache-control", "no-store, max-age=0")
+                            .body(())
+                            .map_err(ServerError::Http)?;
+                        stream_writer.send_response(response).await?;
+                        stream_writer
+                            .send_data(Bytes::from_static(
+                                b"supply valid streams, from cursor, and parts count\n",
+                            ))
+                            .await?;
+                        return stream_writer.finish().await;
+                    }
+                };
+
+                if !self.cache.streams_are_locally_fresh(&stream_ids).await {
+                    join_all(stream_ids.iter().copied().map(|stream_id| {
+                        self.request_replica_for_stream(
+                            stream_id,
+                            "llhls-tail-bundle-stream-demand",
+                            None,
+                        )
+                    }))
+                    .await;
+                }
+
+                let _meter_guard = match (self.edge_auth.as_ref(), authorized_playback) {
+                    (Some(gate), Some((session, stream_id))) => {
+                        gate.meter().record_request(session.tenant_id, stream_id);
+                        Some(MeterSessionGuard::start(
+                            gate.clone(),
+                            session.tenant_id,
+                            stream_id,
+                        ))
+                    }
+                    _ => None,
+                };
+
+                let started = Instant::now();
+                let response = Response::builder()
+                    .status(StatusCode::OK)
+                    .header("content-type", TAIL_BUNDLE_STREAM_CONTENT_TYPE)
+                    .header("cache-control", "no-store, max-age=0")
+                    .body(())
+                    .map_err(ServerError::Http)?;
+                stream_writer.send_response(response).await?;
+                self.edge_load.record_response(
+                    req.method(),
+                    req.uri().path(),
+                    query,
+                    &HandlerResponse {
+                        status: StatusCode::OK,
+                        body: None,
+                        content_type: Some(TAIL_BUNDLE_STREAM_CONTENT_TYPE.into()),
+                        headers: vec![("cache-control".into(), "no-store, max-age=0".into())],
+                        etag: None,
+                    },
+                    started.elapsed(),
+                );
+
+                // One long-lived read represents one customer. Each body frame
+                // carries the existing self-describing synchronized bundle, so
+                // delivery does not create a request task or QPACK field section
+                // every five milliseconds.
+                let mut read = self.edge_load.begin_read(true);
+                let mut bytes_served = 0_usize;
+                let mut last_activity = Instant::now();
+                loop {
+                    if let (Some(gate), Some((session, _))) =
+                        (self.edge_auth.as_ref(), authorized_playback)
+                    {
+                        if gate.is_session_alive(&session, now_unix_sec()).is_err() {
+                            read.finish(bytes_served);
+                            return stream_writer.finish().await;
+                        }
+                    }
+                    let Some(bundle) = self
+                        .cache
+                        .next_part_bundle_after_blocking_for_stream_ids(
+                            &stream_ids,
+                            next_sequence,
+                            part_count,
+                        )
+                        .await
+                    else {
+                        if last_activity.elapsed() >= LLHLS_TAIL_BUNDLE_STREAM_IDLE_TIMEOUT {
+                            read.finish(bytes_served);
+                            return stream_writer.finish().await;
+                        }
+                        continue;
+                    };
+                    let frame = match encode_tail_bundle_stream_frame(bundle) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            read.finish(bytes_served);
+                            return Err(ServerError::Handler(Box::new(error)));
+                        }
+                    };
+                    let frame_len = frame.len();
+                    if let Err(error) = stream_writer.send_data(frame).await {
+                        read.finish(bytes_served);
+                        return Err(error);
+                    }
+                    if let (Some(gate), Some((session, stream_id))) =
+                        (self.edge_auth.as_ref(), authorized_playback)
+                    {
+                        gate.meter().record_egress_bytes(
+                            session.tenant_id,
+                            stream_id,
+                            frame_len as u64,
+                        );
+                    }
+                    last_activity = Instant::now();
+                    bytes_served = bytes_served.saturating_add(frame_len);
+                    read.record_bytes(frame_len);
+                    next_sequence = match next_sequence.checked_add(part_count as u64) {
+                        Some(sequence) => sequence,
+                        None => {
+                            read.finish(bytes_served);
+                            return Err(ServerError::Config(
+                                "tail bundle stream sequence overflow".into(),
+                            ));
+                        }
+                    };
+                }
+            }
+            _ => Err(ServerError::Config("unsupported streaming path".into())),
+        }
+    }
+
+    fn webtransport_handler(&self) -> Option<&dyn WebTransportHandler> {
+        Some(self)
+    }
+
+    fn websocket_handler(&self, path: &str) -> Option<&dyn WebSocketHandler> {
+        if self.admin_routes_mode != AdminRoutesMode::PublicOnly && is_mesh_websocket_path(path) {
+            Some(self)
+        } else {
+            None
+        }
+    }
+}
+
+impl AppRouter {
+    async fn route_inner(&self, req: Request<()>, started: Instant) -> HandlerResult<HandlerResponse> {
         let method = req.method();
         let path = req.uri().path();
         let query = req.uri().query();
         let failover_media_path = hls_failover_media_path(path);
         let gzip_playlists = accepts_gzip(req.headers());
 
-        if req.method() == Method::OPTIONS {
-            let response = response(StatusCode::NO_CONTENT, None, None);
-            return Ok(self.record_edge_response(method, path, query, response, started));
-        }
         if req.method() != Method::GET && req.method() != Method::HEAD {
             let response = response(StatusCode::METHOD_NOT_ALLOWED, None, None);
             return Ok(self.record_edge_response(method, path, query, response, started));
@@ -26553,7 +27668,7 @@ impl Router for AppRouter {
                 Some(Bytes::from_static(b"OK")),
                 Some("text/plain"),
             )),
-            NODE_STATUS_PATH => {
+            NODE_STATUS_PATH | API_STATUS_PATH => {
                 let json = serde_json::to_vec(&*self.node_status().await)
                     .map_err(|err| ServerError::Handler(Box::new(err)))?;
                 Ok(response(
@@ -26563,6 +27678,7 @@ impl Router for AppRouter {
                 )
                 .with_no_store())
             }
+            AUTH_STATUS_PATH => self.auth_status_response(),
             "/live/stream.m3u8" => {
                 self.request_replica_for_stream(self.cache.stream_id, "playlist-demand", None)
                     .await;
@@ -26571,7 +27687,12 @@ impl Router for AppRouter {
                     return Ok(self.record_edge_response(method, path, query, refusal, started));
                 }
                 let playlist = self.cache.playlist().await;
-                let response = if let Some((plain, gz)) =
+                let response = if let Some(ticket) =
+                    self.edge_auth.as_ref().and_then(|_| query_ticket(query))
+                {
+                    let rewritten = rewrite_media_playlist_with_ticket(&playlist, ticket);
+                    playlist_response(Bytes::from(rewritten), gzip_playlists).with_no_store()
+                } else if let Some((plain, gz)) =
                     self.cache.cached_playlist_bytes(self.cache.stream_id, &playlist)
                 {
                     playlist_response_precompressed(plain, gz, gzip_playlists).with_no_store()
@@ -26694,7 +27815,12 @@ impl Router for AppRouter {
                     }
                     let playlist = self.cache.playlist_for_stream_id(stream_id).await;
                     let playlist = self.with_rendition_reports(stream_id, playlist).await;
-                    let response = if let Some((plain, gz)) =
+                    let response = if let Some(ticket) =
+                        self.edge_auth.as_ref().and_then(|_| query_ticket(query))
+                    {
+                        let rewritten = rewrite_media_playlist_with_ticket(&playlist, ticket);
+                        playlist_response(Bytes::from(rewritten), gzip_playlists).with_no_store()
+                    } else if let Some((plain, gz)) =
                         self.cache.cached_playlist_bytes(stream_id, &playlist)
                     {
                         playlist_response_precompressed(plain, gz, gzip_playlists).with_no_store()
@@ -27145,245 +28271,6 @@ impl Router for AppRouter {
             }
         }
     }
-
-    async fn route_body(
-        &self,
-        req: Request<()>,
-        mut body: BodyStream,
-    ) -> HandlerResult<HandlerResponse> {
-        let path = req.uri().path().to_string();
-        if path.starts_with("/api/control/") {
-            if req.method() != Method::POST {
-                return Ok(response(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    Some(Bytes::from_static(b"use POST for control commands\n")),
-                    Some("text/plain"),
-                ));
-            }
-
-            let request = read_control_request(&mut body).await?;
-            let Some(kind) = control_kind_from_path(&path) else {
-                return Ok(response(StatusCode::NOT_FOUND, None, None));
-            };
-            // A node's drain, close or resume names the node: a stray POST
-            // without one would drain every node that hears it. Nothing is
-            // recorded, applied or published.
-            if kind.targets_one_node() && request.node_id.is_none() {
-                let json = serde_json::to_vec(&serde_json::json!({
-                    "error": format!("node_id is required for {}", kind.as_str()),
-                }))
-                .map_err(|err| ServerError::Handler(Box::new(err)))?;
-                return Ok(response(
-                    StatusCode::BAD_REQUEST,
-                    Some(Bytes::from(json)),
-                    Some("application/json"),
-                )
-                .with_no_store());
-            }
-            let command = self.execute_control(kind, request).await;
-            let json =
-                serde_json::to_vec(&command).map_err(|err| ServerError::Handler(Box::new(err)))?;
-            return Ok(response(
-                StatusCode::ACCEPTED,
-                Some(Bytes::from(json)),
-                Some("application/json"),
-            )
-            .with_no_store());
-        }
-
-        self.route(req).await
-    }
-
-    fn has_body_handler(&self, path: &str) -> bool {
-        path.starts_with("/api/control/")
-    }
-
-    fn is_streaming(&self, path: &str) -> bool {
-        path == MESH_EVENTS_PATH || path == LLHLS_TAIL_BUNDLE_STREAM_PATH
-    }
-
-    async fn route_stream(
-        &self,
-        req: Request<()>,
-        mut stream_writer: Box<dyn StreamWriter>,
-    ) -> HandlerResult<()> {
-        let path = req.uri().path();
-        let query = req.uri().query();
-        if is_playback_media_path(path) && hls_failover_media_path(path).is_none() {
-            let session_id = playback_session_id(req.headers(), query);
-            if let Some(rejection) = self
-                .playback_admission_response(path, query, session_id.as_deref())
-                .await
-            {
-                self.edge_load.record_response(
-                    req.method(),
-                    path,
-                    query,
-                    &rejection,
-                    Duration::ZERO,
-                );
-                let mut builder = Response::builder().status(rejection.status);
-                if let Some(content_type) = &rejection.content_type {
-                    builder = builder.header("content-type", content_type.as_ref());
-                }
-                for (name, value) in &rejection.headers {
-                    builder = builder.header(name.as_ref(), value.as_ref());
-                }
-                let response = builder.body(()).map_err(ServerError::Http)?;
-                stream_writer.send_response(response).await?;
-                if req.method() != Method::HEAD {
-                    if let Some(body) = rejection.body {
-                        stream_writer.send_data(body).await?;
-                    }
-                }
-                return stream_writer.finish().await;
-            }
-        }
-        match req.uri().path() {
-            MESH_EVENTS_PATH => {
-                let response = Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", "text/event-stream")
-                    .header("cache-control", "no-store, max-age=0")
-                    .body(())
-                    .map_err(ServerError::Http)?;
-                stream_writer.send_response(response).await?;
-
-                let mut ticker = interval(Duration::from_secs(1));
-                loop {
-                    stream_writer
-                        .send_data(self.mesh_sse_event().await?)
-                        .await?;
-                    ticker.tick().await;
-                }
-            }
-            LLHLS_TAIL_BUNDLE_STREAM_PATH => {
-                let query = req.uri().query();
-                let parsed = parse_llhls_tail_stream_ids(query).and_then(|stream_ids| {
-                    let part_count = parse_llhls_tail_part_count(
-                        query,
-                        self.llhls_default_tail_parts,
-                        self.cache.window_parts.saturating_mul(4).max(32),
-                    )?;
-                    let start_sequence = parse_llhls_tail_start_sequence(query)?;
-                    Ok((stream_ids, part_count, start_sequence))
-                });
-                let (stream_ids, part_count, mut next_sequence) = match parsed {
-                    Ok(parsed) => parsed,
-                    Err(()) => {
-                        let response = Response::builder()
-                            .status(StatusCode::BAD_REQUEST)
-                            .header("content-type", "text/plain; charset=utf-8")
-                            .header("cache-control", "no-store, max-age=0")
-                            .body(())
-                            .map_err(ServerError::Http)?;
-                        stream_writer.send_response(response).await?;
-                        stream_writer
-                            .send_data(Bytes::from_static(
-                                b"supply valid streams, from cursor, and parts count\n",
-                            ))
-                            .await?;
-                        return stream_writer.finish().await;
-                    }
-                };
-
-                if !self.cache.streams_are_locally_fresh(&stream_ids).await {
-                    join_all(stream_ids.iter().copied().map(|stream_id| {
-                        self.request_replica_for_stream(
-                            stream_id,
-                            "llhls-tail-bundle-stream-demand",
-                            None,
-                        )
-                    }))
-                    .await;
-                }
-
-                let started = Instant::now();
-                let response = Response::builder()
-                    .status(StatusCode::OK)
-                    .header("content-type", TAIL_BUNDLE_STREAM_CONTENT_TYPE)
-                    .header("cache-control", "no-store, max-age=0")
-                    .body(())
-                    .map_err(ServerError::Http)?;
-                stream_writer.send_response(response).await?;
-                self.edge_load.record_response(
-                    req.method(),
-                    req.uri().path(),
-                    query,
-                    &HandlerResponse {
-                        status: StatusCode::OK,
-                        body: None,
-                        content_type: Some(TAIL_BUNDLE_STREAM_CONTENT_TYPE.into()),
-                        headers: vec![("cache-control".into(), "no-store, max-age=0".into())],
-                        etag: None,
-                    },
-                    started.elapsed(),
-                );
-
-                // One long-lived read represents one customer. Each body frame
-                // carries the existing self-describing synchronized bundle, so
-                // delivery does not create a request task or QPACK field section
-                // every five milliseconds.
-                let mut read = self.edge_load.begin_read(true);
-                let mut bytes_served = 0_usize;
-                let mut last_activity = Instant::now();
-                loop {
-                    let Some(bundle) = self
-                        .cache
-                        .next_part_bundle_after_blocking_for_stream_ids(
-                            &stream_ids,
-                            next_sequence,
-                            part_count,
-                        )
-                        .await
-                    else {
-                        if last_activity.elapsed() >= LLHLS_TAIL_BUNDLE_STREAM_IDLE_TIMEOUT {
-                            read.finish(bytes_served);
-                            return stream_writer.finish().await;
-                        }
-                        continue;
-                    };
-                    let frame = match encode_tail_bundle_stream_frame(bundle) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            read.finish(bytes_served);
-                            return Err(ServerError::Handler(Box::new(error)));
-                        }
-                    };
-                    let frame_len = frame.len();
-                    if let Err(error) = stream_writer.send_data(frame).await {
-                        read.finish(bytes_served);
-                        return Err(error);
-                    }
-                    last_activity = Instant::now();
-                    bytes_served = bytes_served.saturating_add(frame_len);
-                    read.record_bytes(frame_len);
-                    next_sequence = match next_sequence.checked_add(part_count as u64) {
-                        Some(sequence) => sequence,
-                        None => {
-                            read.finish(bytes_served);
-                            return Err(ServerError::Config(
-                                "tail bundle stream sequence overflow".into(),
-                            ));
-                        }
-                    };
-                }
-            }
-            _ => Err(ServerError::Config("unsupported streaming path".into())),
-        }
-    }
-
-    fn webtransport_handler(&self) -> Option<&dyn WebTransportHandler> {
-        Some(self)
-    }
-
-    fn websocket_handler(&self, path: &str) -> Option<&dyn WebSocketHandler> {
-        if path == MESH_WEBSOCKET_PATH {
-            Some(self)
-        } else {
-            None
-        }
-    }
 }
 
 #[async_trait]
@@ -27393,9 +28280,24 @@ impl WebSocketHandler for AppRouter {
         req: Request<()>,
         mut stream: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     ) -> HandlerResult<()> {
-        if req.uri().path() != MESH_WEBSOCKET_PATH {
+        if !is_mesh_websocket_path(req.uri().path()) {
             return Err(ServerError::Config("unsupported websocket path".into()));
         }
+
+        let admin_session = match self.authorize_admin_http(&req) {
+            Ok(session) => session,
+            Err(_) => {
+                let _ = stream
+                    .close(Some(
+                        tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                            code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                            reason: "admin ticket required".into(),
+                        },
+                    ))
+                    .await;
+                return Ok(());
+            }
+        };
 
         let initial = serde_json::to_vec(&MeshProtocolResponse::snapshot(
             self.mesh_api_snapshot().await,
@@ -27411,6 +28313,19 @@ impl WebSocketHandler for AppRouter {
             .map_err(|err| ServerError::Handler(Box::new(err)))?;
 
         while let Some(frame) = stream.next().await {
+            if let (Some(gate), Some(session)) = (self.edge_auth.as_ref(), admin_session) {
+                if gate.is_session_alive(&session, now_unix_sec()).is_err() {
+                    let _ = stream
+                        .close(Some(
+                            tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                code: tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode::Policy,
+                                reason: "session revoked".into(),
+                            },
+                        ))
+                        .await;
+                    break;
+                }
+            }
             match frame {
                 Ok(WebSocketMessage::Text(text)) => {
                     let response = self.mesh_protocol_response_json(text.as_bytes()).await?;
@@ -27449,7 +28364,7 @@ impl WebSocketHandler for AppRouter {
     }
 
     fn can_handle(&self, path: &str) -> bool {
-        path == MESH_WEBSOCKET_PATH
+        self.admin_routes_mode != AdminRoutesMode::PublicOnly && is_mesh_websocket_path(path)
     }
 }
 
@@ -27462,6 +28377,8 @@ impl WebTransportHandler for AppRouter {
         let mut datagram_reader = session.datagram_reader();
         let mut datagram_sender = session.datagram_sender();
         let mut media_decoder = WebTransportMediaDecoder::new();
+        let mut publish_auth: Option<needletail_edge_auth::AuthorizedSession> = None;
+        let mut admin_auth: Option<needletail_edge_auth::AuthorizedSession> = None;
 
         loop {
             tokio::select! {
@@ -27483,7 +28400,11 @@ impl WebTransportHandler for AppRouter {
                         .await
                         .map_err(|err| ServerError::Handler(Box::new(err)))?;
                     let response = self
-                        .webtransport_response_from_bytes(Bytes::from(request))
+                        .webtransport_handle_bidi_with_auth(
+                            Bytes::from(request),
+                            &mut publish_auth,
+                            &mut admin_auth,
+                        )
                         .await?;
                     stream
                         .write_all(&response)
@@ -27502,35 +28423,71 @@ impl WebTransportHandler for AppRouter {
                     let datagram = datagram
                         .map_err(|err| ServerError::Config(format!("read WebTransport datagram: {err}")))?;
                     let payload = datagram.into_payload();
-                    if let Some(requested_session_id) = parse_audio_epoch_subscription(&payload) {
-                        let mut audio_epochs = self.audio_epochs.subscribe();
-                        info!(?requested_session_id, "WebTransport multichannel audio epoch session started");
-                        loop {
-                            match audio_epochs.recv().await {
-                                Ok(datagram) => {
-                                    if requested_session_id.is_some()
-                                        && datagram.session_id != requested_session_id
-                                    {
-                                        continue;
-                                    }
-                                    if let Err(error) = datagram_sender.send_datagram(datagram.bytes) {
-                                        debug!("WebTransport audio epoch session closed: {:?}", error);
-                                        break;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                    debug!(
-                                        skipped,
-                                        "WebTransport audio epoch receiver skipped stale datagrams"
-                                    );
-                                }
-                                Err(broadcast::error::RecvError::Closed) => break,
-                            }
+                    if parse_audio_epoch_subscription(&payload).is_some() {
+                        if let Err(err) = self
+                            .run_audio_epoch_subscription(&payload, |bytes| {
+                                datagram_sender
+                                    .send_datagram(bytes)
+                                    .map_err(|error| format!("{error:?}"))
+                            })
+                            .await
+                        {
+                            let response = serde_json::to_vec(&MeshProtocolResponse::error(
+                                format!("WebTransport audio epoch unauthorized: {err}"),
+                            ))
+                            .map(Bytes::from)
+                            .map_err(|e| ServerError::Handler(Box::new(e)))?;
+                            let _ = datagram_sender.send_datagram(response);
                         }
                         return Ok(());
                     }
+                    if let Some((stream_id, ticket)) = parse_webtransport_publish_auth(&payload) {
+                        let resp = match self.edge_auth.as_ref() {
+                            Some(gate) => match gate.authorize_b64(
+                                ticket,
+                                needletail_edge_auth::PERM_PUBLISH,
+                                stream_id,
+                                now_unix_sec(),
+                            ) {
+                                Ok(session) => {
+                                    publish_auth = Some(session);
+                                    serde_json::json!({ "ok": true, "role": "publish", "stream_id": stream_id })
+                                }
+                                Err(err) => serde_json::json!({ "error": format!("unauthorized: {err}") }),
+                            },
+                            None => serde_json::json!({ "ok": true, "role": "publish", "stream_id": stream_id }),
+                        };
+                        let bytes = serde_json::to_vec(&resp)
+                            .map(Bytes::from)
+                            .map_err(|err| ServerError::Handler(Box::new(err)))?;
+                        datagram_sender
+                            .send_datagram(bytes)
+                            .map_err(|err| ServerError::Config(format!("send WebTransport auth ack datagram: {err:?}")))?;
+                        continue;
+                    }
+                    if let Err(err) = self.authorize_webtransport_publish(None, publish_auth) {
+                        let response = serde_json::to_vec(&MeshProtocolResponse::error(format!(
+                            "WebTransport media datagram unauthorized: {err}"
+                        )))
+                        .map(Bytes::from)
+                        .map_err(|e| ServerError::Handler(Box::new(e)))?;
+                        let _ = datagram_sender.send_datagram(response);
+                        continue;
+                    }
                     match media_decoder.push_datagram(&payload) {
                         Ok(Some(frame)) => {
+                            if let Err(err) = self.authorize_webtransport_publish(
+                                Some(frame.metadata.stream_id),
+                                publish_auth,
+                            ) {
+                                let response = serde_json::to_vec(&MeshProtocolResponse::error(
+                                    format!("WebTransport media datagram unauthorized: {err}"),
+                                ))
+                                .map(Bytes::from)
+                                .map_err(|e| ServerError::Handler(Box::new(e)))?;
+                                let _ = datagram_sender.send_datagram(response);
+                                continue;
+                            }
                             let unit = self
                                 .cache
                                 .add_media_access_unit(frame.metadata, Bytes::from(frame.payload))
@@ -28749,6 +29706,8 @@ fn sanitized_response_query(query: Option<&str>) -> Option<String> {
                 let key = part.split_once('=').map_or(part, |(key, _)| key);
                 if key.eq_ignore_ascii_case("CMCD") {
                     "CMCD=[redacted]"
+                } else if key == "t" || key == "token" {
+                    "t=[redacted]"
                 } else {
                     part
                 }
@@ -29177,11 +30136,24 @@ mod tests {
     fn webtransport_audio_subscription_supports_session_filtering() {
         assert_eq!(
             parse_audio_epoch_subscription(AUDIO_EPOCH_SUBSCRIPTION),
-            Some(None)
+            Some(AudioEpochSubscription {
+                stream_id: None,
+                ticket: None,
+            })
         );
         assert_eq!(
             parse_audio_epoch_subscription(b"WAVEY-AUDIO-EPOCH/2 91"),
-            Some(Some(91))
+            Some(AudioEpochSubscription {
+                stream_id: Some(91),
+                ticket: None,
+            })
+        );
+        assert_eq!(
+            parse_audio_epoch_subscription(b"WAVEY-AUDIO-EPOCH/2 91 abc123"),
+            Some(AudioEpochSubscription {
+                stream_id: Some(91),
+                ticket: Some("abc123"),
+            })
         );
         assert_eq!(
             parse_audio_epoch_subscription(b"WAVEY-AUDIO-EPOCH/2 all"),
@@ -48385,4 +49357,7 @@ mod tests {
     /// rm/cpuadmit: the CPU admission term in process (pinned edges, 1 ms
     /// listeners): its calibration ramp and proofs (a) and (c).
     mod cpu_admission;
+    /// Edge auth (`needletail-edge-auth`): HTTP/LL-HLS, admin route gating,
+    /// WebTransport audio-epoch & publish ingest, and Client-UDP 56B NTL1 tickets.
+    mod edge_auth;
 }

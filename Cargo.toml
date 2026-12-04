@@ -38,6 +38,7 @@ linode = { git = "https://github.com/wavey-ai/linode.git", rev = "df7374666fa153
 message-packetizer = "0.1.0"
 media-object = "0.1.1"
 media-capability = "0.1.1"
+needletail-edge-auth = { git = "https://github.com/wavey-ai/needletail.git", rev = "debeb9c1ad8933c733840210172c0a7a936cb5db", features = ["sync"] }
 playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "4ce6c033c148578877153e34df7091d3ede6eb36", features = ["mesh", "compact-object"] }
 raptorq = "2.0.1"
 raptorq-datagram-fec = "0.1.6"

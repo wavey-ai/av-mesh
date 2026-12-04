@@ -884,6 +884,77 @@ impl Control {
     }
 }
 
+/// Prefix of an ASCII `SUB` control datagram.
+const SUB_PREFIX: &[u8] = b"NTU/1 SUB ";
+
+/// Encode a `SUB` control datagram carrying a trailing raw 56-byte `NTL1` edge
+/// auth ticket (separated by a single NUL delimiter byte so arbitrary binary
+/// ticket bytes never collide with ASCII control words).
+pub fn encode_subscribe_with_ticket(
+    control: &Control,
+    ticket: &[u8; needletail_edge_auth::TICKET_BYTES],
+) -> Vec<u8> {
+    let mut out = control.encode();
+    out.push(0);
+    out.extend_from_slice(ticket);
+    out
+}
+
+/// Decode a client-UDP control datagram together with an optional raw 56-byte
+/// `NTL1` edge auth ticket on `SUB` packets.
+///
+/// Backwards-compatible with existing unauthenticated `NTU/1` datagrams; also
+/// accepts:
+/// - trailing `\0` + 56-byte raw `NTL1` ticket (produced by
+///   [`encode_subscribe_with_ticket`]),
+/// - direct trailing 56-byte raw `NTL1` ticket (starting with `b"NT\x01"`,
+///   optionally preceded by a single space), or
+/// - an optional `a=<base64url>` ASCII field in the `SUB` line.
+pub fn decode_control_with_ticket(
+    datagram: &[u8],
+) -> Option<(Control, Option<[u8; needletail_edge_auth::TICKET_BYTES]>)> {
+    use needletail_edge_auth::{decode_ticket_b64, TICKET_BYTES, TICKET_VERSION};
+
+    if datagram.starts_with(SUB_PREFIX) {
+        if datagram.len() > TICKET_BYTES + 1
+            && datagram[datagram.len() - TICKET_BYTES - 1] == 0
+        {
+            let (prefix, tail) = datagram.split_at(datagram.len() - TICKET_BYTES - 1);
+            let control = Control::decode(prefix)?;
+            let raw: [u8; TICKET_BYTES] = tail[1..].try_into().ok()?;
+            return Some((control, Some(raw)));
+        }
+        if datagram.len() > TICKET_BYTES {
+            let split = datagram.len() - TICKET_BYTES;
+            let tail = &datagram[split..];
+            if tail[0] == b'N' && tail[1] == b'T' && tail[2] == TICKET_VERSION {
+                let prefix = datagram[..split].strip_suffix(b" ").unwrap_or(&datagram[..split]);
+                if let Some(control) = Control::decode(prefix) {
+                    let raw: [u8; TICKET_BYTES] = tail.try_into().ok()?;
+                    return Some((control, Some(raw)));
+                }
+            }
+        }
+        if let Some(control) = Control::decode(datagram) {
+            let mut ticket = None;
+            if let Ok(text) = std::str::from_utf8(datagram) {
+                for word in text.split_ascii_whitespace() {
+                    if let Some(("a", val)) = field(word) {
+                        if let Ok(raw) = decode_ticket_b64(val) {
+                            ticket = Some(raw);
+                        }
+                        break;
+                    }
+                }
+            }
+            return Some((control, ticket));
+        }
+        return None;
+    }
+
+    Control::decode(datagram).map(|control| (control, None))
+}
+
 /// A `key=value` word, the form of every optional field at the end of a
 /// control datagram: the key is one to [`MAX_FIELD_KEY`] lowercase letters.
 fn field(word: &str) -> Option<(&str, &str)> {
@@ -3783,5 +3854,65 @@ mod tests {
         assert_ne!(block_id(ObjectKind::Init, 5), block_id(ObjectKind::Part, 5));
         assert_eq!(block_id(ObjectKind::Gap, 5), block_id(ObjectKind::Part, 5));
         assert_ne!(block_id(ObjectKind::Part, 5), cut_through_block_id(5));
+    }
+
+    #[test]
+    fn subscribe_with_raw_ntl1_ticket_is_backwards_compatible() {
+        use needletail_edge_auth::{
+            encode_ticket_b64, sign_ticket, EdgeTicketClaims, PERM_LISTEN, TICKET_VERSION,
+        };
+        let sub = Control::Subscribe {
+            stream_id: 2001,
+            from_part: Some(12),
+            repair: RepairPolicy::default(),
+            token: Some(0x1122_3344_5566_7788),
+            fast_lane: true,
+            compact: None,
+            others: Vec::new(),
+            resume: false,
+        };
+        // Legacy SUB without ticket
+        let legacy = sub.encode();
+        assert_eq!(decode_control_with_ticket(&legacy), Some((sub.clone(), None)));
+
+        let key = [0x42u8; 32];
+        let raw = sign_ticket(
+            &EdgeTicketClaims {
+                version: TICKET_VERSION,
+                perms: PERM_LISTEN,
+                kid: 1,
+                flags: 0,
+                tenant_id: 99,
+                stream_id: 2001,
+                session_id: 777,
+                exp_sec: 2_000_000_000,
+                grant_epoch: 1,
+            },
+            &key,
+        );
+
+        // NUL-delimited 56-byte raw NTL1 ticket
+        let with_nul = encode_subscribe_with_ticket(&sub, &raw);
+        assert_eq!(
+            decode_control_with_ticket(&with_nul),
+            Some((sub.clone(), Some(raw)))
+        );
+
+        // Direct trailing 56-byte raw NTL1 ticket (no NUL)
+        let mut direct = sub.encode();
+        direct.extend_from_slice(&raw);
+        assert_eq!(
+            decode_control_with_ticket(&direct),
+            Some((sub.clone(), Some(raw)))
+        );
+
+        // Base64url a=<ticket> field
+        let mut with_field = String::from_utf8(sub.encode()).unwrap();
+        with_field.push_str(" a=");
+        with_field.push_str(&encode_ticket_b64(&raw));
+        assert_eq!(
+            decode_control_with_ticket(with_field.as_bytes()),
+            Some((sub, Some(raw)))
+        );
     }
 }
