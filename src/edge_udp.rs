@@ -26,9 +26,13 @@ use crate::hop_journal::HopJournal;
 use crate::{AppRouter, ParentsLost};
 use av_mesh::client_compact as compact;
 use av_mesh::client_udp::{
-    block_id, cut_through_block_id, cut_through_symbol_size, encode_block, encode_object, geometry,
-    source_datagram, CompactPlan, Control, ObjectKind, PartObject, RepairPolicy, KEEPALIVE,
-    MIN_ASSIGN_REQUEST_BYTES, MIN_FIRST_REQUEST_BYTES, SUBSCRIPTION_TTL,
+    block_id, cut_through_block_id, cut_through_symbol_size, decode_control_with_ticket,
+    encode_block, encode_object, geometry, source_datagram, CompactPlan, Control, ObjectKind,
+    PartObject, RepairPolicy, KEEPALIVE, MIN_ASSIGN_REQUEST_BYTES, MIN_FIRST_REQUEST_BYTES,
+    SUBSCRIPTION_TTL,
+};
+use needletail_edge_auth::{
+    AuthError, AuthorizedSession, EdgeAuthGate, PERM_LISTEN, TICKET_BYTES,
 };
 use bytes::Bytes;
 use playlists::mesh::{chunk_frame_slot, CacheMeshReceiveObserver};
@@ -103,7 +107,7 @@ const NACK_BUDGET: u32 = 200;
 const NACK_BUDGET_BYTES: u64 = 128 * 1_024;
 const NACK_INTERVAL: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct EdgeUdpConfig {
     pub symbol_size: u16,
     pub max_subscribers: usize,
@@ -205,6 +209,19 @@ pub(crate) struct EdgeUdpConfig {
     /// (`--client-udp-assign-confirms-per-source`, B 2.3): a load host
     /// confirms for every listener it runs from one address.
     pub assign_confirms_per_source: u32,
+    /// Optional edge auth gate enforcing 56-byte `NTL1` `PERM_LISTEN` tickets
+    /// on `SUB`, per-tenant egress metering, and 1-second revocation sweeps.
+    pub edge_auth: Option<EdgeAuthGate>,
+}
+
+impl std::fmt::Debug for EdgeUdpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EdgeUdpConfig")
+            .field("symbol_size", &self.symbol_size)
+            .field("max_subscribers", &self.max_subscribers)
+            .field("edge_auth_enabled", &self.edge_auth.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EdgeUdpConfig {
@@ -236,6 +253,7 @@ impl EdgeUdpConfig {
             prompt_sender: true,
             assign: true,
             assign_confirms_per_source: DEFAULT_ASSIGN_CONFIRMS_PER_SOURCE,
+            edge_auth: None,
         }
     }
 }
@@ -1607,6 +1625,32 @@ pub(crate) struct Subscriber {
     /// waits past. It is anchored to nothing: the stream's next part
     /// starts it, whatever its number (`anchor_waiting`).
     waiting_past: Option<u64>,
+    /// Verified edge-auth session when `EdgeUdpConfig::edge_auth` is active.
+    auth_session: Option<AuthorizedSession>,
+}
+
+fn now_unix_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn auth_refusal_reason(err: AuthError) -> &'static str {
+    match err {
+        AuthError::TenantSuspended
+        | AuthError::TenantEpochRevoked
+        | AuthError::StreamEpochRevoked
+        | AuthError::SessionRevoked => "revoked",
+        AuthError::Expired => "expired",
+        AuthError::StreamMismatch => "stream-mismatch",
+        _ => "unauthorized",
+    }
+}
+
+fn end_subscriber_meter(edge_auth: Option<&EdgeAuthGate>, stream_id: u64, subscriber: &Subscriber) {
+    if let (Some(gate), Some(session)) = (edge_auth, subscriber.auth_session) {
+        gate.meter().session_ended(session.tenant_id, stream_id);
+    }
 }
 
 /// `Subscriber::others` of a listener with no other leg.
@@ -1853,7 +1897,7 @@ pub(crate) async fn run_edge_udp(
             sockets.clone().with_fast_lane(None),
             router.clone(),
             Arc::clone(&table),
-            config,
+            config.clone(),
             Arc::clone(&stats),
             shutdown_rx.clone(),
         ));
@@ -1862,7 +1906,7 @@ pub(crate) async fn run_edge_udp(
         cut.arm(
             sockets.clone(),
             Arc::clone(&table),
-            config,
+            config.clone(),
             Arc::clone(&stats),
         );
     }
@@ -1900,8 +1944,11 @@ pub(crate) async fn run_edge_udp(
     info!(
         bind = %edge.sockets.audio.local_addr()?,
         class_sockets = edge.sockets.video.is_some(),
+        edge_auth = edge.config.edge_auth.is_some(),
         "edge client UDP (RaptorQ FEC) listening"
     );
+    let mut auth_sweep = tokio::time::interval(Duration::from_secs(1));
+    auth_sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let [twin_audio_buf, twin_video_buf] = &mut twin_bufs;
         // Which socket: 0 audio, 1 video, 2 and 3 their send-only twins.
@@ -1909,15 +1956,20 @@ pub(crate) async fn run_edge_udp(
             _ = shutdown_rx.changed() => {
                 // B rule 6: whoever is left is told to go, once, so that a
                 // client still here moves now rather than at its silence.
-                let left: Vec<(u64, SocketAddr)> = edge
-                    .table
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .flat_map(|(stream_id, entry)| {
-                        entry.subscribers.keys().map(move |peer| (*stream_id, *peer))
-                    })
-                    .collect();
+                let left: Vec<(u64, SocketAddr)> = {
+                    let guard = edge.table.lock().unwrap();
+                    for (&stream_id, entry) in guard.iter() {
+                        for subscriber in entry.subscribers.values() {
+                            end_subscriber_meter(edge.config.edge_auth.as_ref(), stream_id, subscriber);
+                        }
+                    }
+                    guard
+                        .iter()
+                        .flat_map(|(stream_id, entry)| {
+                            entry.subscribers.keys().map(move |peer| (*stream_id, *peer))
+                        })
+                        .collect()
+                };
                 edge.stats.moves.fetch_add(left.len() as u64, Ordering::Relaxed);
                 for (stream_id, peer) in left {
                     send_control(
@@ -1935,6 +1987,10 @@ pub(crate) async fn run_edge_udp(
                 // its clients on it until their subscriptions expired).
                 edge.table.lock().unwrap().clear();
                 return Ok(());
+            }
+            _ = auth_sweep.tick(), if edge.config.edge_auth.is_some() => {
+                edge.sweep_revoked_subscribers().await;
+                continue;
             }
             received = edge.sockets.audio.recv_from(&mut audio_buf) => match received {
                 Ok((len, peer)) => (len, peer, 0),
@@ -1982,7 +2038,7 @@ pub(crate) async fn run_edge_udp(
             _ => (&edge.sockets.audio, &audio_buf[..len]),
         };
         let socket = Arc::clone(socket);
-        let Some(control) = Control::decode(request) else {
+        let Some((control, auth_ticket)) = decode_control_with_ticket(request) else {
             continue;
         };
         match control {
@@ -2008,6 +2064,7 @@ pub(crate) async fn run_edge_udp(
                     compact,
                     other_leg_tags(&others),
                     resume,
+                    auth_ticket,
                 )
                 .await;
             }
@@ -2076,6 +2133,97 @@ struct EdgeControl {
 }
 
 impl EdgeControl {
+    /// Periodic 1-second sweep dropping any UDP subscriber whose `EdgeAuthGate`
+    /// session has expired or been revoked via the control-plane snapshot.
+    async fn sweep_revoked_subscribers(&self) {
+        let Some(gate) = self.config.edge_auth.as_ref() else {
+            return;
+        };
+        let now_sec = now_unix_sec();
+        let mut kicked: Vec<(u64, SocketAddr)> = Vec::new();
+        let mut fast_removed = false;
+        {
+            let mut guard = self.table.lock().unwrap();
+            let mut emptied_streams = Vec::new();
+            for (&stream_id, entry) in guard.iter_mut() {
+                let mut stream_kicked = Vec::new();
+                for (&peer, subscriber) in &entry.subscribers {
+                    let alive = subscriber
+                        .auth_session
+                        .is_some_and(|session| gate.is_session_alive(&session, now_sec).is_ok());
+                    if !alive {
+                        stream_kicked.push(peer);
+                    }
+                }
+                for peer in stream_kicked {
+                    if let Some(removed) = entry.subscribers.remove(&peer) {
+                        end_subscriber_meter(Some(gate), stream_id, &removed);
+                        fast_removed |= removed.fast.is_some();
+                        kicked.push((stream_id, peer));
+                    }
+                }
+                if entry.subscribers.is_empty() {
+                    emptied_streams.push(stream_id);
+                }
+            }
+            for stream_id in emptied_streams {
+                guard.remove(&stream_id);
+                self.sockets.compact().forget(stream_id);
+            }
+            if fast_removed && !self.config.batched_admission {
+                fast_lane_changed(&self.sockets, &guard);
+            }
+        }
+        if fast_removed && self.config.batched_admission {
+            self.rebuilds.after_change(&self.sockets, &self.table).await;
+        }
+        if !kicked.is_empty() {
+            self.stats
+                .refusals
+                .fetch_add(kicked.len() as u64, Ordering::Relaxed);
+            for (stream_id, peer) in kicked {
+                send_control(
+                    self.sockets.for_stream(stream_id),
+                    peer,
+                    &Control::Refused {
+                        stream_id,
+                        reason: "revoked".into(),
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    /// Remove a single peer whose ticket failed or was revoked on `SUB`.
+    async fn drop_revoked_peer(&self, stream_id: u64, peer: SocketAddr) {
+        let removed = {
+            let mut guard = self.table.lock().unwrap();
+            let removed = guard
+                .get_mut(&stream_id)
+                .and_then(|entry| entry.subscribers.remove(&peer));
+            if let Some(subscriber) = &removed {
+                end_subscriber_meter(self.config.edge_auth.as_ref(), stream_id, subscriber);
+            }
+            if guard
+                .get(&stream_id)
+                .is_some_and(|entry| entry.subscribers.is_empty())
+            {
+                guard.remove(&stream_id);
+                self.sockets.compact().forget(stream_id);
+            }
+            if removed.as_ref().is_some_and(|sub| sub.fast.is_some())
+                && !self.config.batched_admission
+            {
+                fast_lane_changed(&self.sockets, &guard);
+            }
+            removed
+        };
+        if removed.is_some_and(|sub| sub.fast.is_some()) && self.config.batched_admission {
+            self.rebuilds.after_change(&self.sockets, &self.table).await;
+        }
+    }
+
     /// `SUB`: a token for a client without a valid one, a refresh of a
     /// subscription the edge holds, or an admission.
     #[allow(clippy::too_many_arguments)]
@@ -2092,12 +2240,83 @@ impl EdgeControl {
         compact: Option<CompactPlan>,
         others: [u64; 2],
         resume: bool,
+        auth_ticket: Option<[u8; TICKET_BYTES]>,
     ) {
-        let config = self.config;
+        let config = &self.config;
         let compact = compact
             .filter(|_| config.compact)
             .map(|plan| plan.with_short_header(plan.short_header && config.compact_short_header));
         let valid = token.is_some_and(|token| self.tokens.valid(peer, token));
+        let auth_session = if let Some(gate) = config.edge_auth.as_ref() {
+            let now_sec = now_unix_sec();
+            if let Some(raw) = auth_ticket {
+                match gate.authorize_raw(&raw, PERM_LISTEN, stream_id, now_sec) {
+                    Ok(session) => Some(session),
+                    Err(err) => {
+                        self.drop_revoked_peer(stream_id, peer).await;
+                        self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+                        if len >= MIN_FIRST_REQUEST_BYTES || token.is_some() {
+                            send_control(
+                                &socket,
+                                peer,
+                                &Control::Refused {
+                                    stream_id,
+                                    reason: auth_refusal_reason(err).into(),
+                                },
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                }
+            } else {
+                let existing = valid.then(|| {
+                    self.table
+                        .lock()
+                        .unwrap()
+                        .get(&stream_id)
+                        .and_then(|entry| entry.subscribers.get(&peer))
+                        .and_then(|sub| sub.auth_session)
+                })
+                .flatten();
+                match existing {
+                    Some(session) => match gate.is_session_alive(&session, now_sec) {
+                        Ok(()) => Some(session),
+                        Err(err) => {
+                            self.drop_revoked_peer(stream_id, peer).await;
+                            self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+                            send_control(
+                                &socket,
+                                peer,
+                                &Control::Refused {
+                                    stream_id,
+                                    reason: auth_refusal_reason(err).into(),
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                    },
+                    None => {
+                        self.stats.refusals.fetch_add(1, Ordering::Relaxed);
+                        if len >= MIN_FIRST_REQUEST_BYTES || token.is_some() {
+                            send_control(
+                                &socket,
+                                peer,
+                                &Control::Refused {
+                                    stream_id,
+                                    reason: "unauthorized".into(),
+                                },
+                            )
+                            .await;
+                        }
+                        return;
+                    }
+                }
+            }
+        } else {
+            None
+        };
         if !valid {
             if token.is_some() {
                 self.stats.bad_tokens.fetch_add(1, Ordering::Relaxed);
@@ -2172,6 +2391,17 @@ impl EdgeControl {
                 .get_mut(&stream_id)
                 .and_then(|entry| entry.subscribers.get_mut(&peer))
                 .map(|subscriber| {
+                    if let Some(new_session) = auth_session {
+                        if let (Some(gate), Some(old_session)) =
+                            (config.edge_auth.as_ref(), subscriber.auth_session)
+                        {
+                            if old_session.tenant_id != new_session.tenant_id {
+                                gate.meter().session_ended(old_session.tenant_id, stream_id);
+                                gate.meter().session_started(new_session.tenant_id, stream_id);
+                            }
+                        }
+                        subscriber.auth_session = Some(new_session);
+                    }
                     refresh_subscriber(
                         subscriber,
                         request,
@@ -2252,7 +2482,7 @@ impl EdgeControl {
             self.router.clone(),
             Arc::clone(&self.table),
             Arc::clone(&self.moved),
-            config,
+            config.clone(),
             Arc::clone(&self.stats),
             Arc::clone(&self.rebuilds),
             peer,
@@ -2262,6 +2492,7 @@ impl EdgeControl {
             fast_lane,
             compact,
             others,
+            auth_session,
         );
         let admitting = Arc::clone(&self.admitting);
         tokio::spawn(async move {
@@ -2281,6 +2512,7 @@ impl EdgeControl {
             .get_mut(&stream_id)
             .and_then(|entry| entry.subscribers.remove(&peer));
         if let Some(subscriber) = &removed {
+            end_subscriber_meter(self.config.edge_auth.as_ref(), stream_id, subscriber);
             book_unsubscribe(&self.stats, subscriber);
         }
         if removed.is_some_and(|subscriber| subscriber.fast.is_some()) {
@@ -2321,14 +2553,14 @@ impl EdgeControl {
             self.config.nack_send_unlocked,
             &mut self.nack_budget,
         ) {
-            let config = self.config;
+            let config = self.config.clone();
             let sockets = self.sockets.clone();
             let router = self.router.clone();
             let table = Arc::clone(&self.table);
             let stats = Arc::clone(&self.stats);
             tokio::spawn(async move {
                 answer_nack_from_cache(
-                    &sockets, &router, &table, config, &stats, peer, stream_id, misses, repair,
+                    &sockets, &router, &table, &config, &stats, peer, stream_id, misses, repair,
                 )
                 .await;
             });
@@ -2854,7 +3086,7 @@ pub(crate) async fn answer_nack_from_cache(
     sockets: &EdgeSockets,
     router: &AppRouter,
     table: &Table,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     peer: SocketAddr,
     stream_id: u64,
@@ -2918,6 +3150,19 @@ pub(crate) async fn answer_nack_from_cache(
             continue;
         };
         send_datagrams(out, config, stats, &datagrams, &[peer]).await;
+        if let Some(gate) = config.edge_auth.as_ref() {
+            let tenant_id = table
+                .lock()
+                .unwrap()
+                .get(&stream_id)
+                .and_then(|entry| entry.subscribers.get(&peer))
+                .and_then(|sub| sub.auth_session)
+                .map(|s| s.tenant_id);
+            if let Some(tenant_id) = tenant_id {
+                let bytes: u64 = datagrams.iter().map(|d| d.len() as u64).sum();
+                gate.meter().record_egress_bytes(tenant_id, stream_id, bytes);
+            }
+        }
         stats.nack_resent.fetch_add(1, Ordering::Relaxed);
     }
     stats.nack_refused.fetch_add(refused, Ordering::Relaxed);
@@ -3012,7 +3257,7 @@ async fn head_and_epoch(router: &AppRouter, stream_id: u64) -> Option<(u64, u64)
 /// `LiveState::playout_floor`).
 async fn playout_floor(
     router: &AppRouter,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stream_id: u64,
     head: u64,
     oldest: u64,
@@ -3121,6 +3366,7 @@ async fn admit(
     fast_lane: bool,
     compact: Option<CompactPlan>,
     others: [u64; 2],
+    auth_session: Option<AuthorizedSession>,
 ) {
     let admitted_in = Instant::now();
     // rm/cpuadmit: at full a new leg is refused before any other work (the
@@ -3336,7 +3582,7 @@ async fn admit(
     }
     let floor = playout_floor(
         &router,
-        config,
+        &config,
         stream_id,
         head,
         from_part.unwrap_or(head).min(head),
@@ -3369,7 +3615,7 @@ async fn admit(
     let start_sender = {
         let mut table = table.lock().unwrap();
         let entry = table.entry(stream_id).or_default();
-        entry.subscribers.insert(
+        let prev = entry.subscribers.insert(
             peer,
             Subscriber {
                 repair,
@@ -3390,8 +3636,15 @@ async fn admit(
                 others,
                 epoch,
                 waiting_past,
+                auth_session,
             },
         );
+        if let Some(old) = prev {
+            end_subscriber_meter(config.edge_auth.as_ref(), stream_id, &old);
+        }
+        if let (Some(gate), Some(session)) = (config.edge_auth.as_ref(), auth_session) {
+            gate.meter().session_started(session.tenant_id, stream_id);
+        }
         let start = !std::mem::replace(&mut entry.running, true);
         // In the threads' snapshot before the client hears OK (batched: by
         // the next rebuild, waited for below).
@@ -3434,7 +3687,7 @@ async fn admit(
                 sockets.compact(),
                 &router,
                 &table,
-                config,
+                &config,
                 &stats,
                 stream_id,
                 first_part,
@@ -3478,10 +3731,11 @@ async fn admit(
 /// repair that the others receive.
 async fn send_object(
     out: ClientOut<'_>,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     object: &PartObject,
     targets: &[(SocketAddr, RepairPolicy)],
+    tenants: &HashMap<SocketAddr, u64>,
 ) {
     let mut groups: HashMap<RepairPolicy, Vec<SocketAddr>> = HashMap::new();
     for (peer, repair) in targets {
@@ -3497,13 +3751,22 @@ async fn send_object(
             }
         };
         send_datagrams(out, config, stats, &datagrams, &peers).await;
+        if let Some(gate) = config.edge_auth.as_ref() {
+            let bytes_per_peer: u64 = datagrams.iter().map(|d| d.len() as u64).sum();
+            for peer in &peers {
+                if let Some(&tenant_id) = tenants.get(peer) {
+                    gate.meter()
+                        .record_egress_bytes(tenant_id, object.stream_id, bytes_per_peer);
+                }
+            }
+        }
     }
 }
 
 /// Send the datagrams of one encoded object to each of `peers`.
 async fn send_datagrams(
     out: ClientOut<'_>,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     datagrams: &[Vec<u8>],
     peers: &[SocketAddr],
@@ -3583,11 +3846,12 @@ async fn send_init_if_new(
     out: ClientOut<'_>,
     router: &AppRouter,
     table: &Table,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     stream_id: u64,
     part: u64,
     targets: &[(SocketAddr, RepairPolicy)],
+    tenants: &HashMap<SocketAddr, u64>,
 ) {
     let Some(init) = router.cache.get_init_for_stream_id(stream_id).await else {
         return;
@@ -3625,7 +3889,7 @@ async fn send_init_if_new(
         generation: 0,
         payload: init,
     };
-    send_object(out, config, stats, &object, &needing).await;
+    send_object(out, config, stats, &object, &needing, tenants).await;
 }
 
 /// Subscribers to send an object to, with their repair.
@@ -3641,6 +3905,8 @@ struct Due {
     /// Those that the fast lane carried the part to: they need only its
     /// init segment.
     on_fast_lane: Targets,
+    /// Verified tenant IDs for egress metering (empty when edge auth is off).
+    tenants: HashMap<SocketAddr, u64>,
 }
 
 /// The subscribers due for `part`, after the part has been taken for them.
@@ -3659,6 +3925,9 @@ fn take_due(table: &Table, stream_id: u64, part: u64, gap: bool) -> Due {
         .filter(|(_, subscriber)| subscriber.next_part == part)
     {
         subscriber.next_part = part + 1;
+        if let Some(session) = subscriber.auth_session {
+            due.tenants.insert(*peer, session.tenant_id);
+        }
         let cut = subscriber.cut_slots.remove(&part);
         while subscriber
             .cut_slots
@@ -3695,10 +3964,12 @@ fn take_due(table: &Table, stream_id: u64, part: u64, gap: bool) -> Due {
 /// Send a compact datagram to each target, with the copies of its plan.
 async fn send_compact(
     out: ClientOut<'_>,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
+    stream_id: u64,
     canonical: &[u8],
     targets: &[(SocketAddr, RepairPolicy, CompactPlan)],
+    tenants: &HashMap<SocketAddr, u64>,
 ) {
     let mut marked: HashMap<(u8, bool), Vec<u8>> = HashMap::new();
     for (_, _, plan) in targets {
@@ -3720,13 +3991,21 @@ async fn send_compact(
         .compact_copies
         .fetch_add((list.len() - targets.len()) as u64, Ordering::Relaxed);
     send_list(out, config, stats, &list).await;
+    if let Some(gate) = config.edge_auth.as_ref() {
+        for &(datagram, peer) in &list {
+            if let Some(&tenant_id) = tenants.get(&peer) {
+                gate.meter()
+                    .record_egress_bytes(tenant_id, stream_id, datagram.len() as u64);
+            }
+        }
+    }
 }
 
 /// Send each datagram to its client: batched when the socket has a send
 /// queue (never waits), else one send each, waiting for the socket.
 async fn send_list(
     out: ClientOut<'_>,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     list: &[(&[u8], SocketAddr)],
 ) {
@@ -3889,7 +4168,7 @@ async fn deliver(
     store: &CompactStore,
     router: &AppRouter,
     table: &Table,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     stream_id: u64,
     part: u64,
@@ -3899,6 +4178,7 @@ async fn deliver(
         blocks: mut targets,
         compact: compact_targets,
         on_fast_lane,
+        tenants,
     } = take_due(table, stream_id, part, bytes.is_none());
     if bytes.is_some() && !on_fast_lane.is_empty() {
         // The fast lane carries parts, never the init segment: it goes on
@@ -3912,6 +4192,7 @@ async fn deliver(
             stream_id,
             part,
             &on_fast_lane,
+            &tenants,
         )
         .await;
     }
@@ -3941,7 +4222,7 @@ async fn deliver(
                 )
                 .collect();
             send_init_if_new(
-                out, router, table, config, stats, stream_id, part, &everyone,
+                out, router, table, config, stats, stream_id, part, &everyone, &tenants,
             )
             .await;
             stats.parts.fetch_add(1, Ordering::Relaxed);
@@ -3960,7 +4241,16 @@ async fn deliver(
     if !compact_targets.is_empty() {
         match store.of_object(&object, epoch) {
             Some(canonical) => {
-                send_compact(out, config, stats, &canonical, &compact_targets).await;
+                send_compact(
+                    out,
+                    config,
+                    stats,
+                    stream_id,
+                    &canonical,
+                    &compact_targets,
+                    &tenants,
+                )
+                .await;
                 if is_part {
                     out.journal_sent(stream_id, part, compact_targets.first().map(|t| t.0));
                 }
@@ -3974,7 +4264,7 @@ async fn deliver(
         }
     }
     if !targets.is_empty() {
-        send_object(out, config, stats, &object, &targets).await;
+        send_object(out, config, stats, &object, &targets, &tenants).await;
         if is_part {
             out.journal_sent(stream_id, part, targets.first().map(|t| t.0));
         }
@@ -4044,7 +4334,7 @@ async fn run_stream_sender(
         };
         let playout = match (head, oldest_wanted) {
             (Some(head), Some(oldest)) => {
-                playout_floor(&router, config, stream_id, head, oldest.min(head)).await
+                playout_floor(&router, &config, stream_id, head, oldest.min(head)).await
             }
             _ => None,
         };
@@ -4056,15 +4346,28 @@ async fn run_stream_sender(
         // Subscribers started again at a new session's numbers, told so
         // below (`OK ... s=1`); empty (no allocation) but at a restart.
         let mut renumbered: Vec<(SocketAddr, u64, bool)> = Vec::new();
-        let (oldest_next, newest_next, peers) = {
+        let mut auth_revoked: Vec<SocketAddr> = Vec::new();
+        let now_sec = config.edge_auth.is_some().then(now_unix_sec).unwrap_or(0);
+        let active_state = {
             let mut guard = table.lock().unwrap();
             let Some(entry) = guard.get_mut(&stream_id) else {
                 return;
             };
             let mut fast_expired = false;
             let mut leaving_expired = 0_u64;
-            entry.subscribers.retain(|_, subscriber| {
-                let live = served_at(subscriber, now, config.move_grace);
+            entry.subscribers.retain(|peer, subscriber| {
+                let auth_ok = config.edge_auth.as_ref().is_none_or(|gate| {
+                    subscriber
+                        .auth_session
+                        .is_some_and(|session| gate.is_session_alive(&session, now_sec).is_ok())
+                });
+                let live = auth_ok && served_at(subscriber, now, config.move_grace);
+                if !live {
+                    end_subscriber_meter(config.edge_auth.as_ref(), stream_id, subscriber);
+                    if !auth_ok {
+                        auth_revoked.push(*peer);
+                    }
+                }
                 fast_expired |= !live && subscriber.fast.is_some();
                 leaving_expired += u64::from(!live && subscriber.leaving.is_some());
                 live
@@ -4082,70 +4385,85 @@ async fn run_stream_sender(
                 fast_lane_changed(&sockets, &guard);
             }
             if empty {
-                sockets.compact().forget(stream_id);
-                debug!(stream_id, "edge client UDP sender stops: no subscriber");
-                return;
-            }
-            // A new session of the stream (its contributor restarted and
-            // numbers its parts again): every subscriber of an older one,
-            // waiting or mid-stream, starts at the new session's first part
-            // on a fresh fast-lane place; and one admitted to a stream that
-            // was not live starts at the stream's next part (joins).
-            if let Some(head) = head {
-                let mut fast_renewed = false;
-                if let Some(entry) = guard.get_mut(&stream_id) {
-                    for (peer, subscriber) in entry.subscribers.iter_mut() {
-                        let stale = subscriber.waiting_past;
-                        if let SessionLook::New { restarted } =
-                            restart_in_session(subscriber, start, head, epoch)
-                        {
-                            fast_renewed |= subscriber.fast.is_some();
-                            if restarted {
-                                stats.session_restarts.fetch_add(1, Ordering::Relaxed);
-                                renumbered.push((*peer, start, subscriber.compact.is_some()));
+                None
+            } else {
+                // A new session of the stream (its contributor restarted and
+                // numbers its parts again): every subscriber of an older one,
+                // waiting or mid-stream, starts at the new session's first part
+                // on a fresh fast-lane place; and one admitted to a stream that
+                // was not live starts at the stream's next part (joins).
+                if let Some(head) = head {
+                    let mut fast_renewed = false;
+                    if let Some(entry) = guard.get_mut(&stream_id) {
+                        for (peer, subscriber) in entry.subscribers.iter_mut() {
+                            let stale = subscriber.waiting_past;
+                            if let SessionLook::New { restarted } =
+                                restart_in_session(subscriber, start, head, epoch)
+                            {
+                                fast_renewed |= subscriber.fast.is_some();
+                                if restarted {
+                                    stats.session_restarts.fetch_add(1, Ordering::Relaxed);
+                                    renumbered.push((*peer, start, subscriber.compact.is_some()));
+                                }
                             }
-                        }
-                        if anchor_waiting(subscriber, head, start) {
-                            fast_renewed |= subscriber.fast.is_some();
-                            stats.waiting_anchored.fetch_add(1, Ordering::Relaxed);
-                            if stale.is_some_and(|stale| head < stale) {
-                                renumbered.push((*peer, start, subscriber.compact.is_some()));
+                            if anchor_waiting(subscriber, head, start) {
+                                fast_renewed |= subscriber.fast.is_some();
+                                stats.waiting_anchored.fetch_add(1, Ordering::Relaxed);
+                                if stale.is_some_and(|stale| head < stale) {
+                                    renumbered.push((*peer, start, subscriber.compact.is_some()));
+                                }
                             }
                         }
                     }
-                }
-                if fast_renewed {
-                    fast_lane_changed(&sockets, &guard);
-                }
-            }
-            let Some(entry) = guard.get_mut(&stream_id) else {
-                return;
-            };
-            if let Some(head) = head {
-                for subscriber in entry.subscribers.values_mut() {
-                    let skipped = hold_to_playout(
-                        subscriber,
-                        head,
-                        window,
-                        playout,
-                        config.resume_from_request,
-                    );
-                    if skipped > 0 {
-                        stats
-                            .playout_skipped_parts
-                            .fetch_add(skipped, Ordering::Relaxed);
+                    if fast_renewed {
+                        fast_lane_changed(&sockets, &guard);
                     }
                 }
+                guard.get_mut(&stream_id).map(|entry| {
+                    if let Some(head) = head {
+                        for subscriber in entry.subscribers.values_mut() {
+                            let skipped = hold_to_playout(
+                                subscriber,
+                                head,
+                                window,
+                                playout,
+                                config.resume_from_request,
+                            );
+                            if skipped > 0 {
+                                stats
+                                    .playout_skipped_parts
+                                    .fetch_add(skipped, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    let nexts = entry
+                        .subscribers
+                        .values()
+                        .map(|subscriber| subscriber.next_part);
+                    (
+                        nexts.clone().min().unwrap_or(0),
+                        nexts.max().unwrap_or(0),
+                        entry.subscribers.keys().copied().collect::<Vec<_>>(),
+                    )
+                })
             }
-            let nexts = entry
-                .subscribers
-                .values()
-                .map(|subscriber| subscriber.next_part);
-            (
-                nexts.clone().min().unwrap_or(0),
-                nexts.max().unwrap_or(0),
-                entry.subscribers.keys().copied().collect::<Vec<_>>(),
+        };
+        for peer in auth_revoked.drain(..) {
+            stats.refusals.fetch_add(1, Ordering::Relaxed);
+            send_control(
+                &socket,
+                peer,
+                &Control::Refused {
+                    stream_id,
+                    reason: "revoked".into(),
+                },
             )
+            .await;
+        }
+        let Some((oldest_next, newest_next, peers)) = active_state else {
+            sockets.compact().forget(stream_id);
+            debug!(stream_id, "edge client UDP sender stops: no subscriber");
+            return;
         };
         // Before the new session's first part: the client forgets the old
         // session's parts and blocks, whose numbers the new one may reuse
@@ -4179,7 +4497,7 @@ async fn run_stream_sender(
         }
         if now >= house.at {
             match housekeeping_moves(
-                &mut house, &sockets, &router, &table, &moved, config, &stats, &socket, stream_id,
+                &mut house, &sockets, &router, &table, &moved, &config, &stats, &socket, stream_id,
                 now,
             )
             .await
@@ -4233,7 +4551,7 @@ async fn run_stream_sender(
                 sockets.compact(),
                 &router,
                 &table,
-                config,
+                &config,
                 &stats,
                 stream_id,
                 part,
@@ -4307,7 +4625,7 @@ async fn run_stream_sender(
                     sockets.compact(),
                     &router,
                     &table,
-                    config,
+                    &config,
                     &stats,
                     stream_id,
                     part,
@@ -4418,7 +4736,7 @@ async fn housekeeping_moves(
     router: &AppRouter,
     table: &Table,
     moved: &MovedAway,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     socket: &UdpSocket,
     stream_id: u64,
@@ -4497,8 +4815,8 @@ async fn housekeeping_moves(
                     } else {
                         count_held_down(entry)
                     };
-                    let fast_removed =
-                        config.move_grace.is_zero() && remove_subscribers(entry, &marked);
+                    let fast_removed = config.move_grace.is_zero()
+                        && remove_subscribers(entry, &marked, config.edge_auth.as_ref(), stream_id);
                     (marked, unmarked, newly_held, fast_removed)
                 }
                 None => (Vec::new(), false, 0, false),
@@ -4593,8 +4911,13 @@ async fn housekeeping_moves(
                             "rebalance",
                             &receivers,
                         );
-                        let fast_removed =
-                            config.move_grace.is_zero() && remove_subscribers(entry, &marked);
+                        let fast_removed = config.move_grace.is_zero()
+                            && remove_subscribers(
+                                entry,
+                                &marked,
+                                config.edge_auth.as_ref(),
+                                stream_id,
+                            );
                         (marked, fast_removed)
                     }
                     None => (Vec::new(), false),
@@ -4884,6 +5207,7 @@ pub(crate) fn insert_test_subscribers(
                 others: NO_OTHER_LEGS,
                 epoch: 0,
                 waiting_past: None,
+                auth_session: None,
             },
         );
     }
@@ -5424,7 +5748,7 @@ async fn cpu_shed(
     router: &AppRouter,
     table: &Table,
     sockets: &EdgeSockets,
-    config: EdgeUdpConfig,
+    config: &EdgeUdpConfig,
     stats: &EdgeUdpStats,
     socket: &UdpSocket,
     stream_id: u64,
@@ -5448,7 +5772,8 @@ async fn cpu_shed(
         let (marked, fast_removed) = match guard.get_mut(&stream_id) {
             Some(entry) => {
                 let marked = mark_shed(entry, now, quota);
-                let fast_removed = config.move_grace.is_zero() && remove_subscribers(entry, &marked);
+                let fast_removed = config.move_grace.is_zero()
+                    && remove_subscribers(entry, &marked, config.edge_auth.as_ref(), stream_id);
                 (marked, fast_removed)
             }
             None => (Vec::new(), false),
@@ -5511,13 +5836,18 @@ fn mark_shed(entry: &mut StreamEntry, now: Instant, limit: usize) -> Vec<SocketA
 
 /// Remove `peers` from the stream (a move with no grace, as before B);
 /// `true` if one of them was on the fast lane.
-fn remove_subscribers(entry: &mut StreamEntry, peers: &[SocketAddr]) -> bool {
+fn remove_subscribers(
+    entry: &mut StreamEntry,
+    peers: &[SocketAddr],
+    edge_auth: Option<&EdgeAuthGate>,
+    stream_id: u64,
+) -> bool {
     let mut fast = false;
     for peer in peers {
-        fast |= entry
-            .subscribers
-            .remove(peer)
-            .is_some_and(|subscriber| subscriber.fast.is_some());
+        if let Some(subscriber) = entry.subscribers.remove(peer) {
+            end_subscriber_meter(edge_auth, stream_id, &subscriber);
+            fast |= subscriber.fast.is_some();
+        }
     }
     fast
 }
@@ -6610,6 +6940,7 @@ mod tests {
             others: NO_OTHER_LEGS,
             epoch: 0,
             waiting_past: None,
+            auth_session: None,
         }
     }
 

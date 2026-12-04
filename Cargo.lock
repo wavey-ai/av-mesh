@@ -207,6 +207,7 @@ dependencies = [
  "media-capability",
  "media-object",
  "message-packetizer",
+ "needletail-edge-auth",
  "playlists 0.2.0",
  "raptorq",
  "raptorq-datagram-fec",
@@ -2530,6 +2531,24 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "needletail-edge-auth"
+version = "0.1.0"
+source = "git+https://github.com/wavey-ai/needletail.git?rev=debeb9c1ad8933c733840210172c0a7a936cb5db#debeb9c1ad8933c733840210172c0a7a936cb5db"
+dependencies = [
+ "arc-swap",
+ "base64 0.22.1",
+ "dashmap",
+ "hmac",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
