@@ -62,7 +62,8 @@ talkback-media = "0.1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8.17", features = ["xxh3"] }
-web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "29220c03f833da52d5d5beb80774f0146e7803fa", features = ["h3-tokio-quiche"] }
+web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5", features = ["h3-tokio-quiche"] }
+av-webrtc = { git = "https://github.com/wavey-ai/web-services.git", rev = "ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5" }
 
 [dev-dependencies]
 base64 = "0.22"
@@ -74,3 +75,4 @@ rcgen = "0.13"
 # lost or reordered datagram of a flow. The fix is on the branch
 # `bounded-sequence-tracker` of raptor-fec until a release has it.
 raptorq-datagram-fec = { git = "https://github.com/wavey-ai/raptor-fec.git", rev = "b6e23355679270a18de0b889cb4e68229da8c10c" }
+media-capability = { git = "https://github.com/wavey-ai/needletail.git", rev = "a847ee845a4d76e3a0ae638338469b366090b232" }

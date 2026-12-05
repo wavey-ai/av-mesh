@@ -3149,6 +3149,15 @@ struct Args {
     #[arg(long)]
     edge_webtransport: bool,
 
+    /// Optional single-port UDP mux address for ICE-Lite WebRTC WHEP (`/rtc/{stream}`).
+    /// Defaults to `0.0.0.0:19445` automatically on edge nodes when `--edge-webtransport` is enabled.
+    #[arg(long, env = "NEEDLETAIL_EDGE_WEBRTC_BIND")]
+    edge_webrtc_bind: Option<SocketAddr>,
+
+    /// Optional public IPv4 address advertised in ICE-Lite WebRTC SDP answers (auto-detected if omitted).
+    #[arg(long, env = "NEEDLETAIL_EDGE_WEBRTC_PUBLIC_IP")]
+    edge_webrtc_public_ip: Option<String>,
+
     #[arg(long)]
     raw_tcp_port: Option<u16>,
 
@@ -5156,8 +5165,76 @@ async fn main() -> Result<()> {
         spread: Duration::from_millis(args.client_udp_drain_spread_ms),
         to_mean: args.client_udp_rebalance_to_mean,
     };
+    let webrtc_whep = if let Some(webrtc_bind) = args.edge_webrtc_bind.or_else(|| {
+        (args.edge_webtransport && cache_mesh_role == CacheMeshRole::Edge)
+            .then(|| SocketAddr::from(([0, 0, 0, 0], 19445)))
+    }) {
+        let mut public_ips = Vec::new();
+        if let Some(ip) = args.edge_webrtc_public_ip.clone() {
+            public_ips.push(ip);
+        } else if let Some(detected) = detect_public_egress_ipv4() {
+            public_ips.push(detected.to_string());
+        }
+        match av_webrtc::WebRtcEdgeWhep::bind_with_auth(
+            av_webrtc::EdgeHubConfig {
+                udp_mux_addr: webrtc_bind,
+                public_ips: public_ips.clone(),
+                ice_lite: true,
+                ..Default::default()
+            },
+            EdgeWhepAuth {
+                edge_auth: edge_auth.clone(),
+            },
+        )
+        .await
+        {
+            Ok(whep) => {
+                let whep = Arc::new(whep);
+                let fanout_whep = Arc::clone(&whep);
+                let mut epoch_rx = audio_epoch_tx.subscribe();
+                let mut fanout_shutdown = ingest_shutdown_rx.clone();
+                tokio::spawn(async move {
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = fanout_shutdown.changed() => {
+                                break;
+                            }
+                            recv = epoch_rx.recv() => match recv {
+                                Ok(datagram) => {
+                                    if let Some(sid) = datagram.session_id {
+                                        let key = sid.to_string();
+                                        let _ = fanout_whep.broadcast(&key, datagram.bytes.clone());
+                                    }
+                                    if fanout_whep.hub().stream_peer_count("default") > 0 {
+                                        let _ = fanout_whep.broadcast("default", datagram.bytes);
+                                    }
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                                Err(broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    }
+                });
+                info!(
+                    udp_mux = %whep.hub().local_udp_addr(),
+                    ?public_ips,
+                    "edge WebRTC ICE-Lite WHEP hub listening on /rtc/{{stream}}"
+                );
+                Some(whep)
+            }
+            Err(err) => {
+                warn!(%err, bind = %webrtc_bind, "failed to bind edge WebRTC WHEP UDP mux; continuing without /rtc");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let router = router
         .with_edge_auth(edge_auth.clone())
+        .with_webrtc_whep(webrtc_whep.clone())
         .with_admin_routes_mode(if args.admin_bind.is_some() {
             AdminRoutesMode::PublicOnly
         } else {
@@ -5454,6 +5531,13 @@ async fn main() -> Result<()> {
         println!(
             "edge-webtransport: https://127.0.0.1:{} (HTTP/3 WebTransport)",
             args.http_port
+        );
+    }
+    if let Some(whep) = &webrtc_whep {
+        println!(
+            "edge-webrtc-whep: https://127.0.0.1:{}/rtc/{{stream}} (ICE-Lite UDP mux {})",
+            args.http_port,
+            whep.hub().local_udp_addr()
         );
     }
     if let Some(runtime) = &telemetry_runtime {
@@ -22319,10 +22403,55 @@ struct AppRouter {
     /// Optional fail-closed edge auth gate (56B fast-MAC tickets + 1s snapshot
     /// revocations + authoritative `TenantMeter`).
     edge_auth: Option<needletail_edge_auth::EdgeAuthGate>,
+    /// Optional ICE-Lite single-port UDP-muxed WebRTC WHEP bridge (`/rtc/{stream}`).
+    webrtc_whep: Option<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
     /// Controls whether admin/ops routes share the public listener (`Shared`),
     /// are hidden from the public listener (`PublicOnly`), or are served on a
     /// dedicated `--admin-bind` listener (`AdminOnly`).
     admin_routes_mode: AdminRoutesMode,
+}
+
+#[derive(Clone)]
+struct EdgeWhepAuth {
+    edge_auth: Option<needletail_edge_auth::EdgeAuthGate>,
+}
+
+impl av_webrtc::WhepAuth for EdgeWhepAuth {
+    fn authorize(&self, stream_id: &str, req: &Request<()>) -> bool {
+        let Some(gate) = self.edge_auth.as_ref() else {
+            return true;
+        };
+        let auth_hdr = req
+            .headers()
+            .get(http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok());
+        let Some(ticket) =
+            needletail_edge_auth::extract_ticket_from_http(auth_hdr, req.uri().query())
+        else {
+            return false;
+        };
+        let sid = stream_id.parse::<u64>().unwrap_or(0);
+        gate.authorize_b64(
+            ticket,
+            needletail_edge_auth::PERM_LISTEN,
+            sid,
+            now_unix_sec(),
+        )
+        .is_ok()
+    }
+}
+
+fn detect_public_egress_ipv4() -> Option<std::net::Ipv4Addr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:53").ok()?;
+    match sock.local_addr().ok()?.ip() {
+        std::net::IpAddr::V4(v4)
+            if !v4.is_loopback() && !v4.is_private() && !v4.is_link_local() =>
+        {
+            Some(v4)
+        }
+        _ => None,
+    }
 }
 
 /// How long one `GET /api/node` object serves.
@@ -22775,12 +22904,21 @@ impl AppRouter {
             node_status: NodeStatusSource::default(),
             heavy: Arc::default(),
             edge_auth: None,
+            webrtc_whep: None,
             admin_routes_mode: AdminRoutesMode::Shared,
         }
     }
 
     fn with_edge_auth(mut self, edge_auth: Option<needletail_edge_auth::EdgeAuthGate>) -> Self {
         self.edge_auth = edge_auth;
+        self
+    }
+
+    fn with_webrtc_whep(
+        mut self,
+        webrtc_whep: Option<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
+    ) -> Self {
+        self.webrtc_whep = webrtc_whep;
         self
     }
 
@@ -27222,6 +27360,13 @@ impl Router for AppRouter {
         let query = req.uri().query().map(str::to_owned);
 
         if method == Method::OPTIONS {
+            if path.starts_with("/rtc/") && self.admin_routes_mode != AdminRoutesMode::AdminOnly {
+                if let Some(whep) = &self.webrtc_whep {
+                    return Ok(whep
+                        .handle_whep_request(&req, Bytes::new(), |_, _| {})
+                        .await);
+                }
+            }
             let response = response(StatusCode::NO_CONTENT, None, None);
             return Ok(self.record_edge_response(
                 &method,
@@ -27230,6 +27375,17 @@ impl Router for AppRouter {
                 response,
                 started,
             ));
+        }
+
+        if path.starts_with("/rtc/")
+            && self.admin_routes_mode != AdminRoutesMode::AdminOnly
+        {
+            let Some(whep) = &self.webrtc_whep else {
+                return Ok(response(StatusCode::NOT_FOUND, None, None).with_no_store());
+            };
+            return Ok(whep
+                .handle_whep_request(&req, Bytes::new(), |_, _| {})
+                .await);
         }
 
         if self.admin_routes_mode == AdminRoutesMode::AdminOnly
@@ -27285,6 +27441,22 @@ impl Router for AppRouter {
         mut body: BodyStream,
     ) -> HandlerResult<HandlerResponse> {
         let path = req.uri().path().to_string();
+        if path.starts_with("/rtc/") && self.admin_routes_mode != AdminRoutesMode::AdminOnly {
+            let Some(whep) = &self.webrtc_whep else {
+                return Ok(response(StatusCode::NOT_FOUND, None, None).with_no_store());
+            };
+            let body_bytes = read_body_bytes(&mut body).await?;
+            let hub = whep.hub().clone();
+            return Ok(whep
+                .handle_whep_request(&req, body_bytes, move |peer_id, inbound| {
+                    if inbound.as_ref() == b"PING" {
+                        let _ = hub.send_to(peer_id, Bytes::from_static(b"PONG"));
+                    } else if let Some(sub) = parse_audio_epoch_subscription(&inbound) {
+                        debug!(?peer_id, ?sub.stream_id, "WebRTC WHEP audio epoch subscription received");
+                    }
+                })
+                .await);
+        }
         if path.starts_with("/api/control/") {
             if let Err(denied) = self.authorize_admin_http(&req) {
                 return Ok(denied);
@@ -27331,7 +27503,7 @@ impl Router for AppRouter {
     }
 
     fn has_body_handler(&self, path: &str) -> bool {
-        path.starts_with("/api/control/")
+        path.starts_with("/api/control/") || path.starts_with("/rtc/")
     }
 
     fn is_streaming(&self, path: &str) -> bool {
