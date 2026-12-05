@@ -5138,7 +5138,7 @@ async fn main() -> Result<()> {
     )
     .with_regional_view_ttl(REGIONAL_VIEW_TTL)
     .with_node_status(node_status_source)
-    .with_playlist_demand(playlist_demand)
+    .with_playlist_demand(playlist_demand.clone())
     .with_client_udp_port(args.client_udp_bind.map(|bind| bind.port()))
     .with_host_tag(args.host_tag.clone())
     .with_assignment(
@@ -5231,6 +5231,11 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+
+    if let Some(ref whep) = webrtc_whep {
+        let _ = router.cache.webrtc_whep.set(Arc::clone(whep));
+        let _ = router.cache.webrtc_demand.set(playlist_demand.clone());
+    }
 
     let router = router
         .with_edge_auth(edge_auth.clone())
@@ -10148,6 +10153,8 @@ struct LiveTsCache {
     parent_feeds: OnceLock<Arc<fast_plane::parent_feeds::ParentFeeds>>,
     /// When this node started, in Unix µs: its boot id.
     started_unix_us: u64,
+    webrtc_whep: OnceLock<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
+    webrtc_demand: OnceLock<PlaylistDemand>,
     /// The node's memory guard: a new video playlist is refused above its
     /// soft limit. Unset (tests), nothing is refused.
     memory_guard: OnceLock<Arc<av_mesh::mem_guard::Guard>>,
@@ -10302,6 +10309,8 @@ impl LiveTsCache {
             fast_plane: OnceLock::new(),
             parent_feeds: OnceLock::new(),
             started_unix_us,
+            webrtc_whep: OnceLock::new(),
+            webrtc_demand: OnceLock::new(),
             memory_guard: OnceLock::new(),
             node_runtime: tokio::runtime::Handle::try_current().ok(),
             pull_gate: Arc::default(),
@@ -11761,6 +11770,13 @@ impl LiveTsCache {
                         self.journal_watermark_advance(stream_id, before, after, seq, committed_us);
                     }
                 }
+                self.broadcast_webrtc_wsk2(
+                    stream_id,
+                    seq,
+                    object_published_unix_us(&object).unwrap_or(committed_us),
+                    now_ms,
+                    object.payload(),
+                );
             }
 
             let mut state = self.state.write().await;
@@ -11985,7 +12001,54 @@ impl LiveTsCache {
         // record. That rendering lacks the entry, so it must not be reused.
         self.invalidate_cached_playlist(stream_id);
         self.notify_part_update(stream_id, sequence);
+        if self
+            .webrtc_whep
+            .get()
+            .is_some_and(|w| w.hub().stream_peer_count(&stream_id.to_string()) > 0)
+        {
+            if let Some(slot) = av_mesh::canonical_slot::decode_canonical_live_slot(&bytes, Some(stream_id)) {
+                let pub_us = record
+                    .published_unix_us
+                    .or(committed_unix_us)
+                    .unwrap_or_else(now_unix_us);
+                self.broadcast_webrtc_wsk2(stream_id, sequence, pub_us, now_ms, &slot.media);
+            }
+        }
         Some(record)
+    }
+
+    fn broadcast_webrtc_wsk2(
+        &self,
+        stream_id: u64,
+        seq: u64,
+        pub_us: u64,
+        now_ms: u64,
+        raw: &[u8],
+    ) {
+        let Some(whep) = self.webrtc_whep.get() else {
+            return;
+        };
+        let stream_key = stream_id.to_string();
+        if whep.hub().stream_peer_count(&stream_key) == 0 {
+            return;
+        }
+        // Skip historical warm-cache backfill parts (> 500 ms old) so live WebRTC UDP
+        // peers strictly receive the real-time live edge without burst flooding.
+        let now_us = now_ms.saturating_mul(1_000);
+        if now_us.saturating_sub(pub_us) > 500_000 {
+            return;
+        }
+        if seq.is_multiple_of(500) {
+            if let Some(demand) = self.webrtc_demand.get() {
+                demand.touch(stream_id, now_ms);
+            }
+        }
+        let mut pkt = BytesMut::with_capacity(20 + raw.len());
+        pkt.extend_from_slice(b"WSK2");
+        pkt.put_u64(seq);
+        pkt.put_u64(pub_us);
+        pkt.extend_from_slice(raw);
+        let _ = whep.broadcast(&stream_key, pkt.freeze());
     }
 
     fn invalidate_cached_playlist(&self, stream_id: u64) {
@@ -27447,7 +27510,7 @@ impl Router for AppRouter {
             };
             let body_bytes = read_body_bytes(&mut body).await?;
             let hub = whep.hub().clone();
-            return Ok(whep
+            let resp = whep
                 .handle_whep_request(&req, body_bytes, move |peer_id, inbound| {
                     if inbound.as_ref() == b"PING" {
                         let _ = hub.send_to(peer_id, Bytes::from_static(b"PONG"));
@@ -27455,7 +27518,17 @@ impl Router for AppRouter {
                         debug!(?peer_id, ?sub.stream_id, "WebRTC WHEP audio epoch subscription received");
                     }
                 })
-                .await);
+                .await;
+            if resp.status.is_success() {
+                if let Some(stream_id) = path
+                    .strip_prefix("/rtc/")
+                    .and_then(|s| s.split('/').next())
+                    .and_then(|s| s.parse::<u64>().ok())
+                {
+                    self.ensure_playlist_copy_with(stream_id, false).await;
+                }
+            }
+            return Ok(resp);
         }
         if path.starts_with("/api/control/") {
             if let Err(denied) = self.authorize_admin_http(&req) {
