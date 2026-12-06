@@ -5253,6 +5253,8 @@ async fn main() -> Result<()> {
                 udp_mux_addr: webrtc_bind,
                 public_ips: public_ips.clone(),
                 ice_lite: true,
+                per_peer_queue: 2048,
+                send_buffer_limit_bytes: 4 * 1024 * 1024,
                 ..Default::default()
             },
             EdgeWhepAuth {
@@ -11902,11 +11904,20 @@ impl LiveTsCache {
                         self.journal_watermark_advance(stream_id, before, after, seq, committed_us);
                     }
                 }
-                self.broadcast_webrtc_wsk2(
+                let init_for_rtc = self
+                    .state
+                    .read()
+                    .await
+                    .stream_inits
+                    .get(&stream_id)
+                    .cloned();
+                self.broadcast_webrtc_media(
                     stream_id,
                     seq,
                     object_published_unix_us(&object).unwrap_or(committed_us),
                     now_ms,
+                    object.is_keyframe(),
+                    init_for_rtc,
                     object.payload(),
                 );
             }
@@ -12143,18 +12154,35 @@ impl LiveTsCache {
                     .published_unix_us
                     .or(committed_unix_us)
                     .unwrap_or_else(now_unix_us);
-                self.broadcast_webrtc_wsk2(stream_id, sequence, pub_us, now_ms, &slot.media);
+                let init_for_rtc = record.init.clone().or_else(|| {
+                    self.state
+                        .try_read()
+                        .ok()
+                        .and_then(|s| s.stream_inits.get(&stream_id).cloned())
+                });
+                self.broadcast_webrtc_media(
+                    stream_id,
+                    sequence,
+                    pub_us,
+                    now_ms,
+                    record.keyframe,
+                    init_for_rtc,
+                    &slot.media,
+                );
             }
         }
         Some(record)
     }
 
-    fn broadcast_webrtc_wsk2(
+    #[allow(clippy::too_many_arguments)]
+    fn broadcast_webrtc_media(
         &self,
         stream_id: u64,
         seq: u64,
         pub_us: u64,
         now_ms: u64,
+        is_keyframe: bool,
+        init_segment: Option<Bytes>,
         raw: &[u8],
     ) {
         let Some(whep) = self.webrtc_whep.get() else {
@@ -12175,6 +12203,56 @@ impl LiveTsCache {
                 demand.touch(stream_id, now_ms);
             }
         }
+
+        // Unwrap AVFMP4S1 slot envelope (or raw moof/styp fMP4) so 4K/video fMP4 parts
+        // are RaptorQ-encoded into MTU-sized WRQ1 datagrams (K source + ~12% proactive repair)
+        // over the unreliable WebRTC DataChannel.
+        let decoded_slot = LiveSlotPayload::decode(Bytes::copy_from_slice(raw));
+        let media_slice = decoded_slot.media();
+        let looks_like_fmp4 = decoded_slot.media_kind() == LiveMediaKind::Fmp4
+            || (media_slice.len() >= 8
+                && (&media_slice[4..8] == b"moof" || &media_slice[4..8] == b"styp"));
+        if looks_like_fmp4 {
+            let whep = Arc::clone(whep);
+            let media_bytes = media_slice;
+            let resolved_init = decoded_slot.init().or(init_segment);
+            let send_init = is_keyframe || seq.is_multiple_of(5);
+            tokio::task::spawn_blocking(move || {
+                const WRQ1_SYMBOL_SIZE: u16 = 1120;
+                if send_init {
+                    if let Some(init) = resolved_init {
+                        if !init.is_empty() {
+                            emit_wrq1_object(
+                                &whep,
+                                &stream_key,
+                                1,
+                                0,
+                                pub_us,
+                                false,
+                                WRQ1_SYMBOL_SIZE,
+                                2,
+                                &init,
+                            );
+                        }
+                    }
+                }
+                let k = media_bytes.len().div_ceil(usize::from(WRQ1_SYMBOL_SIZE));
+                let repair = ((k * 12).div_ceil(100)).clamp(2, 16) as u32;
+                emit_wrq1_object(
+                    &whep,
+                    &stream_key,
+                    2,
+                    seq,
+                    pub_us,
+                    is_keyframe,
+                    WRQ1_SYMBOL_SIZE,
+                    repair,
+                    &media_bytes,
+                );
+            });
+            return;
+        }
+
         let mut pkt = BytesMut::with_capacity(20 + raw.len());
         pkt.extend_from_slice(b"WSK2");
         pkt.put_u64(seq);
@@ -22606,6 +22684,67 @@ struct AppRouter {
     /// are hidden from the public listener (`PublicOnly`), or are served on a
     /// dedicated `--admin-bind` listener (`AdminOnly`).
     admin_routes_mode: AdminRoutesMode,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_wrq1_object(
+    whep: &av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>,
+    stream_key: &str,
+    kind: u8,
+    seq: u64,
+    pub_us: u64,
+    is_keyframe: bool,
+    symbol_size: u16,
+    repair_symbols: u32,
+    payload: &[u8],
+) {
+    let Ok(transfer_len) = u32::try_from(payload.len()) else {
+        return;
+    };
+    if transfer_len == 0 || symbol_size == 0 {
+        return;
+    }
+    let t = usize::from(symbol_size);
+    let k = payload.len().div_ceil(t);
+    let padded_len = k * t;
+    let oti = raptorq::ObjectTransmissionInformation::new(
+        u64::from(transfer_len),
+        symbol_size,
+        1,
+        1,
+        8,
+    );
+    let mut padded = Vec::with_capacity(padded_len);
+    padded.extend_from_slice(payload);
+    padded.resize(padded_len, 0);
+    let encoder = raptorq::SourceBlockEncoder::new(0, &oti, &padded);
+    let base_flags: u8 = if is_keyframe { 1 } else { 0 };
+
+    let send_pkt = |esi: u32, is_repair: bool, data: &[u8]| {
+        let mut pkt = BytesMut::with_capacity(32 + data.len());
+        pkt.extend_from_slice(b"WRQ1");
+        pkt.put_u8(kind);
+        pkt.put_u8(base_flags | if is_repair { 2 } else { 0 });
+        pkt.put_u16(symbol_size);
+        pkt.put_u64(seq);
+        pkt.put_u64(pub_us);
+        pkt.put_u32(transfer_len);
+        pkt.put_u32(esi);
+        pkt.extend_from_slice(data);
+        let _ = whep.broadcast(stream_key, pkt.freeze());
+    };
+
+    for sp in encoder.source_packets() {
+        let esi = sp.payload_id().encoding_symbol_id();
+        send_pkt(esi, false, sp.data());
+    }
+    if repair_symbols > 0 {
+        let k = payload.len().div_ceil(usize::from(symbol_size)) as u32;
+        for rp in encoder.repair_packets(k, repair_symbols) {
+            let esi = rp.payload_id().encoding_symbol_id();
+            send_pkt(esi, true, rp.data());
+        }
+    }
 }
 
 #[derive(Clone)]
