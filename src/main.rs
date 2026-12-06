@@ -849,6 +849,67 @@ fn auth_error_response(err: needletail_edge_auth::AuthError) -> HandlerResponse 
     resp
 }
 
+fn decode_b64url_32(input: &str) -> Result<[u8; 32]> {
+    let mut out = Vec::with_capacity(36);
+    let mut acc: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' => continue,
+            _ => return Err(anyhow::anyhow!("invalid base64url character")),
+        };
+        acc = (acc << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((acc >> bits) & 0xff) as u8);
+        }
+    }
+    out.try_into()
+        .map_err(|_| anyhow::anyhow!("--edge-auth-key must decode to 32 bytes"))
+}
+
+fn parse_edge_auth_raw_key(spec: &str) -> Result<(u16, [u8; 32])> {
+    let (kid_raw, key_b64) = spec
+        .split_once(':')
+        .ok_or_else(|| anyhow::anyhow!("--edge-auth-key must be formatted as <kid>:<base64url-32B>"))?;
+    let kid: u16 = kid_raw
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid kid in --edge-auth-key"))?;
+    let key = decode_b64url_32(key_b64.trim())?;
+    Ok((kid, key))
+}
+
+fn build_stats_push_auth_header(
+    bearer: Option<&str>,
+    static_key: Option<(u16, [u8; 32])>,
+) -> Option<String> {
+    if let Some(b) = bearer.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(format!("Bearer {b}"));
+    }
+    let (kid, key) = static_key?;
+    let now = now_unix_sec();
+    let claims = needletail_edge_auth::EdgeTicketClaims {
+        version: needletail_edge_auth::TICKET_VERSION,
+        perms: needletail_edge_auth::PERM_ADMIN,
+        kid,
+        flags: needletail_edge_auth::FLAG_WILDCARD_STREAM,
+        tenant_id: 0,
+        stream_id: 0,
+        session_id: now,
+        exp_sec: now.saturating_add(60).min(u64::from(u32::MAX)) as u32,
+        grant_epoch: 1,
+    };
+    let ticket = needletail_edge_auth::sign_ticket_b64(&claims, &key);
+    Some(format!("Bearer {ticket}"))
+}
+
 fn parse_edge_auth_key_spec(
     spec: &str,
     version: u64,
@@ -3920,6 +3981,16 @@ struct Args {
     /// those routes require a `PERM_ADMIN` ticket on the public listener.
     #[arg(long, env = "NEEDLETAIL_ADMIN_BIND")]
     admin_bind: Option<SocketAddr>,
+
+    /// Optional control-plane URL receiving continuous `wavey.node-stats.v1` JSON
+    /// pushes every `--stats-push-interval-ms` (authenticated with `--edge-auth-bearer`
+    /// or a short-lived `PERM_ADMIN` NTL1 ticket signed by `--edge-auth-key`).
+    #[arg(long, env = "NEEDLETAIL_STATS_PUSH_URL")]
+    stats_push_url: Option<String>,
+
+    /// Interval in ms between continuous node stats pushes (default 2000 ms).
+    #[arg(long, env = "NEEDLETAIL_STATS_PUSH_INTERVAL_MS", default_value_t = 2000)]
+    stats_push_interval_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5446,6 +5517,69 @@ async fn main() -> Result<()> {
         Duration::from_millis(args.replication_plan_interval_ms),
         ingest_shutdown_rx.clone(),
     ));
+    let _stats_push_task = args.stats_push_url.clone().map(|push_url| {
+        let push_router = router.clone();
+        let interval_ms = args.stats_push_interval_ms.clamp(500, 60_000);
+        let bearer = args.edge_auth_bearer.clone();
+        let static_key = args
+            .edge_auth_key
+            .as_deref()
+            .and_then(|s| parse_edge_auth_raw_key(s).ok());
+        let mut shutdown = ingest_shutdown_rx.clone();
+        info!(url = %push_url, interval_ms, "continuous node stats push enabled");
+        tokio::spawn(async move {
+            let client = match reqwest::Client::builder()
+                .timeout(Duration::from_millis(1800))
+                .build()
+            {
+                Ok(c) => c,
+                Err(err) => {
+                    warn!(%err, "failed to build HTTP client for stats push");
+                    return;
+                }
+            };
+            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut fail_streak: u64 = 0;
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => {
+                        break;
+                    }
+                    _ = ticker.tick() => {
+                        let Ok(body) = push_router.unified_node_stats_json().await else { continue };
+                        let mut req = client
+                            .post(&push_url)
+                            .header("content-type", "application/json")
+                            .body(body);
+                        if let Some(auth) = build_stats_push_auth_header(bearer.as_deref(), static_key) {
+                            req = req.header("authorization", auth);
+                        }
+                        match req.send().await {
+                            Ok(resp) if resp.status().is_success() => {
+                                if fail_streak > 0 {
+                                    info!(url = %push_url, "continuous node stats push recovered");
+                                    fail_streak = 0;
+                                }
+                            }
+                            Ok(resp) => {
+                                fail_streak += 1;
+                                if fail_streak == 1 || fail_streak % 30 == 0 {
+                                    warn!(url = %push_url, status = %resp.status(), fail_streak, "node stats push rejected");
+                                }
+                            }
+                            Err(err) => {
+                                fail_streak += 1;
+                                if fail_streak == 1 || fail_streak % 30 == 0 {
+                                    warn!(url = %push_url, %err, fail_streak, "node stats push failed");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    });
     let admin_server = if let Some(admin_bind) = args.admin_bind {
         let admin_router = router.clone().with_admin_routes_mode(AdminRoutesMode::AdminOnly);
         Some(

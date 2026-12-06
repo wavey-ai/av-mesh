@@ -43,6 +43,7 @@ playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "4ce6c033
 raptorq = "2.0.1"
 raptorq-datagram-fec = "0.1.6"
 raptorq-fec-transport = "0.1.4"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 relay-session = { version = "0.1.1", default-features = false }
 rmp-serde = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
