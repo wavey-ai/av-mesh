@@ -666,7 +666,7 @@ const AUDIO_EPOCH_SUBSCRIPTION: &[u8] = b"WAVEY-AUDIO-EPOCH/1";
 const AUDIO_EPOCH_SUBSCRIPTION_V2_PREFIX: &[u8] = b"WAVEY-AUDIO-EPOCH/2 ";
 const WEBTRANSPORT_PUBLISH_AUTH_PREFIX: &[u8] = b"WAVEY-PUBLISH-AUTH/1 ";
 const WEBTRANSPORT_ADMIN_AUTH_PREFIX: &[u8] = b"WAVEY-ADMIN-AUTH/1 ";
-const AUDIO_EPOCH_BROADCAST_CAPACITY: usize = 2048;
+const AUDIO_EPOCH_BROADCAST_CAPACITY: usize = 8192;
 const NATIVE_AUDIO_SUBSCRIBE: &[u8] = b"WAVEY-DAW-SUBSCRIBE/1";
 const NATIVE_AUDIO_SUBSCRIBE_ACK: &[u8] = b"WAVEY-DAW-SUBSCRIBED/1";
 const NATIVE_AUDIO_SUBSCRIBE_V2_PREFIX: &[u8] = b"WAVEY-DAW-SUBSCRIBE/2 ";
@@ -5277,6 +5277,11 @@ async fn main() -> Result<()> {
                             }
                             recv = epoch_rx.recv() => match recv {
                                 Ok(datagram) => {
+                                    // WRQ1 4K objects are fanned out directly to WHEP and WebTransport
+                                    // in `emit_wrq1_object`; skip here to avoid duplicating them.
+                                    if datagram.bytes.starts_with(b"WRQ1") {
+                                        continue;
+                                    }
                                     if let Some(sid) = datagram.session_id {
                                         let key = sid.to_string();
                                         let _ = fanout_whep.broadcast(&key, datagram.bytes.clone());
@@ -5307,6 +5312,7 @@ async fn main() -> Result<()> {
         None
     };
 
+    let _ = router.cache.wt_datagrams.set(audio_epoch_tx.clone());
     if let Some(ref whep) = webrtc_whep {
         let _ = router.cache.webrtc_whep.set(Arc::clone(whep));
         let _ = router.cache.webrtc_demand.set(playlist_demand.clone());
@@ -10289,6 +10295,8 @@ struct LiveTsCache {
     started_unix_us: u64,
     webrtc_whep: OnceLock<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
     webrtc_demand: OnceLock<PlaylistDemand>,
+    wt_datagrams: OnceLock<broadcast::Sender<AudioEpochDatagram>>,
+    wt_subscribers: Arc<AtomicU64>,
     /// The node's memory guard: a new video playlist is refused above its
     /// soft limit. Unset (tests), nothing is refused.
     memory_guard: OnceLock<Arc<av_mesh::mem_guard::Guard>>,
@@ -10445,6 +10453,8 @@ impl LiveTsCache {
             started_unix_us,
             webrtc_whep: OnceLock::new(),
             webrtc_demand: OnceLock::new(),
+            wt_datagrams: OnceLock::new(),
+            wt_subscribers: Arc::new(AtomicU64::new(0)),
             memory_guard: OnceLock::new(),
             node_runtime: tokio::runtime::Handle::try_current().ok(),
             pull_gate: Arc::default(),
@@ -12144,11 +12154,12 @@ impl LiveTsCache {
         // record. That rendering lacks the entry, so it must not be reused.
         self.invalidate_cached_playlist(stream_id);
         self.notify_part_update(stream_id, sequence);
-        if self
+        let has_whep_peers = self
             .webrtc_whep
             .get()
-            .is_some_and(|w| w.hub().stream_peer_count(&stream_id.to_string()) > 0)
-        {
+            .is_some_and(|w| w.hub().stream_peer_count(&stream_id.to_string()) > 0);
+        let has_wt_peers = self.wt_subscribers.load(Ordering::Relaxed) > 0;
+        if has_whep_peers || has_wt_peers {
             if let Some(slot) = av_mesh::canonical_slot::decode_canonical_live_slot(&bytes, Some(stream_id)) {
                 let pub_us = record
                     .published_unix_us
@@ -12185,14 +12196,19 @@ impl LiveTsCache {
         init_segment: Option<Bytes>,
         raw: &[u8],
     ) {
-        let Some(whep) = self.webrtc_whep.get() else {
-            return;
-        };
         let stream_key = stream_id.to_string();
-        if whep.hub().stream_peer_count(&stream_key) == 0 {
+        let whep = self
+            .webrtc_whep
+            .get()
+            .filter(|w| w.hub().stream_peer_count(&stream_key) > 0)
+            .cloned();
+        let wt_tx = (self.wt_subscribers.load(Ordering::Relaxed) > 0)
+            .then(|| self.wt_datagrams.get().cloned())
+            .flatten();
+        if whep.is_none() && wt_tx.is_none() {
             return;
         }
-        // Skip historical warm-cache backfill parts (> 500 ms old) so live WebRTC UDP
+        // Skip historical warm-cache backfill parts (> 500 ms old) so live UDP/QUIC
         // peers strictly receive the real-time live edge without burst flooding.
         let now_us = now_ms.saturating_mul(1_000);
         if now_us.saturating_sub(pub_us) > 500_000 {
@@ -12205,25 +12221,26 @@ impl LiveTsCache {
         }
 
         // Unwrap AVFMP4S1 slot envelope (or raw moof/styp fMP4) so 4K/video fMP4 parts
-        // are RaptorQ-encoded into MTU-sized WRQ1 datagrams (K source + ~12% proactive repair)
-        // over the unreliable WebRTC DataChannel.
+        // are RaptorQ-encoded into QUIC/UDP-MTU WRQ1 datagrams (1024 B symbol + 32 B header
+        // = 1056 B, safely inside 1200 B QUIC datagram MTU; K source + ~12% proactive repair).
         let decoded_slot = LiveSlotPayload::decode(Bytes::copy_from_slice(raw));
         let media_slice = decoded_slot.media();
         let looks_like_fmp4 = decoded_slot.media_kind() == LiveMediaKind::Fmp4
             || (media_slice.len() >= 8
                 && (&media_slice[4..8] == b"moof" || &media_slice[4..8] == b"styp"));
         if looks_like_fmp4 {
-            let whep = Arc::clone(whep);
             let media_bytes = media_slice;
             let resolved_init = decoded_slot.init().or(init_segment);
             let send_init = is_keyframe || seq.is_multiple_of(5);
             tokio::task::spawn_blocking(move || {
-                const WRQ1_SYMBOL_SIZE: u16 = 1120;
+                const WRQ1_SYMBOL_SIZE: u16 = 1024;
                 if send_init {
                     if let Some(init) = resolved_init {
                         if !init.is_empty() {
                             emit_wrq1_object(
-                                &whep,
+                                whep.as_deref(),
+                                wt_tx.as_ref(),
+                                stream_id,
                                 &stream_key,
                                 1,
                                 0,
@@ -12239,7 +12256,9 @@ impl LiveTsCache {
                 let k = media_bytes.len().div_ceil(usize::from(WRQ1_SYMBOL_SIZE));
                 let repair = ((k * 12).div_ceil(100)).clamp(2, 16) as u32;
                 emit_wrq1_object(
-                    &whep,
+                    whep.as_deref(),
+                    wt_tx.as_ref(),
+                    stream_id,
                     &stream_key,
                     2,
                     seq,
@@ -12258,7 +12277,16 @@ impl LiveTsCache {
         pkt.put_u64(seq);
         pkt.put_u64(pub_us);
         pkt.extend_from_slice(raw);
-        let _ = whep.broadcast(&stream_key, pkt.freeze());
+        let frozen = pkt.freeze();
+        if let Some(whep) = whep {
+            let _ = whep.broadcast(&stream_key, frozen.clone());
+        }
+        if let Some(wt_tx) = wt_tx {
+            let _ = wt_tx.send(AudioEpochDatagram {
+                session_id: Some(stream_id),
+                bytes: frozen,
+            });
+        }
     }
 
     fn invalidate_cached_playlist(&self, stream_id: u64) {
@@ -22688,7 +22716,9 @@ struct AppRouter {
 
 #[allow(clippy::too_many_arguments)]
 fn emit_wrq1_object(
-    whep: &av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>,
+    whep: Option<&av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>,
+    wt_tx: Option<&broadcast::Sender<AudioEpochDatagram>>,
+    stream_id: u64,
     stream_key: &str,
     kind: u8,
     seq: u64,
@@ -22719,8 +22749,9 @@ fn emit_wrq1_object(
     padded.resize(padded_len, 0);
     let encoder = raptorq::SourceBlockEncoder::new(0, &oti, &padded);
     let base_flags: u8 = if is_keyframe { 1 } else { 0 };
+    let mut sent = 0usize;
 
-    let send_pkt = |esi: u32, is_repair: bool, data: &[u8]| {
+    let mut send_pkt = |esi: u32, is_repair: bool, data: &[u8]| {
         let mut pkt = BytesMut::with_capacity(32 + data.len());
         pkt.extend_from_slice(b"WRQ1");
         pkt.put_u8(kind);
@@ -22731,7 +22762,22 @@ fn emit_wrq1_object(
         pkt.put_u32(transfer_len);
         pkt.put_u32(esi);
         pkt.extend_from_slice(data);
-        let _ = whep.broadcast(stream_key, pkt.freeze());
+        let frozen = pkt.freeze();
+        if let Some(w) = whep {
+            let _ = w.broadcast(stream_key, frozen.clone());
+        }
+        if let Some(tx) = wt_tx {
+            let _ = tx.send(AudioEpochDatagram {
+                session_id: Some(stream_id),
+                bytes: frozen,
+            });
+        }
+        sent += 1;
+        // Gently micro-pace every 8 datagrams (~120us) so 60-180 pkt 4K frames
+        // spread across ~1-2.5ms without overwhelming kernel UDP or SCTP buffers.
+        if sent.is_multiple_of(8) {
+            std::thread::sleep(Duration::from_micros(120));
+        }
     };
 
     for sp in encoder.source_packets() {
@@ -27666,6 +27712,14 @@ impl AppRouter {
             _ => None,
         };
         let requested_session_id = sub.stream_id;
+        struct WtSubGuard(Arc<AtomicU64>);
+        impl Drop for WtSubGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        self.cache.wt_subscribers.fetch_add(1, Ordering::Relaxed);
+        let _wt_sub_guard = WtSubGuard(Arc::clone(&self.cache.wt_subscribers));
         let mut audio_epochs = self.audio_epochs.subscribe();
         let mut liveness_tick = interval(Duration::from_secs(1));
         liveness_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -27700,12 +27754,18 @@ impl AppRouter {
                             }
                             let bytes_len = datagram.bytes.len() as u64;
                             if let Err(error) = send_datagram(datagram.bytes) {
+                                if error.contains("TooLarge") {
+                                    continue;
+                                }
                                 debug!("WebTransport audio epoch session closed: {error}");
                                 break;
                             }
                             gate.meter()
                                 .record_egress_bytes(auth_session.tenant_id, stream_id, bytes_len);
                         } else if let Err(error) = send_datagram(datagram.bytes) {
+                            if error.contains("TooLarge") {
+                                continue;
+                            }
                             debug!("WebTransport audio epoch session closed: {error}");
                             break;
                         }
