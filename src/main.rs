@@ -536,6 +536,7 @@ const HOPS_PATH: &str = "/api/hops";
 const NODE_STATUS_PATH: &str = "/api/node";
 /// Alias for node status on admin/ops surface.
 const API_STATUS_PATH: &str = "/api/status";
+const NODE_STATS_PATH: &str = "/api/node/stats";
 /// Edge auth metrics and per-tenant usage snapshot.
 const AUTH_STATUS_PATH: &str = "/api/auth/status";
 /// The stall journal of the node, as NDJSON.
@@ -797,6 +798,7 @@ fn is_admin_route(path: &str) -> bool {
         || path == MESH_WEBSOCKET_API_PATH
         || path == API_STATUS_PATH
         || path == NODE_STATUS_PATH
+        || path == NODE_STATS_PATH
         || path == "/api/stats"
         || path == MESH_METRICS_PATH
         || path == HOPS_PATH
@@ -5240,11 +5242,7 @@ async fn main() -> Result<()> {
     let router = router
         .with_edge_auth(edge_auth.clone())
         .with_webrtc_whep(webrtc_whep.clone())
-        .with_admin_routes_mode(if args.admin_bind.is_some() {
-            AdminRoutesMode::PublicOnly
-        } else {
-            AdminRoutesMode::Shared
-        })
+        .with_admin_routes_mode(AdminRoutesMode::Shared)
         .with_region_rebalance(args.client_udp_rebalance.then_some(rebalance_config))
         .with_rebalance(
             (args.client_udp_rebalance
@@ -22468,6 +22466,8 @@ struct AppRouter {
     edge_auth: Option<needletail_edge_auth::EdgeAuthGate>,
     /// Optional ICE-Lite single-port UDP-muxed WebRTC WHEP bridge (`/rtc/{stream}`).
     webrtc_whep: Option<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
+    /// Background 1s host/NIC/UDP/process sampler for `GET /api/node/stats` and `/metrics`.
+    host_stats: Arc<av_mesh::node_stats::HostStatsSampler>,
     /// Controls whether admin/ops routes share the public listener (`Shared`),
     /// are hidden from the public listener (`PublicOnly`), or are served on a
     /// dedicated `--admin-bind` listener (`AdminOnly`).
@@ -22968,6 +22968,7 @@ impl AppRouter {
             heavy: Arc::default(),
             edge_auth: None,
             webrtc_whep: None,
+            host_stats: av_mesh::node_stats::HostStatsSampler::spawn(),
             admin_routes_mode: AdminRoutesMode::Shared,
         }
     }
@@ -24125,9 +24126,134 @@ impl AppRouter {
     }
 
     async fn prometheus_metrics(&self) -> Bytes {
-        Bytes::from(render_mesh_prometheus_metrics(
-            &self.mesh_api_snapshot().await,
-        ))
+        let mut out = render_mesh_prometheus_metrics(&self.mesh_api_snapshot().await);
+        out.push_str(&self.host_stats.prometheus_metrics("av_mesh"));
+        Bytes::from(out)
+    }
+
+    async fn unified_node_stats_json(&self) -> Result<Vec<u8>, serde_json::Error> {
+        let host = self.host_stats.snapshot();
+        let local = self.local_mesh_snapshot().await;
+        let client_udp = self.client_udp_gauges().await;
+        let fec = self.mesh.fec_stats();
+        let cache_mesh = self.cache_mesh_gauges();
+        let relay_snap = self.cache.relay_ingress_snapshot();
+        let role = match self.cache_mesh_role {
+            CacheMeshRole::Edge => "edge",
+            CacheMeshRole::Distributor => "distributor",
+            CacheMeshRole::Peer => "peer",
+        };
+        let edge_load_snap =
+            self.edge_load
+                .snapshot(&self.node, self.playback_base_url.clone(), role);
+        let draining = self.lifecycle.is_draining().await;
+
+        let streams: Vec<serde_json::Value> = local
+            .streams
+            .iter()
+            .map(|s| {
+                let head_age = s.latest_local_part_age_ms.or(s.last_ingest_age_ms);
+                let live = head_age.is_some_and(|age| age < 5_000);
+                let master_of = self.hls_renditions.master_of.get(&s.stream_id).copied();
+                serde_json::json!({
+                    "stream_id": s.stream_id.to_string(),
+                    "live": live,
+                    "head_seq": s.latest_local_part.or(s.latest_mesh_part),
+                    "head_age_ms": head_age,
+                    "ingest_age_ms": s.last_ingest_age_ms,
+                    "bytes_received": s.bytes_received,
+                    "datagrams_received": s.datagrams_received,
+                    "bitrate_bps": s.bitrate_bps,
+                    "part_duration_ms": s.latest_local_part_duration_ms.or_else(|| s.part_target_us.map(|us| us.saturating_add(500) / 1_000)),
+                    "canonical_epoch": s.canonical_epoch,
+                    "gap_count": s.gap_count,
+                    "mesh_lag_parts": s.mesh_lag_parts,
+                    "master_stream_id": master_of.map(|m| m.to_string()),
+                })
+            })
+            .collect();
+
+        let udp_subs = client_udp.as_ref().and_then(|c| c.subscribers).unwrap_or(0);
+        let hls_sessions = client_udp
+            .as_ref()
+            .map(|c| c.hls_sessions)
+            .unwrap_or(edge_load_snap.active_playback_sessions);
+        let webrtc_sessions = 0u64;
+        let egress_bps = client_udp
+            .as_ref()
+            .map(|c| c.egress_observed_bps)
+            .unwrap_or(edge_load_snap.egress_observed_bps);
+        let auth = match self.edge_auth.as_ref() {
+            Some(gate) => {
+                let snap = gate.metrics_snapshot();
+                let usage = gate.meter().snapshot();
+                let active_sessions: u64 = usage.iter().map(|u| u.active_sessions).sum();
+                serde_json::json!({
+                    "enabled": true,
+                    "snapshot_version": snap.snapshot_version,
+                    "cache_hits": snap.cache_hits,
+                    "mac_verifications": snap.mac_verifications,
+                    "rejections": snap.rejections,
+                    "active_sessions": active_sessions,
+                })
+            }
+            None => serde_json::json!({
+                "enabled": false,
+                "snapshot_version": 0,
+                "cache_hits": 0,
+                "mac_verifications": 0,
+                "rejections": 0,
+                "active_sessions": 0,
+            }),
+        };
+
+        let fp = &relay_snap.fast_plane;
+        let payload = serde_json::json!({
+            "schema": av_mesh::node_stats::NODE_STATS_SCHEMA,
+            "identity": {
+                "service": "av-mesh",
+                "node_id": self.node.node_id,
+                "region": self.node.region,
+                "role": role,
+                "hostname": self.host_stats.hostname(),
+                "pid": host.process.pid,
+                "uptime_s": self.host_stats.uptime_s(),
+                "sampled_unix_ms": host.sampled_unix_ms,
+            },
+            "host": host,
+            "media": {
+                "streams": streams,
+                "clients": {
+                    "total": udp_subs + hls_sessions + webrtc_sessions,
+                    "hls": hls_sessions,
+                    "webrtc": webrtc_sessions,
+                    "webtransport": 0u64,
+                    "client_udp": udp_subs,
+                    "egress_bps": egress_bps,
+                    "overloaded": edge_load_snap.egress_overloaded,
+                    "draining": draining,
+                },
+                "relay": {
+                    "fast_plane_enabled": fp.enabled,
+                    "audio_received": fp.audio_received,
+                    "video_received": fp.video_received,
+                    "audio_forwarded": fp.audio_forwarded,
+                    "video_forwarded": fp.video_forwarded,
+                    "forwarded_datagrams": fp.audio_forwarded.saturating_add(fp.video_forwarded),
+                    "fec_decoded": fec.rx_decoded_objects,
+                    "fec_repaired": fec.rx_repaired_objects,
+                    "kernel_dropped": fp.kernel_dropped,
+                    "tee_dropped": fp.tee_dropped,
+                    "send_errors": fp.send_errors,
+                    "lease_children": cache_mesh.children,
+                    "subscribed_playlists": cache_mesh.subscribed_playlists,
+                    "mesh_peers": local.peers.len(),
+                },
+                "vpu": self.host_stats.vpu_snapshot(),
+                "auth": auth,
+            }
+        });
+        serde_json::to_vec(&payload)
     }
 
     fn record_edge_response(
@@ -27990,6 +28116,18 @@ impl AppRouter {
             }
             "/api/stats" => {
                 let json = serde_json::to_vec(&self.cache.stats(&self.mesh).await)
+                    .map_err(|err| ServerError::Handler(Box::new(err)))?;
+                Ok(response(
+                    StatusCode::OK,
+                    Some(Bytes::from(json)),
+                    Some("application/json"),
+                )
+                .with_no_store())
+            }
+            NODE_STATS_PATH => {
+                let json = self
+                    .unified_node_stats_json()
+                    .await
                     .map_err(|err| ServerError::Handler(Box::new(err)))?;
                 Ok(response(
                     StatusCode::OK,

@@ -15,6 +15,7 @@ pub mod load_assign;
 pub mod media_clock;
 pub mod mem_guard;
 pub mod memory;
+pub mod node_stats;
 pub mod relay_ingress;
 pub mod replication;
 pub mod stall_journal;
