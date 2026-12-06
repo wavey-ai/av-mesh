@@ -27171,9 +27171,30 @@ impl AppRouter {
         };
         let mut first_session = None;
         for &sid in &stream_ids {
-            let session = gate
-                .authorize_b64(ticket, needletail_edge_auth::PERM_LISTEN, sid, now_sec)
-                .map_err(auth_error_response)?;
+            let session = match gate.authorize_b64(
+                ticket,
+                needletail_edge_auth::PERM_LISTEN,
+                sid,
+                now_sec,
+            ) {
+                Ok(session) => session,
+                Err(needletail_edge_auth::AuthError::StreamMismatch) => {
+                    if let Some(&master_sid) = self.hls_renditions.master_of.get(&sid) {
+                        gate.authorize_b64(
+                            ticket,
+                            needletail_edge_auth::PERM_LISTEN,
+                            master_sid,
+                            now_sec,
+                        )
+                        .map_err(auth_error_response)?
+                    } else {
+                        return Err(auth_error_response(
+                            needletail_edge_auth::AuthError::StreamMismatch,
+                        ));
+                    }
+                }
+                Err(err) => return Err(auth_error_response(err)),
+            };
             if first_session.is_none() {
                 first_session = Some((session, sid));
             }
