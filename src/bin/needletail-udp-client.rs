@@ -479,7 +479,7 @@ fn tls_connector(args: &Args) -> Result<TlsConnector> {
         bail!("{} holds no certificate", args.tls_ca.display());
     }
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        av_mesh::pqc_tls::pqc_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
@@ -1593,7 +1593,7 @@ async fn main() -> Result<()> {
     // (av_mesh::client_director), as needletail-load runs them.
     let mut session = UdpSession::new(args.session_config(), Instant::now());
     let mut nonce_seed = [0_u8; 8];
-    rustls::crypto::ring::default_provider()
+    av_mesh::pqc_tls::pqc_crypto_provider()
         .secure_random
         .fill(&mut nonce_seed)
         .map_err(|_| anyhow!("no random nonce seed"))?;

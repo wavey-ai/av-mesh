@@ -733,7 +733,7 @@ pub(super) fn hls_beside_4k(options: Options) -> HlsRun {
             roots.add(certificate.unwrap()).unwrap();
         }
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            av_mesh::pqc_tls::pqc_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

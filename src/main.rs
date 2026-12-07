@@ -6759,7 +6759,7 @@ impl FailoverProbe {
             bail!("no certificate to trust for the failover regions");
         }
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            av_mesh::pqc_tls::pqc_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
@@ -6846,7 +6846,7 @@ impl FailoverProbe {
     #[cfg(test)]
     fn for_tests() -> Self {
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            av_mesh::pqc_tls::pqc_crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()

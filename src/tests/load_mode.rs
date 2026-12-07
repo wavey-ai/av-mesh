@@ -830,7 +830,7 @@ async fn fake_entry(name: &str, alive: Vec<(String, SocketAddr)>) -> FakeEntry {
         rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
     );
     let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        av_mesh::pqc_tls::pqc_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

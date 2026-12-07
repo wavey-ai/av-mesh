@@ -8,6 +8,7 @@ pub mod client_record;
 pub mod client_udp;
 pub mod load;
 pub mod load_assign;
+pub mod media_aead;
 /// The media clocks of the fast plane (`fast_plane::media_clock` in the
 /// binary), here because the relay ingress of this library keeps a table of
 /// them too.
@@ -16,6 +17,7 @@ pub mod media_clock;
 pub mod mem_guard;
 pub mod memory;
 pub mod node_stats;
+pub mod pqc_tls;
 pub mod relay_ingress;
 pub mod replication;
 pub mod stall_journal;

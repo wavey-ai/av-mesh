@@ -1939,7 +1939,7 @@ fn tls_connector(args: &Args) -> Result<TlsConnector> {
         bail!("{} holds no certificate", args.tls_ca.display());
     }
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        av_mesh::pqc_tls::pqc_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
@@ -2563,7 +2563,7 @@ mod tests {
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()),
         );
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(av_mesh::pqc_tls::pqc_crypto_provider());
         let mut server = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
             .with_safe_default_protocol_versions()
             .unwrap()

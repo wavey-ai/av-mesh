@@ -124,7 +124,7 @@ impl rustls::client::danger::ServerCertVerifier for NoCertVerify {
         Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        av_mesh::pqc_tls::pqc_crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

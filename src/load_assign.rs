@@ -270,7 +270,7 @@ fn tls_connector(ca: &PathBuf) -> Result<TlsConnector> {
         bail!("{} holds no certificate", ca.display());
     }
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::pqc_tls::pqc_crypto_provider(),
     ))
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
