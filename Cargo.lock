@@ -340,7 +340,7 @@ dependencies = [
 [[package]]
 name = "av-web-service"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5#ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=bdc48df404eef52e8e7bb09d049ecd623783d44b#bdc48df404eef52e8e7bb09d049ecd623783d44b"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -395,7 +395,7 @@ dependencies = [
 [[package]]
 name = "av-web-service-core"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5#ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=bdc48df404eef52e8e7bb09d049ecd623783d44b#bdc48df404eef52e8e7bb09d049ecd623783d44b"
 dependencies = [
  "bytes",
  "futures-core",
@@ -406,12 +406,13 @@ dependencies = [
 [[package]]
 name = "av-webrtc"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5#ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=bdc48df404eef52e8e7bb09d049ecd623783d44b#bdc48df404eef52e8e7bb09d049ecd623783d44b"
 dependencies = [
  "async-trait",
  "av-web-service",
  "bytes",
  "http 1.4.2",
+ "socket2 0.6.5",
  "thiserror 2.0.19",
  "tokio",
  "tracing",
@@ -2825,7 +2826,7 @@ dependencies = [
 [[package]]
 name = "needletail-edge-auth"
 version = "0.1.0"
-source = "git+https://github.com/wavey-ai/needletail.git?rev=debeb9c1ad8933c733840210172c0a7a936cb5db#debeb9c1ad8933c733840210172c0a7a936cb5db"
+source = "git+https://github.com/wavey-ai/needletail.git?rev=375797e63d5e3a656aaae11850aa28a8ad7ce1eb#375797e63d5e3a656aaae11850aa28a8ad7ce1eb"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -3263,7 +3264,7 @@ dependencies = [
 [[package]]
 name = "playlists"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/playlists.git?rev=4ce6c033c148578877153e34df7091d3ede6eb36#4ce6c033c148578877153e34df7091d3ede6eb36"
+source = "git+https://github.com/wavey-ai/playlists.git?rev=c840c134311f9865854a203b44214b08c386cb47#c840c134311f9865854a203b44214b08c386cb47"
 dependencies = [
  "access-unit 0.1.5",
  "arc-swap",

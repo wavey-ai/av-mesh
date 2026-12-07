@@ -10,6 +10,70 @@ pub const DEFAULT_ADMISSION_PERCENT: u8 = 85;
 pub const DEFAULT_RECOVERY_PERCENT: u8 = 75;
 pub const DEFAULT_WINDOW_SECONDS: u64 = 10;
 pub const DEFAULT_MIN_SUSTAINED_SECONDS: u64 = 3;
+
+/// Auto-detect outbound egress capacity for an edge when `--egress-capacity-bps`
+/// is not explicitly specified: prefers an active Linux NIC speed from
+/// `/sys/class/net/<iface>/speed`, and falls back to scaling by available vCPUs
+/// (preserving [`DEFAULT_EGRESS_CAPACITY_BPS`] as the 2-vCPU floor).
+pub fn default_egress_capacity_bps() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Some(nic_bps) = detect_linux_nic_speed_bps() {
+        return nic_bps;
+    }
+    scale_egress_capacity_for_cpus(available_cpus())
+}
+
+/// Map available vCPU count to default outbound egress capacity when NIC speed
+/// is unavailable (e.g., virtio_net reporting `-1` or non-Linux hosts).
+pub const fn scale_egress_capacity_for_cpus(cpus: u32) -> u64 {
+    match cpus {
+        0..=2 => DEFAULT_EGRESS_CAPACITY_BPS,
+        3..=4 => 5_000_000_000,
+        5..=8 => 9_000_000_000,
+        _ => 10_000_000_000,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn detect_linux_nic_speed_bps() -> Option<u64> {
+    let entries = std::fs::read_dir("/sys/class/net").ok()?;
+    let mut best_bps: Option<u64> = None;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name == "lo"
+            || name.starts_with("docker")
+            || name.starts_with("veth")
+            || name.starts_with("br-")
+            || name.starts_with("virbr")
+            || name.starts_with("tailscale")
+            || name.starts_with("wg")
+        {
+            continue;
+        }
+        let path = entry.path();
+        let operstate = std::fs::read_to_string(path.join("operstate")).ok();
+        if operstate.as_deref().map(str::trim) != Some("up") {
+            continue;
+        }
+        let Ok(speed_raw) = std::fs::read_to_string(path.join("speed")) else {
+            continue;
+        };
+        let Ok(speed_mbps) = speed_raw.trim().parse::<i64>() else {
+            continue;
+        };
+        if speed_mbps <= 0 {
+            continue;
+        }
+        let bps = (speed_mbps as u64).saturating_mul(1_000_000);
+        if bps >= 1_000_000_000 {
+            best_bps = Some(best_bps.map_or(bps, |prev| prev.max(bps)));
+        }
+    }
+    best_bps
+}
 /// A live reader asks for a part or a playlist several times a second. One
 /// that has asked for nothing for this long has gone, and its share of the
 /// node is free for another reader.
@@ -267,6 +331,10 @@ pub struct PlaybackRequest<'a> {
     pub stream_id: Option<u64>,
     /// The node is draining and takes no new session.
     pub draining: bool,
+    /// True for non-playlist media fetches (part/segment/init) so an anonymous
+    /// viewer already in flight can finish its current GOP during drain while
+    /// playlist reloads are still redirected/shed.
+    pub is_media_fetch: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -873,7 +941,7 @@ impl EdgeAdmission {
         elapsed_ms: u64,
     ) -> PlaybackAdmission {
         let Some(session_id) = request.session_id else {
-            return if overloaded || request.draining {
+            return if overloaded || (request.draining && !request.is_media_fetch) {
                 PlaybackAdmission::Rejected
             } else {
                 PlaybackAdmission::Anonymous
@@ -1106,6 +1174,7 @@ mod tests {
                 session_id: Some(&session),
                 stream_id: Some(3001),
                 draining: false,
+                is_media_fetch: false,
             };
             if matches!(
                 admission.admit_playback(request),
@@ -1154,6 +1223,7 @@ mod tests {
             session_id: Some(session_id),
             stream_id: Some(stream_id),
             draining: false,
+            is_media_fetch: false,
         }
     }
 
@@ -1380,6 +1450,7 @@ mod tests {
             session_id,
             stream_id: None,
             draining: true,
+            is_media_fetch: false,
         };
         assert_eq!(
             admission.admit_playback_at(draining(Some("existing")), false, 1_000),
@@ -1393,6 +1464,37 @@ mod tests {
             admission.admit_playback_at(draining(None), false, 1_000),
             PlaybackAdmission::Rejected
         );
+        // Anonymous in-flight media part/segment/init fetches complete cleanly
+        // during drain (unless overloaded), while playlist reloads still shed.
+        assert_eq!(
+            admission.admit_playback_at(
+                PlaybackRequest {
+                    session_id: None,
+                    stream_id: None,
+                    draining: true,
+                    is_media_fetch: true,
+                },
+                false,
+                1_000,
+            ),
+            PlaybackAdmission::Anonymous
+        );
+        assert_eq!(
+            admission.admit_playback_at(
+                PlaybackRequest {
+                    session_id: None,
+                    stream_id: None,
+                    draining: true,
+                    is_media_fetch: true,
+                },
+                true,
+                1_000,
+            ),
+            PlaybackAdmission::Rejected
+        );
+        assert_eq!(scale_egress_capacity_for_cpus(2), DEFAULT_EGRESS_CAPACITY_BPS);
+        assert_eq!(scale_egress_capacity_for_cpus(8), 9_000_000_000);
+        assert!(default_egress_capacity_bps() >= DEFAULT_EGRESS_CAPACITY_BPS);
         // The node sends the session to another cache. The session no longer
         // counts, and what it still asks for here is served.
         assert!(admission.release_session("existing"));

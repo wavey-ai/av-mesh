@@ -625,37 +625,44 @@ fn send_chunk<'a>(
     count: usize,
     message: impl Fn(usize) -> (&'a [u8], SocketAddr),
 ) -> io::Result<usize> {
+    use std::mem::MaybeUninit;
     debug_assert!(count <= SEND_BATCH);
-    // SAFETY: zeroed sockaddr_storage, iovec and mmsghdr are valid values.
-    let mut addresses: [libc::sockaddr_storage; SEND_BATCH] = unsafe { std::mem::zeroed() };
-    let mut iovecs: [libc::iovec; SEND_BATCH] = unsafe { std::mem::zeroed() };
-    let mut headers: [libc::mmsghdr; SEND_BATCH] = unsafe { std::mem::zeroed() };
+    // Avoid zeroing full SEND_BATCH stack arrays (~8 KB) on every syscall;
+    // only initialize active slots `0..count`.
+    let mut addresses = [const { MaybeUninit::<libc::sockaddr_storage>::uninit() }; SEND_BATCH];
+    let mut iovecs = [const { MaybeUninit::<libc::iovec>::uninit() }; SEND_BATCH];
+    let mut headers = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; SEND_BATCH];
     for index in 0..count {
         let (datagram, target) = message(index);
         let address = socket2::SockAddr::from(target);
-        // SAFETY: SockAddr holds at most a sockaddr_storage.
+        // SAFETY: SockAddr holds at most a sockaddr_storage, and msg_namelen
+        // bounds the bytes the kernel reads from addresses[index].
         unsafe {
             std::ptr::copy_nonoverlapping(
                 address.as_ptr().cast::<u8>(),
-                std::ptr::from_mut(&mut addresses[index]).cast::<u8>(),
+                addresses[index].as_mut_ptr().cast::<u8>(),
                 address.len() as usize,
             );
         }
-        iovecs[index] = libc::iovec {
+        let iov = iovecs[index].write(libc::iovec {
             iov_base: datagram.as_ptr().cast_mut().cast(),
             iov_len: datagram.len(),
-        };
-        headers[index].msg_hdr.msg_name = std::ptr::from_mut(&mut addresses[index]).cast();
-        headers[index].msg_hdr.msg_namelen = address.len();
-        headers[index].msg_hdr.msg_iov = std::ptr::from_mut(&mut iovecs[index]);
-        headers[index].msg_hdr.msg_iovlen = 1;
+        });
+        // SAFETY: zeroed mmsghdr initializes all fields (including private
+        // glibc msghdr padding, msg_control, msg_flags, and msg_len).
+        let entry = headers[index].write(unsafe { std::mem::zeroed() });
+        entry.msg_hdr.msg_name = addresses[index].as_mut_ptr().cast();
+        entry.msg_hdr.msg_namelen = address.len();
+        entry.msg_hdr.msg_iov = std::ptr::from_mut(iov);
+        entry.msg_hdr.msg_iovlen = 1;
     }
-    // SAFETY: every header points at an address and one iovec that live
-    // until the call returns; the datagrams outlive the call.
+    // SAFETY: MaybeUninit<mmsghdr> is repr(transparent); slots 0..count are
+    // initialized, and every header points at an initialized address and one
+    // iovec that live until the call returns; the datagrams outlive the call.
     let result = unsafe {
         libc::sendmmsg(
             socket,
-            headers.as_mut_ptr(),
+            headers.as_mut_ptr().cast::<libc::mmsghdr>(),
             count as libc::c_uint,
             libc::MSG_DONTWAIT,
         )
@@ -940,6 +947,7 @@ fn send_gso_chunk<'a>(
     message: &impl Fn(usize) -> (&'a [u8], SocketAddr),
     departures: Option<&[u64]>,
 ) -> io::Result<usize> {
+    use std::mem::MaybeUninit;
     debug_assert!(runs.len() <= SEND_BATCH);
     // A cmsghdr with a u16 payload (UDP_SEGMENT) and one with a u64
     // (SCM_TXTIME), aligned as the kernel reads them.
@@ -947,12 +955,13 @@ fn send_gso_chunk<'a>(
     #[repr(C, align(8))]
     #[derive(Clone, Copy)]
     struct Control([u8; CONTROL]);
-    // SAFETY: zeroed sockaddr_storage, iovec, mmsghdr and byte arrays are
-    // valid values.
-    let mut addresses: [libc::sockaddr_storage; SEND_BATCH] = unsafe { std::mem::zeroed() };
-    let mut iovecs: [libc::iovec; GSO_CALL_DATAGRAMS] = unsafe { std::mem::zeroed() };
-    let mut headers: [libc::mmsghdr; SEND_BATCH] = unsafe { std::mem::zeroed() };
-    let mut controls = [Control([0; CONTROL]); SEND_BATCH];
+    // Avoid zeroing full stack arrays on every syscall; initialize only active
+    // slots `0..runs.len()` and `0..iov` (and `controls[slot]` only when cmsg
+    // metadata is attached).
+    let mut addresses = [const { MaybeUninit::<libc::sockaddr_storage>::uninit() }; SEND_BATCH];
+    let mut iovecs = [const { MaybeUninit::<libc::iovec>::uninit() }; GSO_CALL_DATAGRAMS];
+    let mut headers = [const { MaybeUninit::<libc::mmsghdr>::uninit() }; SEND_BATCH];
+    let mut controls = [const { MaybeUninit::<Control>::uninit() }; SEND_BATCH];
     // SAFETY: CMSG_SPACE is a pure size computation.
     let segment_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<u16>() as u32) } as usize;
     // SAFETY: as above.
@@ -962,27 +971,31 @@ fn send_gso_chunk<'a>(
     for (slot, &(first, length)) in runs.iter().enumerate() {
         let (head, target) = message(first);
         let address = socket2::SockAddr::from(target);
-        // SAFETY: SockAddr holds at most a sockaddr_storage.
+        // SAFETY: SockAddr holds at most a sockaddr_storage, and msg_namelen
+        // bounds the bytes the kernel reads from addresses[slot].
         unsafe {
             std::ptr::copy_nonoverlapping(
                 address.as_ptr().cast::<u8>(),
-                std::ptr::from_mut(&mut addresses[slot]).cast::<u8>(),
+                addresses[slot].as_mut_ptr().cast::<u8>(),
                 address.len() as usize,
             );
         }
         let iov_first = iov;
         for index in first..first + length {
             let (data, _) = message(index);
-            iovecs[iov] = libc::iovec {
+            iovecs[iov].write(libc::iovec {
                 iov_base: data.as_ptr().cast_mut().cast(),
                 iov_len: data.len(),
-            };
+            });
             iov += 1;
         }
-        let header = &mut headers[slot].msg_hdr;
-        header.msg_name = std::ptr::from_mut(&mut addresses[slot]).cast();
+        // SAFETY: zeroed mmsghdr initializes all fields (including private
+        // glibc msghdr padding, msg_control, msg_flags, and msg_len).
+        let entry = headers[slot].write(unsafe { std::mem::zeroed() });
+        let header = &mut entry.msg_hdr;
+        header.msg_name = addresses[slot].as_mut_ptr().cast();
         header.msg_namelen = address.len();
-        header.msg_iov = std::ptr::from_mut(&mut iovecs[iov_first]);
+        header.msg_iov = iovecs[iov_first].as_mut_ptr();
         header.msg_iovlen = length as _;
         let departure = departures.map(|departures| departures[slot]);
         let control = usize::from(length > 1) * segment_space
@@ -990,7 +1003,8 @@ fn send_gso_chunk<'a>(
         if control == 0 {
             continue;
         }
-        header.msg_control = controls[slot].0.as_mut_ptr().cast();
+        let ctrl = controls[slot].write(Control([0; CONTROL]));
+        header.msg_control = ctrl.0.as_mut_ptr().cast();
         header.msg_controllen = control as _;
         // SAFETY: the control buffer is aligned and as long as the headers
         // written, each with its data, so CMSG_FIRSTHDR/CMSG_NXTHDR stay
@@ -1015,13 +1029,14 @@ fn send_gso_chunk<'a>(
             }
         }
     }
-    // SAFETY: every header points at an address, its iovecs and its control
-    // buffer, all of which live until the call returns; the datagrams
-    // outlive the call.
+    // SAFETY: MaybeUninit<mmsghdr> is repr(transparent); slots 0..runs.len()
+    // are initialized, and every header points at an initialized address, its
+    // iovecs and (when control > 0) its control buffer, all of which live until
+    // the call returns; the datagrams outlive the call.
     let result = unsafe {
         libc::sendmmsg(
             socket,
-            headers.as_mut_ptr(),
+            headers.as_mut_ptr().cast::<libc::mmsghdr>(),
             runs.len() as libc::c_uint,
             libc::MSG_DONTWAIT,
         )

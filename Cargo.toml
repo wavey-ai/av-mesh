@@ -38,8 +38,8 @@ linode = { git = "https://github.com/wavey-ai/linode.git", rev = "df7374666fa153
 message-packetizer = "0.1.0"
 media-object = "0.1.1"
 media-capability = "0.1.1"
-needletail-edge-auth = { git = "https://github.com/wavey-ai/needletail.git", rev = "debeb9c1ad8933c733840210172c0a7a936cb5db", features = ["sync"] }
-playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "4ce6c033c148578877153e34df7091d3ede6eb36", features = ["mesh", "compact-object"] }
+needletail-edge-auth = { git = "https://github.com/wavey-ai/needletail.git", rev = "375797e63d5e3a656aaae11850aa28a8ad7ce1eb", features = ["sync"] }
+playlists = { git = "https://github.com/wavey-ai/playlists.git", rev = "c840c134311f9865854a203b44214b08c386cb47", features = ["mesh", "compact-object"] }
 raptorq = "2.0.1"
 raptorq-datagram-fec = "0.1.6"
 raptorq-fec-transport = "0.1.4"
@@ -63,8 +63,8 @@ talkback-media = "0.1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8.17", features = ["xxh3"] }
-web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5", features = ["h3-tokio-quiche"] }
-av-webrtc = { git = "https://github.com/wavey-ai/web-services.git", rev = "ce841a2e4ced40ba2ad1dcff00b1de96a6407ff5" }
+web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "bdc48df404eef52e8e7bb09d049ecd623783d44b", features = ["h3-tokio-quiche"] }
+av-webrtc = { git = "https://github.com/wavey-ai/web-services.git", rev = "bdc48df404eef52e8e7bb09d049ecd623783d44b" }
 
 [dev-dependencies]
 base64 = "0.22"

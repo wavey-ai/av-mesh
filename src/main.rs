@@ -50,9 +50,8 @@ use control::{
 use dashmap::{mapref::entry::Entry, DashMap};
 use edge_admission::{
     EdgeAdmission, EdgeAdmissionConfig, EdgeAdmissionSnapshot, PlaybackAdmission, PlaybackRequest,
-    DEFAULT_ADMISSION_PERCENT, DEFAULT_EGRESS_CAPACITY_BPS, DEFAULT_MAX_SESSIONS,
-    DEFAULT_MIN_SUSTAINED_SECONDS, DEFAULT_RECOVERY_PERCENT, DEFAULT_SESSION_IDLE_SECONDS,
-    DEFAULT_WINDOW_SECONDS,
+    DEFAULT_ADMISSION_PERCENT, DEFAULT_MAX_SESSIONS, DEFAULT_MIN_SUSTAINED_SECONDS,
+    DEFAULT_RECOVERY_PERCENT, DEFAULT_SESSION_IDLE_SECONDS, DEFAULT_WINDOW_SECONDS,
 };
 use edge_lifecycle::{
     EdgeLifecycleAction, EdgeLifecycleConfig, EdgeLifecycleNode, EdgeLifecyclePlanner,
@@ -79,10 +78,12 @@ use playlists::multivariant::{
     is_valid_pathway_id, ContentSteering, MultivariantPlaylist, VariantStream,
 };
 #[cfg(test)]
-use playlists::tail_bundle::decode_tail_bundle;
 use playlists::tail_bundle::{
-    encode_tail_bundle, encode_tail_bundle_stream_frame, TailBundleEntry, MAX_TAIL_BUNDLE_ENTRIES,
-    TAIL_BUNDLE_CONTENT_TYPE, TAIL_BUNDLE_STREAM_CONTENT_TYPE,
+    decode_tail_bundle, decode_tail_bundle_stream_frame, encode_tail_bundle_stream_frame,
+};
+use playlists::tail_bundle::{
+    encode_tail_bundle, TailBundleEntry, MAX_TAIL_BUNDLE_ENTRIES, MAX_TAIL_BUNDLE_PAYLOAD_BYTES,
+    TAIL_BUNDLE_CONTENT_TYPE, TAIL_BUNDLE_MAGIC, TAIL_BUNDLE_STREAM_CONTENT_TYPE,
 };
 use playlists::Options as CacheOptions;
 use raptorq_datagram_fec::{
@@ -667,6 +668,10 @@ const AUDIO_EPOCH_SUBSCRIPTION_V2_PREFIX: &[u8] = b"WAVEY-AUDIO-EPOCH/2 ";
 const WEBTRANSPORT_PUBLISH_AUTH_PREFIX: &[u8] = b"WAVEY-PUBLISH-AUTH/1 ";
 const WEBTRANSPORT_ADMIN_AUTH_PREFIX: &[u8] = b"WAVEY-ADMIN-AUTH/1 ";
 const AUDIO_EPOCH_BROADCAST_CAPACITY: usize = 8192;
+const WT_STREAM_BROADCAST_CAPACITY: usize = 4096;
+const WRQ1_SYMBOL_SIZE: u16 = 1168;
+const WRQ1_HEADER_LEN: usize = 32;
+const WRQ1_MAX_SOURCE_SYMBOLS: usize = 56_403;
 const NATIVE_AUDIO_SUBSCRIBE: &[u8] = b"WAVEY-DAW-SUBSCRIBE/1";
 const NATIVE_AUDIO_SUBSCRIBE_ACK: &[u8] = b"WAVEY-DAW-SUBSCRIBED/1";
 const NATIVE_AUDIO_SUBSCRIBE_V2_PREFIX: &[u8] = b"WAVEY-DAW-SUBSCRIBE/2 ";
@@ -683,6 +688,56 @@ const SOUNDKIT_V2_EPOCH_DURATION_MS: u64 = 5;
 struct AudioEpochDatagram {
     session_id: Option<u64>,
     bytes: Bytes,
+}
+
+/// Per-stream WebTransport datagram fanout backed by `LiveTsCache::wt_stream_channels`,
+/// paired with the legacy wildcard broadcast sender for `requested_session_id == None`
+/// subscribers and WHEP AEP1 fanout.
+#[derive(Clone)]
+struct AudioEpochFanout {
+    global: broadcast::Sender<AudioEpochDatagram>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    streams: Arc<DashMap<u64, broadcast::Sender<AudioEpochDatagram>>>,
+}
+
+impl AudioEpochFanout {
+    fn new(
+        global: broadcast::Sender<AudioEpochDatagram>,
+        streams: Arc<DashMap<u64, broadcast::Sender<AudioEpochDatagram>>>,
+    ) -> Self {
+        Self { global, streams }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn send(
+        &self,
+        datagram: AudioEpochDatagram,
+    ) -> std::result::Result<usize, broadcast::error::SendError<AudioEpochDatagram>> {
+        let mut delivered = 0usize;
+        if let Some(sid) = datagram.session_id {
+            if let Some(tx) = self.streams.get(&sid) {
+                if tx.receiver_count() > 0 {
+                    if let Ok(n) = tx.send(datagram.clone()) {
+                        delivered += n;
+                    }
+                }
+            }
+        }
+        if self.global.receiver_count() > 0 {
+            if let Ok(n) = self.global.send(datagram.clone()) {
+                delivered += n;
+            }
+        }
+        if delivered > 0 {
+            Ok(delivered)
+        } else {
+            Err(broadcast::error::SendError(datagram))
+        }
+    }
+
+    fn subscribe_wildcard(&self) -> broadcast::Receiver<AudioEpochDatagram> {
+        self.global.subscribe()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1216,7 +1271,8 @@ impl LiveSlotPayload {
                     .metadata()
                     .get("payload-format")
                     .is_some_and(|format| format.as_slice() == b"opaque-part-v1");
-            let object_payload = Bytes::copy_from_slice(object.payload());
+            let object_payload =
+                av_mesh::canonical_slot::slice_envelope_payload(&payload, object.payload());
             return match object.kind() {
                 ObjectKind::Media if is_fmp4 && is_fmp4_slot => {
                     Self::decode_fmp4_slot(object_payload).unwrap_or(Self::Invalid)
@@ -1949,6 +2005,19 @@ struct Args {
     /// and counted every part since as missing.
     #[arg(long, env = "NEEDLETAIL_RELAY_DEMAND_RENDITIONS", default_value = "")]
     relay_demand_renditions: fast_plane::demand::RenditionGroups,
+
+    /// Strict rendition demand gating: when `true` (default), a fresh `RLD1`
+    /// report requesting no rendition of a configured group (including an empty
+    /// report from an idle 0-viewer distributor) holds back all renditions of
+    /// that group instead of flooding every rendition. Missing/stale reports
+    /// still fail open.
+    #[arg(
+        long,
+        env = "NEEDLETAIL_RELAY_DEMAND_STRICT",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    relay_demand_strict: bool,
 
     /// Wave 7 item 5: report this node's demand to its relay parents every
     /// 250 ms (RLD1: the streams that its cache-mesh children lease, that
@@ -3788,7 +3857,7 @@ struct Args {
     #[arg(
         long,
         env = "NEEDLETAIL_EDGE_EGRESS_CAPACITY_BPS",
-        default_value_t = DEFAULT_EGRESS_CAPACITY_BPS
+        default_value_t = edge_admission::default_egress_capacity_bps()
     )]
     egress_capacity_bps: u64,
 
@@ -4855,6 +4924,7 @@ async fn main() -> Result<()> {
         forwarder.set_repair_lane_burst_copy(args.relay_repair_lane_burst_copy);
         forwarder.set_warm_hold_us(args.relay_media_deadline_us());
         forwarder.set_demand_groups(args.relay_demand_renditions.clone());
+        forwarder.set_demand_strict(args.relay_demand_strict);
         fast_path_report.record_relay_forward_sockets(
             forwarder.socket_groups.len(),
             forwarder.shared_socket_count(),
@@ -5277,9 +5347,11 @@ async fn main() -> Result<()> {
                             }
                             recv = epoch_rx.recv() => match recv {
                                 Ok(datagram) => {
-                                    // WRQ1 4K objects are fanned out directly to WHEP and WebTransport
-                                    // in `emit_wrq1_object`; skip here to avoid duplicating them.
-                                    if datagram.bytes.starts_with(b"WRQ1") {
+                                    // WRQ1/WSK2 objects are fanned out directly to WHEP and WebTransport
+                                    // in `broadcast_webrtc_media`; skip here to avoid duplicating them.
+                                    if datagram.bytes.starts_with(b"WRQ1")
+                                        || datagram.bytes.starts_with(b"WSK2")
+                                    {
                                         continue;
                                     }
                                     if let Some(sid) = datagram.session_id {
@@ -7470,6 +7542,9 @@ struct RelayDownstreamForwarder {
     /// `--relay-demand-renditions`: renditions held off a compiled lane
     /// whose child does not read them. Unset or empty: none.
     demand_groups: OnceLock<fast_plane::demand::RenditionGroups>,
+    /// `--relay-demand-strict`: hold back grouped renditions when a child
+    /// reports an explicit empty/unrelated fresh demand list.
+    demand_strict: AtomicBool,
     hop_journal: OnceLock<Arc<HopJournal>>,
     /// The node's part repair (4k-repair): the demand readers hand it the
     /// children's asks and loss reports.
@@ -7651,6 +7726,7 @@ impl RelayDownstreamForwarder {
             repair_lane_burst_copy: AtomicBool::new(true),
             warm_hold_us: AtomicU64::new(DEFAULT_RELAY_MEDIA_DEADLINE_MS * 1_000),
             demand_groups: OnceLock::new(),
+            demand_strict: AtomicBool::new(true),
             hop_journal: OnceLock::new(),
             part_repair: OnceLock::new(),
             #[cfg(test)]
@@ -7952,6 +8028,14 @@ impl RelayDownstreamForwarder {
 
     fn demand_groups(&self) -> Option<&fast_plane::demand::RenditionGroups> {
         self.demand_groups.get().filter(|groups| !groups.is_empty())
+    }
+
+    fn set_demand_strict(&self, strict: bool) {
+        self.demand_strict.store(strict, Ordering::Relaxed);
+    }
+
+    fn demand_strict(&self) -> bool {
+        self.demand_strict.load(Ordering::Relaxed)
     }
 
     /// The streams that the compiled children report fresh demand for;
@@ -9087,6 +9171,7 @@ async fn run_udp_fec_ingest(
                     &buf[..len],
                     &mut audio_block_sessions,
                     audio_epochs.as_ref(),
+                    Some(cache.wt_stream_channels.as_ref()),
                     relay_forwarder.as_deref(),
                     Some((&socket, &native_audio_relay)),
                 ).await {
@@ -9123,6 +9208,7 @@ async fn run_udp_fec_ingest(
                     &relay_secondary_buf[..len],
                     &mut audio_block_sessions,
                     audio_epochs.as_ref(),
+                    Some(cache.wt_stream_channels.as_ref()),
                     relay_forwarder.as_deref(),
                     Some((&socket, &native_audio_relay)),
                 ).await {
@@ -9283,6 +9369,7 @@ async fn process_relay_audio_epoch_datagram(
     datagram: &[u8],
     block_sessions: &mut HashMap<u32, (u64, Instant)>,
     audio_epochs: Option<&broadcast::Sender<AudioEpochDatagram>>,
+    wt_streams: Option<&DashMap<u64, broadcast::Sender<AudioEpochDatagram>>>,
     relay_forwarder: Option<&RelayDownstreamForwarder>,
     native_audio_relay: Option<(&UdpSocket, &NativeAudioRelay)>,
 ) -> bool {
@@ -9291,10 +9378,15 @@ async fn process_relay_audio_epoch_datagram(
     }
 
     let audio_epoch_receivers = audio_epochs.map_or(0, broadcast::Sender::receiver_count);
+    let has_wt_stream_receivers = wt_streams.is_some_and(|streams| !streams.is_empty());
     let has_native_audio_subscriptions = native_audio_relay
         .as_ref()
         .is_some_and(|(_, relay)| relay.has_subscriptions());
-    if relay_forwarder.is_none() && audio_epoch_receivers == 0 && !has_native_audio_subscriptions {
+    if relay_forwarder.is_none()
+        && audio_epoch_receivers == 0
+        && !has_wt_stream_receivers
+        && !has_native_audio_subscriptions
+    {
         // A leaf with no live audio consumer cannot use this datagram. Consume
         // the AEP1 lane without parsing, allocating, or retaining session state;
         // relays and active subscribers still take the validated path below.
@@ -9337,11 +9429,28 @@ async fn process_relay_audio_epoch_datagram(
     if let Some(forwarder) = relay_forwarder {
         forwarder.forward(datagram, role, None).await;
     }
-    if let Some(audio_epochs) = audio_epochs {
-        let _ = audio_epochs.send(AudioEpochDatagram {
-            session_id,
-            bytes: Bytes::copy_from_slice(datagram),
-        });
+    let stream_tx = session_id.and_then(|sid| {
+        wt_streams
+            .and_then(|streams| streams.get(&sid))
+            .filter(|tx| tx.receiver_count() > 0)
+            .map(|tx| tx.value().clone())
+    });
+    if stream_tx.is_some() || audio_epoch_receivers > 0 {
+        let payload = Bytes::copy_from_slice(datagram);
+        if let Some(tx) = stream_tx {
+            let _ = tx.send(AudioEpochDatagram {
+                session_id,
+                bytes: payload.clone(),
+            });
+        }
+        if audio_epoch_receivers > 0 {
+            if let Some(audio_epochs) = audio_epochs {
+                let _ = audio_epochs.send(AudioEpochDatagram {
+                    session_id,
+                    bytes: payload,
+                });
+            }
+        }
         debug!(
             peer = %peer,
             ?session_id,
@@ -9802,10 +9911,19 @@ async fn run_udp_media_fec_ingest(
                     });
                     native_audio_relay.forward(&socket, &buf[..len], session_id);
                     let receivers = audio_epochs.receiver_count();
-                    let _ = audio_epochs.send(AudioEpochDatagram {
-                        session_id,
-                        bytes: Bytes::copy_from_slice(&buf[..len]),
-                    });
+                    let stream_tx = session_id.and_then(|sid| cache.wt_stream_sender(sid));
+                    if stream_tx.is_some() || receivers > 0 {
+                        let bytes = Bytes::copy_from_slice(&buf[..len]);
+                        if let Some(tx) = stream_tx {
+                            let _ = tx.send(AudioEpochDatagram {
+                                session_id,
+                                bytes: bytes.clone(),
+                            });
+                        }
+                        if receivers > 0 {
+                            let _ = audio_epochs.send(AudioEpochDatagram { session_id, bytes });
+                        }
+                    }
                     debug!(
                         peer = %peer,
                         ?session_id,
@@ -10296,7 +10414,9 @@ struct LiveTsCache {
     webrtc_whep: OnceLock<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
     webrtc_demand: OnceLock<PlaylistDemand>,
     wt_datagrams: OnceLock<broadcast::Sender<AudioEpochDatagram>>,
+    wt_stream_channels: Arc<DashMap<u64, broadcast::Sender<AudioEpochDatagram>>>,
     wt_subscribers: Arc<AtomicU64>,
+    wt_wildcard_subscribers: Arc<AtomicU64>,
     /// The node's memory guard: a new video playlist is refused above its
     /// soft limit. Unset (tests), nothing is refused.
     memory_guard: OnceLock<Arc<av_mesh::mem_guard::Guard>>,
@@ -10454,7 +10574,9 @@ impl LiveTsCache {
             webrtc_whep: OnceLock::new(),
             webrtc_demand: OnceLock::new(),
             wt_datagrams: OnceLock::new(),
+            wt_stream_channels: Arc::new(DashMap::new()),
             wt_subscribers: Arc::new(AtomicU64::new(0)),
+            wt_wildcard_subscribers: Arc::new(AtomicU64::new(0)),
             memory_guard: OnceLock::new(),
             node_runtime: tokio::runtime::Handle::try_current().ok(),
             pull_gate: Arc::default(),
@@ -11849,6 +11971,8 @@ impl LiveTsCache {
                 encode_canonical_live_slot(stream_id, &object, payload, media_kind)?
             };
             let cached_bytes = cached_payload.len();
+            let cached_for_rtc = (reboxed_audio.is_none() && self.has_realtime_peers_for(stream_id))
+                .then(|| cached_payload.clone());
             // One handle serves the whole commit: the gap release, the write,
             // its time and the late-part check. The commit lock keeps the
             // stream from being retired or restarted under it. A stream's
@@ -11914,22 +12038,33 @@ impl LiveTsCache {
                         self.journal_watermark_advance(stream_id, before, after, seq, committed_us);
                     }
                 }
-                let init_for_rtc = self
-                    .state
-                    .read()
-                    .await
-                    .stream_inits
-                    .get(&stream_id)
-                    .cloned();
-                self.broadcast_webrtc_media(
-                    stream_id,
-                    seq,
-                    object_published_unix_us(&object).unwrap_or(committed_us),
-                    now_ms,
-                    object.is_keyframe(),
-                    init_for_rtc,
-                    object.payload(),
-                );
+                if self.has_realtime_peers_for(stream_id) {
+                    let init_for_rtc = self
+                        .state
+                        .read()
+                        .await
+                        .stream_inits
+                        .get(&stream_id)
+                        .cloned();
+                    let rtc_payload = cached_for_rtc
+                        .and_then(|slot| {
+                            av_mesh::canonical_slot::decode_canonical_live_slot(
+                                &slot,
+                                Some(stream_id),
+                            )
+                            .map(|view| view.media)
+                        })
+                        .unwrap_or_else(|| Bytes::copy_from_slice(object.payload()));
+                    self.broadcast_webrtc_media(
+                        stream_id,
+                        seq,
+                        object_published_unix_us(&object).unwrap_or(committed_us),
+                        now_ms,
+                        object.is_keyframe(),
+                        init_for_rtc,
+                        rtc_payload,
+                    );
+                }
             }
 
             let mut state = self.state.write().await;
@@ -12154,13 +12289,10 @@ impl LiveTsCache {
         // record. That rendering lacks the entry, so it must not be reused.
         self.invalidate_cached_playlist(stream_id);
         self.notify_part_update(stream_id, sequence);
-        let has_whep_peers = self
-            .webrtc_whep
-            .get()
-            .is_some_and(|w| w.hub().stream_peer_count(&stream_id.to_string()) > 0);
-        let has_wt_peers = self.wt_subscribers.load(Ordering::Relaxed) > 0;
-        if has_whep_peers || has_wt_peers {
-            if let Some(slot) = av_mesh::canonical_slot::decode_canonical_live_slot(&bytes, Some(stream_id)) {
+        if self.has_realtime_peers_for(stream_id) {
+            if let Some(slot) =
+                av_mesh::canonical_slot::decode_canonical_live_slot(&bytes, Some(stream_id))
+            {
                 let pub_us = record
                     .published_unix_us
                     .or(committed_unix_us)
@@ -12178,11 +12310,51 @@ impl LiveTsCache {
                     now_ms,
                     record.keyframe,
                     init_for_rtc,
-                    &slot.media,
+                    slot.media,
                 );
             }
         }
         Some(record)
+    }
+
+    fn wt_subscriber_count(&self) -> u64 {
+        self.wt_subscribers.load(Ordering::Relaxed)
+    }
+
+    fn has_wt_subscribers_for(&self, stream_id: u64) -> bool {
+        self.wt_wildcard_subscribers.load(Ordering::Relaxed) > 0
+            || self
+                .wt_stream_channels
+                .get(&stream_id)
+                .is_some_and(|tx| tx.receiver_count() > 0)
+    }
+
+    fn has_realtime_peers_for(&self, stream_id: u64) -> bool {
+        self.has_wt_subscribers_for(stream_id)
+            || self
+                .webrtc_whep
+                .get()
+                .is_some_and(|w| w.hub().stream_peer_count(&stream_id.to_string()) > 0)
+    }
+
+    fn wt_stream_sender(&self, stream_id: u64) -> Option<broadcast::Sender<AudioEpochDatagram>> {
+        self.wt_stream_channels
+            .get(&stream_id)
+            .filter(|tx| tx.receiver_count() > 0)
+            .map(|tx| tx.value().clone())
+    }
+
+    fn wt_wildcard_sender(&self) -> Option<broadcast::Sender<AudioEpochDatagram>> {
+        (self.wt_wildcard_subscribers.load(Ordering::Relaxed) > 0)
+            .then(|| self.wt_datagrams.get().cloned())
+            .flatten()
+    }
+
+    fn subscribe_wt_stream(&self, stream_id: u64) -> broadcast::Receiver<AudioEpochDatagram> {
+        self.wt_stream_channels
+            .entry(stream_id)
+            .or_insert_with(|| broadcast::channel(WT_STREAM_BROADCAST_CAPACITY).0)
+            .subscribe()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12194,7 +12366,7 @@ impl LiveTsCache {
         now_ms: u64,
         is_keyframe: bool,
         init_segment: Option<Bytes>,
-        raw: &[u8],
+        raw: Bytes,
     ) {
         let stream_key = stream_id.to_string();
         let whep = self
@@ -12202,10 +12374,9 @@ impl LiveTsCache {
             .get()
             .filter(|w| w.hub().stream_peer_count(&stream_key) > 0)
             .cloned();
-        let wt_tx = (self.wt_subscribers.load(Ordering::Relaxed) > 0)
-            .then(|| self.wt_datagrams.get().cloned())
-            .flatten();
-        if whep.is_none() && wt_tx.is_none() {
+        let wt_stream_tx = self.wt_stream_sender(stream_id);
+        let wt_wildcard_tx = self.wt_wildcard_sender();
+        if whep.is_none() && wt_stream_tx.is_none() && wt_wildcard_tx.is_none() {
             return;
         }
         // Skip historical warm-cache backfill parts (> 500 ms old) so live UDP/QUIC
@@ -12221,27 +12392,66 @@ impl LiveTsCache {
         }
 
         // Unwrap AVFMP4S1 slot envelope (or raw moof/styp fMP4) so 4K/video fMP4 parts
-        // are RaptorQ-encoded into QUIC/UDP-MTU WRQ1 datagrams (1024 B symbol + 32 B header
-        // = 1056 B, safely inside 1200 B QUIC datagram MTU; K source + ~12% proactive repair).
-        let decoded_slot = LiveSlotPayload::decode(Bytes::copy_from_slice(raw));
-        let media_slice = decoded_slot.media();
+        // are RaptorQ-encoded into QUIC/UDP-MTU WRQ1 datagrams (1168 B symbol + 32 B header
+        // = 1200 B exact QUIC datagram MTU; systematic symbols emitted immediately, followed
+        // by ~16% proactive repair symbols computed off-thread without sleeping).
+        let raw_for_wsk2 = raw.clone();
+        let decoded_slot = LiveSlotPayload::decode(raw);
+        let media_bytes = decoded_slot.media();
         let looks_like_fmp4 = decoded_slot.media_kind() == LiveMediaKind::Fmp4
-            || (media_slice.len() >= 8
-                && (&media_slice[4..8] == b"moof" || &media_slice[4..8] == b"styp"));
+            || (media_bytes.len() >= 8
+                && (&media_bytes[4..8] == b"moof" || &media_bytes[4..8] == b"styp"));
         if looks_like_fmp4 {
-            let media_bytes = media_slice;
-            let resolved_init = decoded_slot.init().or(init_segment);
+            let resolved_init = decoded_slot
+                .init()
+                .or(init_segment)
+                .filter(|init| !init.is_empty());
             let send_init = is_keyframe || seq.is_multiple_of(5);
-            tokio::task::spawn_blocking(move || {
-                const WRQ1_SYMBOL_SIZE: u16 = 1024;
-                if send_init {
-                    if let Some(init) = resolved_init {
-                        if !init.is_empty() {
-                            emit_wrq1_object(
-                                whep.as_deref(),
-                                wt_tx.as_ref(),
-                                stream_id,
-                                &stream_key,
+            let init_for_repair = if send_init {
+                if let Some(ref init) = resolved_init {
+                    emit_wrq1_systematic(
+                        whep.as_deref(),
+                        wt_stream_tx.as_ref(),
+                        wt_wildcard_tx.as_ref(),
+                        stream_id,
+                        &stream_key,
+                        1,
+                        0,
+                        pub_us,
+                        false,
+                        WRQ1_SYMBOL_SIZE,
+                        init,
+                    );
+                }
+                resolved_init
+            } else {
+                None
+            };
+            let k = emit_wrq1_systematic(
+                whep.as_deref(),
+                wt_stream_tx.as_ref(),
+                wt_wildcard_tx.as_ref(),
+                stream_id,
+                &stream_key,
+                2,
+                seq,
+                pub_us,
+                is_keyframe,
+                WRQ1_SYMBOL_SIZE,
+                &media_bytes,
+            );
+            let media_repair = if k > 0 { wrq1_repair_count(k) } else { 0 };
+            if (init_for_repair.is_some() || media_repair > 0)
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                tokio::spawn(async move {
+                    let Ok(_permit) = wrq1_repair_semaphore().acquire().await else {
+                        return;
+                    };
+                    let repair_packets = tokio::task::spawn_blocking(move || {
+                        let mut packets = Vec::new();
+                        if let Some(init) = init_for_repair {
+                            packets.extend(compute_wrq1_repair_packets(
                                 1,
                                 0,
                                 pub_us,
@@ -12249,47 +12459,73 @@ impl LiveTsCache {
                                 WRQ1_SYMBOL_SIZE,
                                 2,
                                 &init,
-                            );
+                            ));
+                        }
+                        if media_repair > 0 {
+                            packets.extend(compute_wrq1_repair_packets(
+                                2,
+                                seq,
+                                pub_us,
+                                is_keyframe,
+                                WRQ1_SYMBOL_SIZE,
+                                media_repair,
+                                &media_bytes,
+                            ));
+                        }
+                        packets
+                    })
+                    .await
+                    .unwrap_or_default();
+                    drop(_permit);
+                    for (idx, pkt) in repair_packets.into_iter().enumerate() {
+                        send_wrq1_datagram(
+                            whep.as_deref(),
+                            wt_stream_tx.as_ref(),
+                            wt_wildcard_tx.as_ref(),
+                            stream_id,
+                            &stream_key,
+                            pkt,
+                        );
+                        if idx > 0 && idx % 32 == 0 {
+                            tokio::task::yield_now().await;
                         }
                     }
-                }
-                let k = media_bytes.len().div_ceil(usize::from(WRQ1_SYMBOL_SIZE));
-                let repair = ((k * 12).div_ceil(100)).clamp(2, 16) as u32;
-                emit_wrq1_object(
-                    whep.as_deref(),
-                    wt_tx.as_ref(),
-                    stream_id,
-                    &stream_key,
-                    2,
-                    seq,
-                    pub_us,
-                    is_keyframe,
-                    WRQ1_SYMBOL_SIZE,
-                    repair,
-                    &media_bytes,
-                );
-            });
+                });
+            }
             return;
         }
 
-        let mut pkt = BytesMut::with_capacity(20 + raw.len());
+        let mut pkt = BytesMut::with_capacity(20 + raw_for_wsk2.len());
         pkt.extend_from_slice(b"WSK2");
         pkt.put_u64(seq);
         pkt.put_u64(pub_us);
-        pkt.extend_from_slice(raw);
+        pkt.extend_from_slice(&raw_for_wsk2);
         let frozen = pkt.freeze();
-        if let Some(whep) = whep {
-            let _ = whep.broadcast(&stream_key, frozen.clone());
-        }
-        if let Some(wt_tx) = wt_tx {
-            let _ = wt_tx.send(AudioEpochDatagram {
-                session_id: Some(stream_id),
-                bytes: frozen,
-            });
-        }
+        send_wrq1_datagram(
+            whep.as_deref(),
+            wt_stream_tx.as_ref(),
+            wt_wildcard_tx.as_ref(),
+            stream_id,
+            &stream_key,
+            frozen,
+        );
     }
 
     fn invalidate_cached_playlist(&self, stream_id: u64) {
+        if let Some(handle) = self.chunk_cache.resolve_stream(stream_id) {
+            if let Some(cached_playlist) = self.playlist_cache.get(handle.index()) {
+                let mut cached_playlist = cached_playlist
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if cached_playlist
+                    .as_ref()
+                    .is_some_and(|cached| cached.handle.stream_id() == stream_id)
+                {
+                    *cached_playlist = None;
+                }
+            }
+            return;
+        }
         for cached_playlist in &self.playlist_cache {
             let mut cached_playlist = cached_playlist
                 .write()
@@ -12864,10 +13100,11 @@ impl LiveTsCache {
 
         let next_part = available.last().copied().unwrap_or(0) + 1;
         let nominal_part_duration_us = u32::try_from(self.nominal_part_us()).unwrap_or(u32::MAX);
-        let (part_target_us, declared_target_us, available) = {
+        let (part_target_us, declared_target_us, existing_playlist_floor, available) = {
             let state = self.state.read().await;
             let observations = state.stream_parts.get(&stream_id);
             let declared = state.stream_declared_us.get(&stream_id).copied();
+            let existing_playlist_floor = state.stream_playlist_floor.get(&stream_id).copied();
             // A part that the cache mesh has just written has no playlist
             // entry for a moment. Listing it now would give it the nominal
             // duration of the node and no independent flag. It is listed
@@ -12925,6 +13162,7 @@ impl LiveTsCache {
             (
                 part_target_us,
                 declared.map(|(_, target_us)| u64::from(target_us)),
+                existing_playlist_floor,
                 available,
             )
         };
@@ -13020,14 +13258,20 @@ impl LiveTsCache {
             });
             // A playlist never grows at its front. The first segment that a
             // reader was shown stays the first until it leaves the window.
+            // Check the read-only floor first so steady-state renders never
+            // acquire `state.write().await`.
             if groups.len() >= 2 {
-                let mut state = self.state.write().await;
-                let first = *groups.keys().next().expect("a group");
-                let floor = *state
-                    .stream_playlist_floor
-                    .entry(stream_id)
-                    .or_insert(first);
-                drop(state);
+                let floor = match existing_playlist_floor {
+                    Some(floor) => floor,
+                    None => {
+                        let first = *groups.keys().next().expect("a group");
+                        let mut state = self.state.write().await;
+                        *state
+                            .stream_playlist_floor
+                            .entry(stream_id)
+                            .or_insert(first)
+                    }
+                };
                 groups.retain(|segment_id, _group| *segment_id >= floor);
             }
         } else if keyframe_aligned_segments {
@@ -13251,6 +13495,38 @@ impl LiveTsCache {
             "#EXT-X-PRELOAD-HINT:TYPE=PART,URI=\"part{next_part}.{extension}\"\n"
         ));
         self.cache_playlist(handle, version, out)
+    }
+
+    /// Compute a stream's `(msn, part)` for `#EXT-X-RENDITION-REPORT` in O(1)
+    /// directly from its latest stamped part metadata, falling back to full
+    /// playlist rendering only for unstamped streams.
+    async fn playlist_last_position_for_stream_id(&self, stream_id: u64) -> Option<(u64, u64)> {
+        let last = self
+            .chunk_cache
+            .resolve_stream(stream_id)
+            .and_then(|handle| self.chunk_cache.last_for_handle(handle))? as u64;
+        let fast = {
+            let state = self.state.read().await;
+            let parts = state.stream_parts.get(&stream_id)?;
+            let part = parts.get(&last)?;
+            let media_kind = state
+                .stream_media_kinds
+                .get(&stream_id)
+                .copied()
+                .unwrap_or(LiveMediaKind::Fmp4);
+            if media_kind == LiveMediaKind::Fmp4 && !state.stream_inits.contains_key(&stream_id) {
+                return None;
+            }
+            match (part.fmp4_segment_id, part.stamped_part) {
+                (Some(msn), Some(part_index)) => Some((msn, u64::from(part_index))),
+                _ => None,
+            }
+        };
+        if fast.is_some() {
+            return fast;
+        }
+        let other = self.playlist_for_stream_id(stream_id).await;
+        playlist_last_position(&other)
     }
 
     fn cached_playlist(&self, handle: StreamHandle, version: u64) -> Option<String> {
@@ -13935,12 +14211,12 @@ impl LiveTsCache {
         Some((start_sequence, end_sequence, body.freeze(), None))
     }
 
-    async fn next_part_bundle_after_blocking_for_stream_ids(
+    async fn next_part_bundle_entries_after_blocking_for_stream_ids(
         &self,
         stream_ids: &[u64],
         start_sequence: u64,
         part_count: usize,
-    ) -> Option<Bytes> {
+    ) -> Option<Vec<TailBundleEntry>> {
         if stream_ids.is_empty() || stream_ids.len() > MAX_TAIL_BUNDLE_ENTRIES {
             return None;
         }
@@ -13983,6 +14259,22 @@ impl LiveTsCache {
             )
             .collect::<Vec<_>>();
         drop(state);
+        Some(entries)
+    }
+
+    async fn next_part_bundle_after_blocking_for_stream_ids(
+        &self,
+        stream_ids: &[u64],
+        start_sequence: u64,
+        part_count: usize,
+    ) -> Option<Bytes> {
+        let entries = self
+            .next_part_bundle_entries_after_blocking_for_stream_ids(
+                stream_ids,
+                start_sequence,
+                part_count,
+            )
+            .await?;
         encode_tail_bundle(&entries).ok()
     }
 
@@ -22594,11 +22886,20 @@ async fn connect_telemetry_peer(
 }
 
 #[derive(Clone)]
+struct CachedRenditionPlaylist {
+    version: u64,
+    sibling_hash: u64,
+    body: String,
+    plain: Bytes,
+    gzip: Option<Bytes>,
+}
+
+#[derive(Clone)]
 struct AppRouter {
     cache: Arc<LiveTsCache>,
     llhls_default_tail_parts: usize,
     mesh: Arc<CacheMeshHandle>,
-    audio_epochs: broadcast::Sender<AudioEpochDatagram>,
+    audio_epochs: AudioEpochFanout,
     mesh_transport: MeshTransportConfigSnapshot,
     node: MeshNode,
     cache_mesh_role: CacheMeshRole,
@@ -22612,6 +22913,9 @@ struct AppRouter {
     hls_failover_bandwidth_bps: u64,
     hls_renditions: Arc<HlsRenditionCatalog>,
     hls_rendition_stale_ms: u64,
+    /// Post-rendition-report playlist cache (`plain` + `gzip`) keyed by
+    /// `stream_id` and validated against `(version, sibling_versions_hash)`.
+    rendition_playlist_cache: Arc<DashMap<u64, CachedRenditionPlaylist>>,
     /// Silence of every parent after which this edge sends its readers
     /// away. `None` holds requests whatever the parents do.
     parents_silent_after: Option<Duration>,
@@ -22714,10 +23018,122 @@ struct AppRouter {
     admin_routes_mode: AdminRoutesMode,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_wrq1_object(
+fn wrq1_repair_count(k: usize) -> u32 {
+    ((k * 16).div_ceil(100)).clamp(2, 128) as u32
+}
+
+fn wrq1_repair_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    static SEM: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| {
+        let permits = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4)
+            .clamp(2, 16);
+        Arc::new(tokio::sync::Semaphore::new(permits))
+    })
+}
+
+fn wrq1_encoding_plan(k: u16) -> Arc<raptorq::SourceBlockEncodingPlan> {
+    const MAX_PLANS: usize = 512;
+    struct PlanCache {
+        plans: HashMap<u16, Arc<raptorq::SourceBlockEncodingPlan>>,
+        order: VecDeque<u16>,
+    }
+    static CACHE: OnceLock<StdMutex<PlanCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        StdMutex::new(PlanCache {
+            plans: HashMap::with_capacity(MAX_PLANS),
+            order: VecDeque::with_capacity(MAX_PLANS),
+        })
+    });
+    if let Some(plan) = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .plans
+        .get(&k)
+        .cloned()
+    {
+        return plan;
+    }
+    let plan = Arc::new(raptorq::SourceBlockEncodingPlan::generate(k));
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.plans.get(&k).cloned() {
+        return existing;
+    }
+    while guard.order.len() >= MAX_PLANS {
+        if let Some(old) = guard.order.pop_front() {
+            guard.plans.remove(&old);
+        }
+    }
+    guard.plans.insert(k, Arc::clone(&plan));
+    guard.order.push_back(k);
+    plan
+}
+
+fn send_wrq1_datagram(
     whep: Option<&av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>,
-    wt_tx: Option<&broadcast::Sender<AudioEpochDatagram>>,
+    wt_stream_tx: Option<&broadcast::Sender<AudioEpochDatagram>>,
+    wt_wildcard_tx: Option<&broadcast::Sender<AudioEpochDatagram>>,
+    stream_id: u64,
+    stream_key: &str,
+    frozen: Bytes,
+) {
+    if let Some(w) = whep {
+        let _ = w.broadcast(stream_key, frozen.clone());
+    }
+    if let Some(tx) = wt_stream_tx {
+        let _ = tx.send(AudioEpochDatagram {
+            session_id: Some(stream_id),
+            bytes: frozen.clone(),
+        });
+    }
+    if let Some(tx) = wt_wildcard_tx {
+        let _ = tx.send(AudioEpochDatagram {
+            session_id: Some(stream_id),
+            bytes: frozen,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_wrq1_packet(
+    kind: u8,
+    base_flags: u8,
+    is_repair: bool,
+    symbol_size: u16,
+    seq: u64,
+    pub_us: u64,
+    transfer_len: u32,
+    esi: u32,
+    data: &[u8],
+) -> Bytes {
+    let t = usize::from(symbol_size);
+    let mut pkt = BytesMut::with_capacity(WRQ1_HEADER_LEN + t);
+    pkt.extend_from_slice(b"WRQ1");
+    pkt.put_u8(kind);
+    pkt.put_u8(base_flags | if is_repair { 2 } else { 0 });
+    pkt.put_u16(symbol_size);
+    pkt.put_u64(seq);
+    pkt.put_u64(pub_us);
+    pkt.put_u32(transfer_len);
+    pkt.put_u32(esi);
+    pkt.extend_from_slice(data);
+    if data.len() < t {
+        pkt.put_bytes(0, t - data.len());
+    }
+    pkt.freeze()
+}
+
+/// Emit all `K` systematic WRQ1 source packets immediately by slicing `payload`
+/// directly before any RaptorQ matrix construction. Returns `K` (or `0` if empty
+/// or exceeding single-block RFC 6330 bounds).
+#[allow(clippy::too_many_arguments)]
+fn emit_wrq1_systematic(
+    whep: Option<&av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>,
+    wt_stream_tx: Option<&broadcast::Sender<AudioEpochDatagram>>,
+    wt_wildcard_tx: Option<&broadcast::Sender<AudioEpochDatagram>>,
     stream_id: u64,
     stream_key: &str,
     kind: u8,
@@ -22725,17 +23141,68 @@ fn emit_wrq1_object(
     pub_us: u64,
     is_keyframe: bool,
     symbol_size: u16,
-    repair_symbols: u32,
     payload: &[u8],
-) {
+) -> usize {
     let Ok(transfer_len) = u32::try_from(payload.len()) else {
-        return;
+        return 0;
     };
     if transfer_len == 0 || symbol_size == 0 {
-        return;
+        return 0;
     }
     let t = usize::from(symbol_size);
     let k = payload.len().div_ceil(t);
+    if k == 0 || k > WRQ1_MAX_SOURCE_SYMBOLS {
+        return 0;
+    }
+    let base_flags: u8 = if is_keyframe { 1 } else { 0 };
+    for esi in 0..k {
+        let off = esi * t;
+        let end = (off + t).min(payload.len());
+        let pkt = build_wrq1_packet(
+            kind,
+            base_flags,
+            false,
+            symbol_size,
+            seq,
+            pub_us,
+            transfer_len,
+            esi as u32,
+            &payload[off..end],
+        );
+        send_wrq1_datagram(whep, wt_stream_tx, wt_wildcard_tx, stream_id, stream_key, pkt);
+    }
+    k
+}
+
+/// Compute WRQ1 RaptorQ repair packets using the process-wide cached
+/// `SourceBlockEncodingPlan`. Pure CPU work with zero sleeps.
+#[allow(clippy::too_many_arguments)]
+fn compute_wrq1_repair_packets(
+    kind: u8,
+    seq: u64,
+    pub_us: u64,
+    is_keyframe: bool,
+    symbol_size: u16,
+    repair_symbols: u32,
+    payload: &[u8],
+) -> Vec<Bytes> {
+    if repair_symbols == 0 || symbol_size == 0 {
+        return Vec::new();
+    }
+    let Ok(transfer_len) = u32::try_from(payload.len()) else {
+        return Vec::new();
+    };
+    if transfer_len == 0 {
+        return Vec::new();
+    }
+    let t = usize::from(symbol_size);
+    let k = payload.len().div_ceil(t);
+    if k == 0 || k > WRQ1_MAX_SOURCE_SYMBOLS {
+        return Vec::new();
+    }
+    let Ok(k_u16) = u16::try_from(k) else {
+        return Vec::new();
+    };
     let padded_len = k * t;
     let oti = raptorq::ObjectTransmissionInformation::new(
         u64::from(transfer_len),
@@ -22747,50 +23214,27 @@ fn emit_wrq1_object(
     let mut padded = Vec::with_capacity(padded_len);
     padded.extend_from_slice(payload);
     padded.resize(padded_len, 0);
-    let encoder = raptorq::SourceBlockEncoder::new(0, &oti, &padded);
+    let plan = wrq1_encoding_plan(k_u16);
+    let encoder = raptorq::SourceBlockEncoder::with_encoding_plan(0, &oti, &padded, &plan);
     let base_flags: u8 = if is_keyframe { 1 } else { 0 };
-    let mut sent = 0usize;
-
-    let mut send_pkt = |esi: u32, is_repair: bool, data: &[u8]| {
-        let mut pkt = BytesMut::with_capacity(32 + data.len());
-        pkt.extend_from_slice(b"WRQ1");
-        pkt.put_u8(kind);
-        pkt.put_u8(base_flags | if is_repair { 2 } else { 0 });
-        pkt.put_u16(symbol_size);
-        pkt.put_u64(seq);
-        pkt.put_u64(pub_us);
-        pkt.put_u32(transfer_len);
-        pkt.put_u32(esi);
-        pkt.extend_from_slice(data);
-        let frozen = pkt.freeze();
-        if let Some(w) = whep {
-            let _ = w.broadcast(stream_key, frozen.clone());
-        }
-        if let Some(tx) = wt_tx {
-            let _ = tx.send(AudioEpochDatagram {
-                session_id: Some(stream_id),
-                bytes: frozen,
-            });
-        }
-        sent += 1;
-        // Gently micro-pace every 8 datagrams (~120us) so 60-180 pkt 4K frames
-        // spread across ~1-2.5ms without overwhelming kernel UDP or SCTP buffers.
-        if sent.is_multiple_of(8) {
-            std::thread::sleep(Duration::from_micros(120));
-        }
-    };
-
-    for sp in encoder.source_packets() {
-        let esi = sp.payload_id().encoding_symbol_id();
-        send_pkt(esi, false, sp.data());
-    }
-    if repair_symbols > 0 {
-        let k = payload.len().div_ceil(usize::from(symbol_size)) as u32;
-        for rp in encoder.repair_packets(k, repair_symbols) {
+    encoder
+        .repair_packets(k as u32, repair_symbols)
+        .into_iter()
+        .map(|rp| {
             let esi = rp.payload_id().encoding_symbol_id();
-            send_pkt(esi, true, rp.data());
-        }
-    }
+            build_wrq1_packet(
+                kind,
+                base_flags,
+                true,
+                symbol_size,
+                seq,
+                pub_us,
+                transfer_len,
+                esi,
+                rp.data(),
+            )
+        })
+        .collect()
 }
 
 #[derive(Clone)]
@@ -23227,6 +23671,8 @@ impl AppRouter {
     ) -> Self {
         // The router's mesh is the one whose hello says this node drains.
         lifecycle.attach_mesh(&mesh);
+        let audio_epochs =
+            AudioEpochFanout::new(audio_epochs, Arc::clone(&cache.wt_stream_channels));
         Self {
             cache,
             llhls_default_tail_parts,
@@ -23245,6 +23691,7 @@ impl AppRouter {
             hls_failover_bandwidth_bps: hls_failover_bandwidth_bps.max(1),
             hls_renditions: Arc::new(HlsRenditionCatalog::default()),
             hls_rendition_stale_ms: DEFAULT_HLS_RENDITION_STALE_MS,
+            rendition_playlist_cache: Arc::new(DashMap::new()),
             parents_silent_after: None,
             region_silence_fresh_ms: None,
             liveness: Arc::new(LivenessCache::new(DEFAULT_EDGE_LIVENESS_CACHE_US)),
@@ -24497,7 +24944,11 @@ impl AppRouter {
             .as_ref()
             .map(|c| c.hls_sessions)
             .unwrap_or(edge_load_snap.active_playback_sessions);
-        let webrtc_sessions = 0u64;
+        let webrtc_sessions = self
+            .webrtc_whep
+            .as_ref()
+            .map_or(0, |w| w.hub().peer_count() as u64);
+        let webtransport_sessions = self.cache.wt_subscriber_count();
         let egress_bps = client_udp
             .as_ref()
             .map(|c| c.egress_observed_bps)
@@ -24543,10 +24994,10 @@ impl AppRouter {
             "media": {
                 "streams": streams,
                 "clients": {
-                    "total": udp_subs + hls_sessions + webrtc_sessions,
+                    "total": udp_subs + hls_sessions + webrtc_sessions + webtransport_sessions,
                     "hls": hls_sessions,
                     "webrtc": webrtc_sessions,
-                    "webtransport": 0u64,
+                    "webtransport": webtransport_sessions,
                     "client_udp": udp_subs,
                     "egress_bps": egress_bps,
                     "overloaded": edge_load_snap.egress_overloaded,
@@ -24730,10 +25181,13 @@ impl AppRouter {
             self.ensure_playlist_rate(stream_id).await;
         }
         let draining = self.lifecycle.is_draining().await;
+        let is_media_fetch =
+            !is_playlist_reload_path(path) && path != LLHLS_TAIL_BUNDLE_STREAM_PATH;
         let admission = self.edge_load.admit_playback(PlaybackRequest {
             session_id,
             stream_id,
             draining,
+            is_media_fetch,
         });
         let reader = ReaderRequest {
             udp: false,
@@ -24828,51 +25282,172 @@ impl AppRouter {
         }
     }
 
-    /// Add a Rendition Report for each other rendition of the ladder that
-    /// this cache holds live. A player that changes rendition asks for the
-    /// playlist of the new one with a blocking reload at the reported
-    /// position, and does not have to load it twice.
-    async fn with_rendition_reports(&self, stream_id: u64, mut playlist: String) -> String {
+    /// Render (or fetch from the post-rendition-report pre-compressed cache)
+    /// a media playlist for `stream_id`, appending `#EXT-X-RENDITION-REPORT`
+    /// lines for sibling ladder renditions using O(1) metadata lookups.
+    async fn media_playlist_for_stream(
+        &self,
+        stream_id: u64,
+        rewrite_ticket: Option<&str>,
+        gzip_playlists: bool,
+    ) -> HandlerResponse {
         let Some(ladder) = self.hls_renditions.ladder_of(stream_id) else {
-            return playlist;
-        };
-        // The renditions of a ladder must agree on when each segment
-        // starts: a player that changes rendition finds its place in the
-        // new playlist by the programme date and time.
-        let segment_ms = self
-            .cache
-            .state
-            .read()
-            .await
-            .stream_declared_us
-            .get(&stream_id)
-            .map_or(0, |(_, target_us)| u64::from(*target_us) / 1_000);
-        playlist = with_ladder_program_date_time(playlist, segment_ms);
-        for rendition in ladder {
-            if rendition.stream_id == stream_id
-                || !self
-                    .cache
-                    .stream_is_locally_fresh(rendition.stream_id)
-                    .await
-                || !self
-                    .cache
-                    .state
-                    .read()
-                    .await
-                    .playlist_is_playable(rendition.stream_id)
+            let playlist = self.cache.playlist_for_stream_id(stream_id).await;
+            return if let Some(ticket) = rewrite_ticket {
+                let rewritten = rewrite_media_playlist_with_ticket(&playlist, ticket);
+                playlist_response(Bytes::from(rewritten), gzip_playlists).with_no_store()
+            } else if let Some((plain, gz)) = self.cache.cached_playlist_bytes(stream_id, &playlist)
             {
-                continue;
-            }
-            let other = self.cache.playlist_for_stream_id(rendition.stream_id).await;
-            let Some((msn, part)) = playlist_last_position(&other) else {
-                continue;
+                playlist_response_precompressed(plain, gz, gzip_playlists).with_no_store()
+            } else {
+                playlist_response(Bytes::from(playlist), gzip_playlists).with_no_store()
             };
-            playlist.push_str(&format!(
-                "#EXT-X-RENDITION-REPORT:URI=\"../{}/stream.m3u8\",LAST-MSN={msn},LAST-PART={part}\n",
-                rendition.stream_id
-            ));
+        };
+
+        let stream_version = self
+            .cache
+            .chunk_cache
+            .resolve_stream(stream_id)
+            .and_then(|handle| self.cache.chunk_cache.version_for_handle(handle));
+
+        let stale_after_ms =
+            stream_stale_threshold_ms(self.cache.nominal_part_us(), self.cache.window_parts);
+        let now_ms = now_unix_ms();
+
+        // Collect declared segment duration and sibling metadata under one
+        // shared read lock instead of 6+ separate read locks and 6 full
+        // sibling playlist renders.
+        let mut sibling_positions: Vec<(u64, Option<(u64, u64)>)> =
+            Vec::with_capacity(ladder.len().saturating_sub(1));
+        let mut unstamped_siblings: Vec<u64> = Vec::new();
+        let segment_ms = {
+            let state = self.cache.state.read().await;
+            let seg_ms = state
+                .stream_declared_us
+                .get(&stream_id)
+                .map_or(0, |(_, target_us)| u64::from(*target_us) / 1_000);
+            for rendition in ladder {
+                let sid = rendition.stream_id;
+                if sid == stream_id {
+                    continue;
+                }
+                let Some(&last_ingest_ms) = state.stream_last_ingest_unix_ms.get(&sid) else {
+                    continue;
+                };
+                if now_ms.saturating_sub(last_ingest_ms) > stale_after_ms {
+                    continue;
+                }
+                let contiguous = self
+                    .cache
+                    .chunk_cache
+                    .resolve_stream(sid)
+                    .and_then(|h| self.cache.chunk_cache.last_for_handle(h));
+                if let Some(&head) = state.stream_latest_canonical_object.get(&sid) {
+                    if !contiguous.is_some_and(|last| last as u64 >= head) {
+                        continue;
+                    }
+                }
+                if !state.playlist_is_playable(sid) {
+                    continue;
+                }
+                let fast_pos = contiguous.and_then(|last| {
+                    let parts = state.stream_parts.get(&sid)?;
+                    let part = parts.get(&(last as u64))?;
+                    let media_kind = state
+                        .stream_media_kinds
+                        .get(&sid)
+                        .copied()
+                        .unwrap_or(LiveMediaKind::Fmp4);
+                    if media_kind == LiveMediaKind::Fmp4 && !state.stream_inits.contains_key(&sid) {
+                        return None;
+                    }
+                    match (part.fmp4_segment_id, part.stamped_part) {
+                        (Some(msn), Some(part_idx)) => Some((msn, u64::from(part_idx))),
+                        _ => None,
+                    }
+                });
+                if let Some(pos) = fast_pos {
+                    sibling_positions.push((sid, Some(pos)));
+                } else {
+                    unstamped_siblings.push(sid);
+                    sibling_positions.push((sid, None));
+                }
+            }
+            seg_ms
+        };
+        for sid in unstamped_siblings {
+            let pos = self.cache.playlist_last_position_for_stream_id(sid).await;
+            if let Some(slot) = sibling_positions.iter_mut().find(|(id, _)| *id == sid) {
+                slot.1 = pos;
+            }
         }
-        playlist
+
+        let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+        hasher.update(&segment_ms.to_be_bytes());
+        for &(sid, pos) in &sibling_positions {
+            if let Some((msn, part)) = pos {
+                hasher.update(&sid.to_be_bytes());
+                hasher.update(&msn.to_be_bytes());
+                hasher.update(&part.to_be_bytes());
+            }
+        }
+        let sibling_hash = hasher.digest();
+
+        if let Some(version) = stream_version {
+            if let Some(cached) = self.rendition_playlist_cache.get(&stream_id) {
+                if cached.version == version && cached.sibling_hash == sibling_hash {
+                    return if let Some(ticket) = rewrite_ticket {
+                        let rewritten = rewrite_media_playlist_with_ticket(&cached.body, ticket);
+                        playlist_response(Bytes::from(rewritten), gzip_playlists).with_no_store()
+                    } else {
+                        playlist_response_precompressed(
+                            cached.plain.clone(),
+                            cached.gzip.clone(),
+                            gzip_playlists,
+                        )
+                        .with_no_store()
+                    };
+                }
+            }
+        }
+
+        let base = self.cache.playlist_for_stream_id(stream_id).await;
+        let mut playlist = with_ladder_program_date_time(base, segment_ms);
+        for &(sid, pos) in &sibling_positions {
+            if let Some((msn, part)) = pos {
+                playlist.push_str(&format!(
+                    "#EXT-X-RENDITION-REPORT:URI=\"../{sid}/stream.m3u8\",LAST-MSN={msn},LAST-PART={part}\n",
+                ));
+            }
+        }
+        let plain = Bytes::copy_from_slice(playlist.as_bytes());
+        let gzip = compress_gzip_playlist(&plain);
+        if let Some(version) = stream_version {
+            let still_current = self
+                .cache
+                .chunk_cache
+                .resolve_stream(stream_id)
+                .and_then(|handle| self.cache.chunk_cache.version_for_handle(handle))
+                == Some(version);
+            if still_current {
+                self.rendition_playlist_cache.insert(
+                    stream_id,
+                    CachedRenditionPlaylist {
+                        version,
+                        sibling_hash,
+                        body: playlist.clone(),
+                        plain: plain.clone(),
+                        gzip: gzip.clone(),
+                    },
+                );
+            }
+        }
+        if let Some(ticket) = rewrite_ticket {
+            let rewritten = rewrite_media_playlist_with_ticket(&playlist, ticket);
+            playlist_response(Bytes::from(rewritten), gzip_playlists).with_no_store()
+        } else {
+            playlist_response_precompressed(plain, gzip, gzip_playlists).with_no_store()
+        }
     }
 
     /// The caches of this region as an entry point sees them, for one
@@ -27539,6 +28114,20 @@ impl AppRouter {
             .and_then(|v| v.to_str().ok())
     }
 
+    fn cookie_ticket_str(req: &Request<()>) -> Option<&str> {
+        let header = req.headers().get(http::header::COOKIE)?.to_str().ok()?;
+        for part in header.split(';') {
+            let trimmed = part.trim();
+            if let Some(value) = trimmed.strip_prefix("ntl1=") {
+                let value = value.trim();
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
     fn authorize_admin_http(
         &self,
         req: &Request<()>,
@@ -27584,6 +28173,7 @@ impl AppRouter {
         let query = req.uri().query();
         let Some(ticket) =
             needletail_edge_auth::extract_ticket_from_http(Self::auth_header_str(req), query)
+                .or_else(|| Self::cookie_ticket_str(req))
         else {
             return Err(auth_error_response(needletail_edge_auth::AuthError::MissingToken));
         };
@@ -27712,29 +28302,79 @@ impl AppRouter {
             _ => None,
         };
         let requested_session_id = sub.stream_id;
-        struct WtSubGuard(Arc<AtomicU64>);
+        struct WtSubGuard {
+            total: Arc<AtomicU64>,
+            wildcard: Option<Arc<AtomicU64>>,
+            stream_cleanup: Option<(
+                Arc<DashMap<u64, broadcast::Sender<AudioEpochDatagram>>>,
+                u64,
+            )>,
+        }
         impl Drop for WtSubGuard {
             fn drop(&mut self) {
-                self.0.fetch_sub(1, Ordering::Relaxed);
+                self.total.fetch_sub(1, Ordering::Relaxed);
+                if let Some(wildcard) = &self.wildcard {
+                    wildcard.fetch_sub(1, Ordering::Relaxed);
+                }
+                if let Some((channels, sid)) = &self.stream_cleanup {
+                    channels.remove_if(sid, |_, tx| tx.receiver_count() == 0);
+                }
             }
         }
         self.cache.wt_subscribers.fetch_add(1, Ordering::Relaxed);
-        let _wt_sub_guard = WtSubGuard(Arc::clone(&self.cache.wt_subscribers));
-        let mut audio_epochs = self.audio_epochs.subscribe();
+        let (wildcard_guard, stream_cleanup) = match requested_session_id {
+            Some(sid) => (None, Some((Arc::clone(&self.cache.wt_stream_channels), sid))),
+            None => {
+                self.cache
+                    .wt_wildcard_subscribers
+                    .fetch_add(1, Ordering::Relaxed);
+                (Some(Arc::clone(&self.cache.wt_wildcard_subscribers)), None)
+            }
+        };
+        // Declared BEFORE `audio_epochs` so the receiver drops first and
+        // `remove_if` observes `receiver_count() == 0` when the last viewer exits.
+        let _wt_sub_guard = WtSubGuard {
+            total: Arc::clone(&self.cache.wt_subscribers),
+            wildcard: wildcard_guard,
+            stream_cleanup,
+        };
+        let mut audio_epochs = match requested_session_id {
+            Some(sid) => self.cache.subscribe_wt_stream(sid),
+            None => self.audio_epochs.subscribe_wildcard(),
+        };
         let mut liveness_tick = interval(Duration::from_secs(1));
         liveness_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut pending_egress_bytes: u64 = 0;
+        let mut flushed_first_egress = false;
+        let flush_egress = |pending: &mut u64| {
+            if *pending > 0 {
+                if let (Some(gate), Some((stream_id, auth_session))) = (&self.edge_auth, authorized)
+                {
+                    gate.meter().record_egress_bytes(
+                        auth_session.tenant_id,
+                        stream_id,
+                        std::mem::take(pending),
+                    );
+                } else {
+                    *pending = 0;
+                }
+            }
+        };
         info!(
             ?requested_session_id,
             authenticated = authorized.is_some(),
             "WebTransport multichannel audio epoch session started"
         );
+        let mut exit_err: Option<needletail_edge_auth::AuthError> = None;
         loop {
             tokio::select! {
                 _ = liveness_tick.tick(), if authorized.is_some() => {
+                    flush_egress(&mut pending_egress_bytes);
                     if let (Some(gate), Some((_, auth_session))) = (&self.edge_auth, authorized) {
                         if let Err(err) = gate.is_session_alive(&auth_session, now_unix_sec()) {
                             debug!(error = %err, "WebTransport audio epoch session revoked");
-                            return Err(err);
+                            exit_err = Some(err);
+                            break;
                         }
                     }
                 }
@@ -27745,29 +28385,20 @@ impl AppRouter {
                         {
                             continue;
                         }
-                        if let (Some(gate), Some((stream_id, auth_session))) =
-                            (&self.edge_auth, authorized)
-                        {
-                            if let Err(err) = gate.is_session_alive(&auth_session, now_unix_sec()) {
-                                debug!(error = %err, "WebTransport audio epoch session revoked");
-                                return Err(err);
-                            }
-                            let bytes_len = datagram.bytes.len() as u64;
-                            if let Err(error) = send_datagram(datagram.bytes) {
-                                if error.contains("TooLarge") {
-                                    continue;
-                                }
-                                debug!("WebTransport audio epoch session closed: {error}");
-                                break;
-                            }
-                            gate.meter()
-                                .record_egress_bytes(auth_session.tenant_id, stream_id, bytes_len);
-                        } else if let Err(error) = send_datagram(datagram.bytes) {
+                        let bytes_len = datagram.bytes.len() as u64;
+                        if let Err(error) = send_datagram(datagram.bytes) {
                             if error.contains("TooLarge") {
                                 continue;
                             }
                             debug!("WebTransport audio epoch session closed: {error}");
                             break;
+                        }
+                        if authorized.is_some() {
+                            pending_egress_bytes = pending_egress_bytes.saturating_add(bytes_len);
+                            if !flushed_first_egress {
+                                flushed_first_egress = true;
+                                flush_egress(&mut pending_egress_bytes);
+                            }
                         }
                     }
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -27779,6 +28410,10 @@ impl AppRouter {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+        }
+        flush_egress(&mut pending_egress_bytes);
+        if let Some(err) = exit_err {
+            return Err(err);
         }
         Ok(())
     }
@@ -27962,7 +28597,10 @@ impl Router for AppRouter {
             None
         };
 
-        let result = self.route_inner(req, started).await?;
+        let auth_session_id = authorized_playback
+            .map(|(session, _)| session.session_id)
+            .filter(|&id| id != 0);
+        let result = self.route_inner(req, started, auth_session_id).await?;
 
         if let (Some(gate), Some((session, stream_id))) =
             (self.edge_auth.as_ref(), authorized_playback)
@@ -28155,7 +28793,12 @@ impl Router for AppRouter {
         };
 
         if is_playback_media_path(path) && hls_failover_media_path(path).is_none() {
-            let session_id = playback_session_id(req.headers(), query);
+            let session_id = reader_session_id(req.headers(), query).or_else(|| {
+                authorized_playback
+                    .map(|(session, _)| session.session_id)
+                    .filter(|&id| id != 0)
+                    .map(|id| format!("ntl1-{id}"))
+            });
             if let Some(rejection) = self
                 .playback_admission_response(path, query, session_id.as_deref())
                 .await
@@ -28276,9 +28919,9 @@ impl Router for AppRouter {
                             return stream_writer.finish().await;
                         }
                     }
-                    let Some(bundle) = self
+                    let Some(entries) = self
                         .cache
-                        .next_part_bundle_after_blocking_for_stream_ids(
+                        .next_part_bundle_entries_after_blocking_for_stream_ids(
                             &stream_ids,
                             next_sequence,
                             part_count,
@@ -28291,18 +28934,15 @@ impl Router for AppRouter {
                         }
                         continue;
                     };
-                    let frame = match encode_tail_bundle_stream_frame(bundle) {
-                        Ok(frame) => frame,
-                        Err(error) => {
-                            read.finish(bytes_served);
-                            return Err(ServerError::Handler(Box::new(error)));
-                        }
-                    };
-                    let frame_len = frame.len();
-                    if let Err(error) = stream_writer.send_data(frame).await {
-                        read.finish(bytes_served);
-                        return Err(error);
-                    }
+                    let frame_len =
+                        match write_tail_bundle_stream_frame(stream_writer.as_mut(), entries).await
+                        {
+                            Ok(frame_len) => frame_len,
+                            Err(error) => {
+                                read.finish(bytes_served);
+                                return Err(error);
+                            }
+                        };
                     if let (Some(gate), Some((session, stream_id))) =
                         (self.edge_auth.as_ref(), authorized_playback)
                     {
@@ -28344,7 +28984,12 @@ impl Router for AppRouter {
 }
 
 impl AppRouter {
-    async fn route_inner(&self, req: Request<()>, started: Instant) -> HandlerResult<HandlerResponse> {
+    async fn route_inner(
+        &self,
+        req: Request<()>,
+        started: Instant,
+        auth_session_id: Option<u64>,
+    ) -> HandlerResult<HandlerResponse> {
         let method = req.method();
         let path = req.uri().path();
         let query = req.uri().query();
@@ -28355,7 +29000,8 @@ impl AppRouter {
             let response = response(StatusCode::METHOD_NOT_ALLOWED, None, None);
             return Ok(self.record_edge_response(method, path, query, response, started));
         }
-        let session_id = reader_session_id(req.headers(), query);
+        let session_id = reader_session_id(req.headers(), query)
+            .or_else(|| auth_session_id.map(|id| format!("ntl1-{id}")));
         if let Some(stream_id) = parse_steering_path(path, self.cache.stream_id) {
             let response = self
                 .steering_response(stream_id, query, session_id.as_deref())
@@ -28550,20 +29196,13 @@ impl AppRouter {
                     if let Some(refusal) = self.hold_playlist_reload(stream_id, query).await {
                         return Ok(self.record_edge_response(method, path, query, refusal, started));
                     }
-                    let playlist = self.cache.playlist_for_stream_id(stream_id).await;
-                    let playlist = self.with_rendition_reports(stream_id, playlist).await;
-                    let response = if let Some(ticket) =
-                        self.edge_auth.as_ref().and_then(|_| query_ticket(query))
-                    {
-                        let rewritten = rewrite_media_playlist_with_ticket(&playlist, ticket);
-                        playlist_response(Bytes::from(rewritten), gzip_playlists).with_no_store()
-                    } else if let Some((plain, gz)) =
-                        self.cache.cached_playlist_bytes(stream_id, &playlist)
-                    {
-                        playlist_response_precompressed(plain, gz, gzip_playlists).with_no_store()
-                    } else {
-                        playlist_response(Bytes::from(playlist), gzip_playlists).with_no_store()
-                    };
+                    let rewrite_ticket = self
+                        .edge_auth
+                        .as_ref()
+                        .and_then(|_| query_ticket(query));
+                    let response = self
+                        .media_playlist_for_stream(stream_id, rewrite_ticket, gzip_playlists)
+                        .await;
                     return Ok(self.record_edge_response(method, path, query, response, started));
                 }
 
@@ -29383,9 +30022,108 @@ fn response(
                 "CMCD, CMCD-Object, CMCD-Request, CMCD-Session, CMCD-Status, X-Playback-Session-Id"
                     .into(),
             ),
+            (
+                "access-control-expose-headers".into(),
+                "x-needletail-published-unix-us, x-needletail-cache-available-unix-us, x-needletail-edge-committed-unix-us, x-needletail-reply-unix-us, x-sequence, x-sequence-start, x-sequence-end, x-part-count, x-needletail-alternate-edges, link, retry-after, location"
+                    .into(),
+            ),
         ],
         etag: None,
     }
+}
+
+/// Stream a `NTB1` tail-bundle stream frame (`u32` length prefix + `NTB1`
+/// header + per-entry headers + payloads) directly to `StreamWriter` without
+/// double-copying media payloads. Small bundles (`<= 4096 B`) coalesce into a
+/// single `Bytes` write; larger bundles (e.g. 4K video) send tiny header
+/// frames interleaved with zero-copy `entry.payload` `Bytes` slices.
+async fn write_tail_bundle_stream_frame(
+    stream_writer: &mut dyn StreamWriter,
+    entries: Vec<TailBundleEntry>,
+) -> HandlerResult<usize> {
+    const BUNDLE_HEADER_BYTES: usize = 8;
+    const ENTRY_HEADER_BYTES: usize = 36;
+    const STREAM_FRAME_HEADER_BYTES: usize = 4;
+    const COALESCE_MAX_BYTES: usize = 4096;
+
+    if entries.is_empty() || entries.len() > MAX_TAIL_BUNDLE_ENTRIES {
+        return Err(ServerError::Config("invalid tail bundle entry count".into()));
+    }
+    let mut payload_bytes = 0usize;
+    for entry in &entries {
+        if entry.payload.is_empty() || entry.end_sequence < entry.start_sequence {
+            return Err(ServerError::Config("invalid tail bundle entry".into()));
+        }
+        payload_bytes = payload_bytes
+            .checked_add(entry.payload.len())
+            .ok_or_else(|| ServerError::Config("tail bundle length overflow".into()))?;
+        if payload_bytes > MAX_TAIL_BUNDLE_PAYLOAD_BYTES {
+            return Err(ServerError::Config(
+                "tail bundle payload exceeds limit".into(),
+            ));
+        }
+    }
+    let header_bytes = ENTRY_HEADER_BYTES
+        .checked_mul(entries.len())
+        .and_then(|len| len.checked_add(BUNDLE_HEADER_BYTES))
+        .ok_or_else(|| ServerError::Config("tail bundle length overflow".into()))?;
+    let bundle_len = header_bytes
+        .checked_add(payload_bytes)
+        .ok_or_else(|| ServerError::Config("tail bundle length overflow".into()))?;
+    let bundle_len_u32 = u32::try_from(bundle_len)
+        .map_err(|_| ServerError::Config("tail bundle length overflow".into()))?;
+    let entry_count = u16::try_from(entries.len())
+        .map_err(|_| ServerError::Config("tail bundle too many entries".into()))?;
+    let total_frame_len = STREAM_FRAME_HEADER_BYTES
+        .checked_add(bundle_len)
+        .ok_or_else(|| ServerError::Config("tail bundle frame length overflow".into()))?;
+
+    if total_frame_len <= COALESCE_MAX_BYTES {
+        let mut buf = BytesMut::with_capacity(total_frame_len);
+        buf.put_u32(bundle_len_u32);
+        buf.extend_from_slice(&TAIL_BUNDLE_MAGIC);
+        buf.put_u16(entry_count);
+        buf.put_u16(0);
+        for entry in entries {
+            let payload_len = u32::try_from(entry.payload.len())
+                .map_err(|_| ServerError::Config("tail bundle payload too large".into()))?;
+            buf.put_u64(entry.stream_id);
+            buf.put_u64(entry.start_sequence);
+            buf.put_u64(entry.end_sequence);
+            buf.put_u64(entry.available_unix_us.unwrap_or(0));
+            buf.put_u32(payload_len);
+            buf.extend_from_slice(&entry.payload);
+        }
+        debug_assert_eq!(buf.len(), total_frame_len);
+        stream_writer.send_data(buf.freeze()).await?;
+        return Ok(total_frame_len);
+    }
+
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let payload_len = u32::try_from(entry.payload.len())
+            .map_err(|_| ServerError::Config("tail bundle payload too large".into()))?;
+        let mut hdr = BytesMut::with_capacity(
+            if idx == 0 {
+                STREAM_FRAME_HEADER_BYTES + BUNDLE_HEADER_BYTES + ENTRY_HEADER_BYTES
+            } else {
+                ENTRY_HEADER_BYTES
+            },
+        );
+        if idx == 0 {
+            hdr.put_u32(bundle_len_u32);
+            hdr.extend_from_slice(&TAIL_BUNDLE_MAGIC);
+            hdr.put_u16(entry_count);
+            hdr.put_u16(0);
+        }
+        hdr.put_u64(entry.stream_id);
+        hdr.put_u64(entry.start_sequence);
+        hdr.put_u64(entry.end_sequence);
+        hdr.put_u64(entry.available_unix_us.unwrap_or(0));
+        hdr.put_u32(payload_len);
+        stream_writer.send_data(hdr.freeze()).await?;
+        stream_writer.send_data(entry.payload).await?;
+    }
+    Ok(total_frame_len)
 }
 
 fn playlist_response_precompressed(
@@ -29536,10 +30274,6 @@ fn drain_redirect_response(location: &str, alternatives: &[String]) -> HandlerRe
     response
         .headers
         .push(("location".into(), location.to_owned().into()));
-    response.headers.push((
-        "access-control-expose-headers".into(),
-        "Location, X-Needletail-Alternate-Edges".into(),
-    ));
     response.headers.push((
         "x-needletail-alternate-edges".into(),
         alternatives.join(", ").into(),
@@ -29841,10 +30575,6 @@ fn edge_overloaded_response(alternatives: &[String]) -> HandlerResponse {
     )
     .with_no_store();
     response.headers.push(("retry-after".into(), "1".into()));
-    response.headers.push((
-        "access-control-expose-headers".into(),
-        "Link, Retry-After, X-Needletail-Alternate-Edges".into(),
-    ));
     if !alternatives.is_empty() {
         response.headers.push((
             "link".into(),
@@ -30001,6 +30731,12 @@ fn gap_segment(listed: &[(u64, u64, bool, Option<u32>)], gap: u64) -> Option<u64
 /// rendition and on every cache.
 fn with_ladder_program_date_time(playlist: String, segment_ms: u64) -> String {
     const TAG: &str = "#EXT-X-PROGRAM-DATE-TIME:";
+    // Guard against epoch-doubling when a contributor initializes MSN from
+    // 1s Unix timestamps and later widens `target_duration_us` to 2000ms
+    // (`msn * 2000ms = 2 * unix_now = 2083-11-11`). Only align PDT to
+    // `msn * segment_ms` when it stays within 1 hour of the playlist's real
+    // contributor-stamped `PROGRAM-DATE-TIME`.
+    const MAX_LADDER_PDT_DRIFT_US: u64 = 3_600_000_000;
     if segment_ms == 0 {
         return playlist;
     }
@@ -30011,10 +30747,9 @@ fn with_ladder_program_date_time(playlist: String, segment_ms: u64) -> String {
     else {
         return playlist;
     };
-    let Some(date) = msn
+    let Some(candidate_unix_us) = msn
         .checked_mul(segment_ms)
         .and_then(|unix_ms| unix_ms.checked_mul(1_000))
-        .and_then(format_hls_program_date_time)
     else {
         return playlist;
     };
@@ -30024,6 +30759,17 @@ fn with_ladder_program_date_time(playlist: String, segment_ms: u64) -> String {
     let end = playlist[start..]
         .find('\n')
         .map_or(playlist.len(), |offset| start + offset);
+    let existing_pdt = playlist[start + TAG.len()..end].trim();
+    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(existing_pdt) {
+        if let Ok(existing_unix_us) = u64::try_from(parsed.timestamp_micros()) {
+            if candidate_unix_us.abs_diff(existing_unix_us) > MAX_LADDER_PDT_DRIFT_US {
+                return playlist;
+            }
+        }
+    }
+    let Some(date) = format_hls_program_date_time(candidate_unix_us) else {
+        return playlist;
+    };
     format!("{}{TAG}{date}{}", &playlist[..start], &playlist[end..])
 }
 
@@ -31647,6 +32393,174 @@ mod tests {
         assert_eq!(with_ladder_program_date_time(plain.clone(), 2_000), plain);
         let dated = rendition("2026-11-21T07:03:20.412Z");
         assert_eq!(with_ladder_program_date_time(dated.clone(), 0), dated);
+    }
+
+    #[test]
+    fn ladder_program_date_time_guards_against_2083_epoch_doubling() {
+        // When av-contrib initializes MSN from 1s unix_sec and later widens
+        // target_duration to 2000ms, `msn * 2000ms` would land in 2083-11-11.
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1796587203\n\
+            #EXT-X-PROGRAM-DATE-TIME:2026-12-06T20:00:03.000Z\n#EXTINF:2.000,\nseg1796587203.mp4\n"
+            .to_owned();
+        let guarded = with_ladder_program_date_time(playlist.clone(), 2_000);
+        assert_eq!(guarded, playlist);
+        assert!(!guarded.contains("2083-11-11"), "{guarded}");
+        assert!(guarded.contains("#EXT-X-PROGRAM-DATE-TIME:2026-12-06T20:00:03.000Z"));
+    }
+
+    #[test]
+    fn wrq1_systematic_first_and_cached_plan_repair_recovers_4k_keyframe_under_loss() {
+        // 300 KB 4K keyframe payload with non-multiple-of-1168 trailing symbol.
+        let payload: Vec<u8> = (0..300_511_usize).map(|i| (i.wrapping_mul(31) ^ (i >> 5)) as u8).collect();
+        let (tx, mut rx) = broadcast::channel::<AudioEpochDatagram>(1024);
+        let k = emit_wrq1_systematic(
+            None,
+            Some(&tx),
+            None,
+            3002,
+            "3002",
+            2,
+            42,
+            1_796_587_203_000_000,
+            true,
+            WRQ1_SYMBOL_SIZE,
+            &payload,
+        );
+        assert_eq!(k, payload.len().div_ceil(usize::from(WRQ1_SYMBOL_SIZE)));
+        let repair_count = wrq1_repair_count(k);
+        // ~16% repair on k=258 => 42 symbols (not clamped to 16!).
+        assert!(repair_count >= 40 && repair_count <= 128, "repair={repair_count}");
+
+        let mut systematic = Vec::with_capacity(k);
+        while let Ok(dgram) = rx.try_recv() {
+            assert_eq!(dgram.session_id, Some(3002));
+            assert_eq!(dgram.bytes.len(), WRQ1_HEADER_LEN + usize::from(WRQ1_SYMBOL_SIZE));
+            assert_eq!(dgram.bytes.len(), 1200);
+            systematic.push(dgram.bytes);
+        }
+        assert_eq!(systematic.len(), k);
+
+        let repairs = compute_wrq1_repair_packets(
+            2,
+            42,
+            1_796_587_203_000_000,
+            true,
+            WRQ1_SYMBOL_SIZE,
+            repair_count,
+            &payload,
+        );
+        assert_eq!(repairs.len(), repair_count as usize);
+
+        // Simulate 10% systematic loss (including losing the final short padded symbol!).
+        let oti = raptorq::ObjectTransmissionInformation::new(
+            payload.len() as u64,
+            WRQ1_SYMBOL_SIZE,
+            1,
+            1,
+            8,
+        );
+        let mut decoder = raptorq::SourceBlockDecoder::new(0, &oti, payload.len() as u64);
+        let mut packets = Vec::new();
+        for (idx, pkt) in systematic.iter().enumerate() {
+            if idx % 10 == 0 || idx == k - 1 {
+                continue;
+            }
+            let esi = u32::from_be_bytes(pkt[28..32].try_into().unwrap());
+            packets.push(raptorq::EncodingPacket::new(
+                raptorq::PayloadId::new(0, esi),
+                pkt[WRQ1_HEADER_LEN..].to_vec(),
+            ));
+        }
+        for pkt in &repairs {
+            let esi = u32::from_be_bytes(pkt[28..32].try_into().unwrap());
+            packets.push(raptorq::EncodingPacket::new(
+                raptorq::PayloadId::new(0, esi),
+                pkt[WRQ1_HEADER_LEN..].to_vec(),
+            ));
+        }
+        let decoded = decoder
+            .decode(packets)
+            .expect("WRQ1 systematic + cached-plan repair must recover 10% loss");
+        assert_eq!(decoded, payload);
+    }
+
+    #[tokio::test]
+    async fn wt_per_stream_fanout_isolates_streams_and_cleans_up_on_drop() {
+        let cache = LiveTsCache::new(1, Duration::from_millis(500), 2, 6, 64).await;
+        assert!(!cache.has_wt_subscribers_for(3002));
+        assert!(!cache.has_wt_subscribers_for(3008));
+
+        let mut rx_240p = cache.subscribe_wt_stream(3008);
+        assert!(cache.has_wt_subscribers_for(3008));
+        assert!(!cache.has_wt_subscribers_for(3002));
+
+        let tx_240p = cache.wt_stream_sender(3008).expect("3008 sender");
+        assert!(cache.wt_stream_sender(3002).is_none());
+        let _ = tx_240p.send(AudioEpochDatagram {
+            session_id: Some(3008),
+            bytes: Bytes::from_static(b"WRQ1-240p"),
+        });
+        assert_eq!(rx_240p.recv().await.unwrap().bytes, Bytes::from_static(b"WRQ1-240p"));
+
+        drop(rx_240p);
+        cache
+            .wt_stream_channels
+            .remove_if(&3008, |_, tx| tx.receiver_count() == 0);
+        assert!(!cache.has_wt_subscribers_for(3008));
+        assert!(cache.wt_stream_channels.is_empty());
+    }
+
+    #[tokio::test]
+    async fn write_tail_bundle_stream_frame_matches_reference_encoder() {
+        struct RecordingWriter {
+            buf: Vec<u8>,
+        }
+        #[async_trait::async_trait]
+        impl StreamWriter for RecordingWriter {
+            async fn send_response(&mut self, _response: Response<()>) -> HandlerResult<()> {
+                Ok(())
+            }
+            async fn send_data(&mut self, data: Bytes) -> HandlerResult<()> {
+                self.buf.extend_from_slice(&data);
+                Ok(())
+            }
+            async fn finish(&mut self) -> HandlerResult<()> {
+                Ok(())
+            }
+        }
+
+        for size in [128usize, 8192usize] {
+            let entries = vec![
+                TailBundleEntry {
+                    stream_id: 3001,
+                    start_sequence: 10,
+                    end_sequence: 11,
+                    available_unix_us: Some(1_796_587_203_000_000),
+                    payload: Bytes::from(vec![0xAB; size]),
+                },
+                TailBundleEntry {
+                    stream_id: 3002,
+                    start_sequence: 10,
+                    end_sequence: 11,
+                    available_unix_us: None,
+                    payload: Bytes::from(vec![0xCD; size / 2]),
+                },
+            ];
+            let expected =
+                encode_tail_bundle_stream_frame(encode_tail_bundle(&entries).unwrap()).unwrap();
+            let mut writer = RecordingWriter { buf: Vec::new() };
+            let written = write_tail_bundle_stream_frame(&mut writer, entries.clone())
+                .await
+                .unwrap();
+            assert_eq!(written, expected.len());
+            assert_eq!(writer.buf.as_slice(), expected.as_ref());
+
+            let mut decode_buf = BytesMut::from(writer.buf.as_slice());
+            let decoded_frame = decode_tail_bundle_stream_frame(&mut decode_buf)
+                .unwrap()
+                .unwrap();
+            assert_eq!(decode_tail_bundle(decoded_frame).unwrap(), entries);
+        }
     }
 
     #[test]
@@ -39019,6 +39933,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
             )
             .await
         );
@@ -39030,6 +39945,7 @@ mod tests {
                 &source,
                 &mut block_sessions,
                 Some(&audio_tx),
+                None,
                 Some(&forwarder),
                 None,
             )
@@ -39054,6 +39970,7 @@ mod tests {
                 &repair,
                 &mut block_sessions,
                 Some(&audio_tx),
+                None,
                 Some(&forwarder),
                 None,
             )

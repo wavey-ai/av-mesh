@@ -434,6 +434,7 @@ async fn an_edge_waits_for_moved_readers_that_still_fetch() {
         session_id: Some("reader"),
         stream_id: Some(7),
         draining,
+        is_media_fetch: false,
     };
     assert_eq!(
         router.edge_load.admit_playback(request(false)),

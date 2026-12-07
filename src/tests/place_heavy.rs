@@ -1399,6 +1399,7 @@ async fn at_budget_the_next_heavy_session_is_refused_and_audio_is_untouched() {
             session_id: Some("reader-2"),
             stream_id: Some(STREAM),
             draining: false,
+            is_media_fetch: false,
         });
         let edge_reader = edge.router.heavy_admits_reader(
             Some(STREAM),

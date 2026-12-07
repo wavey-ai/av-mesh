@@ -1958,6 +1958,7 @@ async fn a_sigterm_stop_hands_two_path_listeners_over() {
         session_id: Some("reader"),
         stream_id: Some(STREAM),
         draining,
+        is_media_fetch: false,
     };
     assert_eq!(
         edge.router.edge_load.admit_playback(request(false)),

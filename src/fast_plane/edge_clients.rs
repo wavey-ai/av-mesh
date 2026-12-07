@@ -3368,7 +3368,7 @@ impl Fanout {
 
     /// Hand each shard's sends of the batch to its thread, or shed them if
     /// the thread has [`FANOUT_DEPTH`] batches in hand. Never waits.
-    fn dispatch(&mut self, plan: &mut ClientPlan, lane: &EdgeFastLane) {
+    fn dispatch(&mut self, plan: &mut ClientPlan, lane: &EdgeFastLane, class: TrafficClass) {
         // With an inline shard, the batch splits one way more: the last is
         // the class thread's, sent after the threads have theirs.
         let shards = self.shards.len() + usize::from(self.inline.is_some());
@@ -3415,7 +3415,7 @@ impl Fanout {
                 lane.stats
                     .fanout_inline_sends
                     .fetch_add(inline.sends.len() as u64, Ordering::Relaxed);
-                inline.send_with_patience(lane, TrafficClass::Audio, None);
+                inline.send_with_patience(lane, class, None);
                 inline.journal_sent(lane);
             }
         }
@@ -3556,7 +3556,7 @@ impl ClientSender {
                 .store(warmed as u64, Ordering::Relaxed);
         }
         let (threads, _) = lane.fanout();
-        if class != TrafficClass::Audio || threads == 0 {
+        if threads == 0 {
             return Self::default();
         }
         match Fanout::start(lane, class, threads) {
@@ -3591,9 +3591,10 @@ impl ClientSender {
             self.room = room;
         }
         let (_, inline_sends) = lane.fanout();
-        let offload = self.fanout.as_ref().is_some_and(|fanout| {
-            class == TrafficClass::Audio && (plan.pending_sends() > inline_sends || fanout.busy())
-        });
+        let offload = self
+            .fanout
+            .as_ref()
+            .is_some_and(|fanout| plan.pending_sends() > inline_sends || fanout.busy());
         let Some(fanout) = self.fanout.as_mut().filter(|_| offload) else {
             let started = (plan.pending_sends() > 0).then(Instant::now);
             plan.send(lane, class);
@@ -3609,7 +3610,7 @@ impl ClientSender {
         // The first hand-off's page faults: two getrusage calls, once.
         let faults_before = first.then(|| crate::memory::faults(true).0);
         let started = Instant::now();
-        fanout.dispatch(plan, lane);
+        fanout.dispatch(plan, lane, class);
         lane.stats
             .fanout_dispatch_max_us
             .fetch_max(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -3836,7 +3837,7 @@ mod tests {
         let mut handed = 0;
         for batch in 0..=FANOUT_DEPTH {
             let (mut plan, clients) = audio_plan(1, 40);
-            fanout.dispatch(&mut plan, &lane);
+            fanout.dispatch(&mut plan, &lane, TrafficClass::Audio);
             assert!(plan.sends.is_empty() && plan.compact_sent.is_empty());
             // Shard 1's thread.
             let (work, free) = &mut receivers[1];
@@ -4075,14 +4076,15 @@ mod tests {
         assert_eq!(warmed(Some(0)), 0);
     }
 
-    /// Without fan-out threads (none asked for, the video class, or no
-    /// lane) the class thread sends every batch itself, starting nothing.
+    /// Without fan-out threads (none asked for, or no lane) the class thread
+    /// sends every batch itself, starting nothing.
     #[test]
     fn a_sender_without_fan_out_threads_starts_none_and_sends_itself() {
         let lane = EdgeFastLane::new(0);
         assert!(!ClientSender::new(None, TrafficClass::Audio).has_fanout());
-        assert!(!ClientSender::new(Some(&lane), TrafficClass::Video).has_fanout());
+        assert!(!ClientSender::new(None, TrafficClass::Video).has_fanout());
         lane.set_fanout(0, 0);
+        assert!(!ClientSender::new(Some(&lane), TrafficClass::Video).has_fanout());
         let mut sender = ClientSender::new(Some(&lane), TrafficClass::Audio);
         assert!(!sender.has_fanout());
         let (mut plan, _clients) = audio_plan(2, 50);
@@ -4091,6 +4093,27 @@ mod tests {
         let stats = lane.snapshot_stats();
         assert_eq!(stats.fanout_started, 0);
         assert_eq!(stats.fanout_batches, 0);
+    }
+
+    #[test]
+    fn video_class_starts_fan_out_threads_and_dispatches() {
+        let lane = EdgeFastLane::new(0);
+        lane.set_fanout(2, 0);
+        let mut sender = ClientSender::new(Some(&lane), TrafficClass::Video);
+        assert!(sender.has_fanout());
+        let stats = lane.snapshot_stats();
+        assert_eq!(stats.fanout_started, 2, "{stats:?}");
+        let (mut plan, _clients) = audio_plan(2, 40);
+        let sends = plan.pending_sends() as u64;
+        sender.send(&mut plan, &lane, TrafficClass::Video);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while sender.fanout.as_ref().is_some_and(Fanout::busy) {
+            assert!(Instant::now() < deadline, "video fan-out threads never drained");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let stats = lane.snapshot_stats();
+        assert_eq!(stats.fanout_sends, sends, "{stats:?}");
+        assert!(stats.fanout_batches >= 1, "{stats:?}");
     }
 
     /// A rebuild keeps the snapshot it replaced until the next one, so that

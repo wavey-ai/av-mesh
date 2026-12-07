@@ -353,7 +353,7 @@ pub fn slot_media(payload: &Bytes, stream_id: u64) -> Option<(Bytes, Option<Byte
         if object.key().stream() != stream_id.to_string() {
             return None;
         }
-        let body = Bytes::copy_from_slice(object.payload());
+        let body = slice_envelope_payload(payload, object.payload());
         return match object.kind() {
             ObjectKind::Media
                 if metadata_is(&object, "container", b"fmp4")
@@ -366,6 +366,23 @@ pub fn slot_media(payload: &Bytes, stream_id: u64) -> Option<(Bytes, Option<Byte
         };
     }
     decode_fmp4_slot(payload).or_else(|| Some((payload.clone(), None)))
+}
+
+/// Zero-copy slice of a decoded `MediaObject`'s trailing payload inside its
+/// owned `Bytes` envelope, falling back to a copy only if the length prefix
+/// check fails.
+pub fn slice_envelope_payload(envelope: &Bytes, object_payload: &[u8]) -> Bytes {
+    let payload_len = object_payload.len();
+    if let Some(offset) = envelope.len().checked_sub(payload_len) {
+        if let Some(len_start) = offset.checked_sub(4) {
+            if let Ok(len_bytes) = <[u8; 4]>::try_from(&envelope[len_start..offset]) {
+                if u32::from_be_bytes(len_bytes) as usize == payload_len {
+                    return envelope.slice(offset..);
+                }
+            }
+        }
+    }
+    Bytes::copy_from_slice(object_payload)
 }
 
 /// The part of a canonical media-object envelope, read in place (see

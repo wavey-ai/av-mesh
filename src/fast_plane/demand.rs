@@ -118,14 +118,29 @@ impl RenditionGroups {
     /// takes `stream`: a stream outside every group, a child without a
     /// report, a child that asks for it, or a child that asks for no
     /// rendition of its group.
+    #[allow(dead_code)]
     pub fn allows(&self, stream: u64, demand: Option<&[u64]>) -> bool {
+        self.allows_with_strict(stream, demand, false)
+    }
+
+    /// Strict demand gating: when `strict` is `true`, an explicit fresh
+    /// report that asks for no rendition of `stream`'s group (including an
+    /// empty report `Some(&[])` from an idle 0-viewer child) holds back the
+    /// group's renditions instead of flooding all of them. A missing/stale
+    /// report (`None`) still fails open, and streams outside any group always
+    /// pass.
+    pub fn allows_with_strict(&self, stream: u64, demand: Option<&[u64]>, strict: bool) -> bool {
         let Some(demand) = demand else {
             return true;
         };
         let Some(group) = self.group_of(stream) else {
             return true;
         };
-        demand.contains(&stream) || !group.iter().any(|other| demand.contains(other))
+        if strict {
+            demand.contains(&stream)
+        } else {
+            demand.contains(&stream) || !group.iter().any(|other| demand.contains(other))
+        }
     }
 }
 
@@ -224,6 +239,30 @@ mod tests {
         // The other group is its own.
         assert!(groups.allows(12, Some(&opus)));
         assert!(!groups.allows(12, Some(&[11, 3001])));
+    }
+
+    #[test]
+    fn strict_demand_gates_idle_empty_and_unrelated_reports() {
+        let groups: RenditionGroups = "2001,3001,4001; 11,12".parse().unwrap();
+        // No report still fails open.
+        assert!(groups.allows_with_strict(4001, None, true));
+        // Explicit empty demand from an idle child gates every grouped rendition.
+        assert!(!groups.allows_with_strict(2001, Some(&[]), true));
+        assert!(!groups.allows_with_strict(3001, Some(&[]), true));
+        assert!(!groups.allows_with_strict(4001, Some(&[]), true));
+        assert!(!groups.allows_with_strict(11, Some(&[]), true));
+        // Demand for an unrelated stream still gates the unread group, while
+        // ungrouped streams continue to flow.
+        let other = [1_u64];
+        assert!(!groups.allows_with_strict(4001, Some(&other), true));
+        assert!(groups.allows_with_strict(1, Some(&[]), true));
+        assert!(groups.allows_with_strict(1, Some(&other), true));
+        // Explicitly demanded rendition passes; siblings stay gated.
+        let opus = [3001_u64];
+        assert!(groups.allows_with_strict(3001, Some(&opus), true));
+        assert!(!groups.allows_with_strict(2001, Some(&opus), true));
+        assert!(!groups.allows_with_strict(4001, Some(&opus), true));
+        assert!(!groups.allows_with_strict(12, Some(&opus), true));
     }
 
     #[test]

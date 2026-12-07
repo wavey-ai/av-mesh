@@ -340,6 +340,7 @@ async fn a_crowd_is_admitted_to_the_honest_limit_and_no_further() {
             session_id: Some(&session),
             stream_id: Some(STREAM),
             draining: false,
+            is_media_fetch: false,
         }) {
             PlaybackAdmission::Admitted => admitted += 1,
             _ => break,

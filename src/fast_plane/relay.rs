@@ -15,8 +15,7 @@ use super::media_clock::{MediaClocks, ValidatedEpochs, Verdict};
 use super::parent_feeds::{FeedMisses, ParentFeeds};
 use super::decode_pool::{DecodeDone, DecodePool, DecodePoolSnapshot, DecodedCtx};
 use super::part_repair::{
-    Answer, Children, PartKey, PartMeta, PartRepair, PartRepairSnapshot, Requester, SendSocket,
-    StoredPart,
+    Answer, Children, PartMeta, PartRepair, PartRepairSnapshot, Requester, SendSocket, StoredPart,
 };
 use super::sys::{self, RecvBatch, RECV_BATCH};
 use super::tee_ring::{self, tee_ring, tee_ring_growing, Ready, TeeReceiver, TeeSender};
@@ -1368,7 +1367,11 @@ impl RelayDownstreamForwarder {
         for (index, path) in self.paths.iter().enumerate() {
             if let Some((groups, stream)) = gate {
                 let report = path.demand.fresh(now);
-                if !groups.allows(stream, report.as_ref().map(|report| report.1.as_slice())) {
+                if !groups.allows_with_strict(
+                    stream,
+                    report.as_ref().map(|report| report.1.as_slice()),
+                    self.demand_strict(),
+                ) {
                     self.filtered_datagrams.fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -3130,7 +3133,10 @@ impl Tee {
     }
 
     async fn expire(&mut self) {
-        self.native_audio_relay.expire(Instant::now());
+        let now = Instant::now();
+        self.native_audio_relay.expire(now);
+        self.audio_block_sessions
+            .retain(|_, (_, expires_at)| *expires_at > now);
         let expired = self.receiver.expire_inactive();
         if expired.objects > 0 || expired.flows > 0 {
             debug!(
@@ -3495,6 +3501,7 @@ impl Tee {
             bytes,
             &mut self.audio_block_sessions,
             self.audio_epochs.as_ref(),
+            Some(self.cache.wt_stream_channels.as_ref()),
             self.forwarder.as_deref(),
             native,
         )
@@ -4489,5 +4496,65 @@ mod stall_tests {
         eprintln!("the stall journal's lines of a quiet pass of 8 datagrams: {best_ns:.1} ns");
         let bound_ns = if cfg!(debug_assertions) { 5_000.0 } else { 500.0 };
         assert!(best_ns < bound_ns, "{best_ns:.1} ns a pass");
+    }
+
+    #[tokio::test]
+    async fn tee_expire_prunes_expired_audio_block_sessions() {
+        let cache = LiveTsCache::new(1, Duration::from_millis(500), 2, 6, 64).await;
+        let (decode_tx, decode_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut tee = Tee {
+            class: TrafficClass::Audio,
+            cache: Arc::clone(&cache),
+            dispatch: RelayUdpDispatch::new(
+                av_mesh::relay_ingress::RelayObjectReceiver::new(
+                    av_mesh::relay_ingress::RelayObjectReceiverConfig::default(),
+                )
+                .expect("relay receiver"),
+            ),
+            receiver: UdpFecReceiver::new(),
+            audio_block_sessions: HashMap::new(),
+            native_audio_relay: NativeAudioRelay::default(),
+            reply_socket: None,
+            forwarder: None,
+            audio_epochs: None,
+            failover: Arc::new(FailoverInputs::new()),
+            classes: cache.stream_classes().clone(),
+            snapshots: Arc::new(StdMutex::new([
+                RelayIngressSnapshot::default(),
+                RelayIngressSnapshot::default(),
+            ])),
+            stats: Arc::new(FastPlaneStats::default()),
+            housekeeping: false,
+            edge_clients: None,
+            upstream_repair: UpstreamRepair::default(),
+            limits: RelayLimits::default(),
+            holes: None,
+            feeds: Arc::new(ParentFeeds::default()),
+            part_repair: None,
+            requester: None,
+            lease: None,
+            requester_tick: None,
+            last_rx_us: 0,
+            forward_journaled: (u64::MAX, u64::MAX),
+            decodes: None,
+            decode_tx: Some(decode_tx),
+            decode_rx: Some(decode_rx),
+            panic_on_item: false,
+            spin_ns: 0,
+        };
+        let now = Instant::now();
+        let expired_at = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        let active_at = now + Duration::from_secs(60);
+        for block_id in 0..10_000_u32 {
+            tee.audio_block_sessions
+                .insert(block_id, (2001, expired_at));
+        }
+        tee.audio_block_sessions
+            .insert(99_999, (3001, active_at));
+        assert_eq!(tee.audio_block_sessions.len(), 10_001);
+
+        tee.expire().await;
+        assert_eq!(tee.audio_block_sessions.len(), 1);
+        assert_eq!(tee.audio_block_sessions.get(&99_999).map(|(sid, _)| *sid), Some(3001));
     }
 }
