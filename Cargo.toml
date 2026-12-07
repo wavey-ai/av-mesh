@@ -65,8 +65,8 @@ talkback-media = "0.1.1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8.17", features = ["xxh3"] }
-web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "e5198f50a4dc6e31c407ffc2825e1a242530f57f", features = ["h3-tokio-quiche"] }
-av-webrtc = { git = "https://github.com/wavey-ai/web-services.git", rev = "e5198f50a4dc6e31c407ffc2825e1a242530f57f" }
+web-service = { package = "av-web-service", git = "https://github.com/wavey-ai/web-services.git", rev = "af30130d2b2e7fec00edc4b71f638a41380f3fb9", features = ["h3-tokio-quiche"] }
+av-webrtc = { git = "https://github.com/wavey-ai/web-services.git", rev = "af30130d2b2e7fec00edc4b71f638a41380f3fb9" }
 
 [dev-dependencies]
 base64 = "0.22"

@@ -341,7 +341,7 @@ dependencies = [
 [[package]]
 name = "av-web-service"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=af30130d2b2e7fec00edc4b71f638a41380f3fb9#af30130d2b2e7fec00edc4b71f638a41380f3fb9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -397,7 +397,7 @@ dependencies = [
 [[package]]
 name = "av-web-service-core"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=af30130d2b2e7fec00edc4b71f638a41380f3fb9#af30130d2b2e7fec00edc4b71f638a41380f3fb9"
 dependencies = [
  "bytes",
  "futures-core",
@@ -408,7 +408,7 @@ dependencies = [
 [[package]]
 name = "av-webrtc"
 version = "0.2.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=af30130d2b2e7fec00edc4b71f638a41380f3fb9#af30130d2b2e7fec00edc4b71f638a41380f3fb9"
 dependencies = [
  "async-trait",
  "av-web-service",
