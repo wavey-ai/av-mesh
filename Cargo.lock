@@ -280,7 +280,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "av-mesh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -340,8 +340,8 @@ dependencies = [
 
 [[package]]
 name = "av-web-service"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71#659a5e4ea629226df00fc551583c563108c14c71"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -379,7 +379,7 @@ dependencies = [
  "socket2 0.6.5",
  "tempfile",
  "thiserror 2.0.19",
- "tls-helpers 0.2.0 (git+https://github.com/wavey-ai/tls-helpers.git?rev=3106e9f5f71b62410b826144011057b67446a7a2)",
+ "tls-helpers 0.3.0",
  "tokio",
  "tokio-quiche",
  "tokio-rustls 0.26.4",
@@ -396,8 +396,8 @@ dependencies = [
 
 [[package]]
 name = "av-web-service-core"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71#659a5e4ea629226df00fc551583c563108c14c71"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
 dependencies = [
  "bytes",
  "futures-core",
@@ -407,8 +407,8 @@ dependencies = [
 
 [[package]]
 name = "av-webrtc"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/web-services.git?rev=659a5e4ea629226df00fc551583c563108c14c71#659a5e4ea629226df00fc551583c563108c14c71"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/web-services.git?rev=e5198f50a4dc6e31c407ffc2825e1a242530f57f#e5198f50a4dc6e31c407ffc2825e1a242530f57f"
 dependencies = [
  "async-trait",
  "av-web-service",
@@ -2094,8 +2094,8 @@ dependencies = [
 
 [[package]]
 name = "http-pack"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/http-pack.git?rev=a4094dc3db7a105d2f71686983ff61b68b91205e#a4094dc3db7a105d2f71686983ff61b68b91205e"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/http-pack.git?rev=5769ea70e4f91f7e2699582b879dc0417994828a#5769ea70e4f91f7e2699582b879dc0417994828a"
 dependencies = [
  "bytes",
  "h3",
@@ -2699,8 +2699,8 @@ dependencies = [
 
 [[package]]
 name = "media-capability"
-version = "0.1.1"
-source = "git+https://github.com/wavey-ai/needletail.git?rev=2d0c90d638b4b2cd3e454ab76f8db6056750aacb#2d0c90d638b4b2cd3e454ab76f8db6056750aacb"
+version = "0.1.2"
+source = "git+https://github.com/wavey-ai/needletail.git?rev=d0e05578394c3fe3c0094bc81d628a7bd0aabda5#d0e05578394c3fe3c0094bc81d628a7bd0aabda5"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -2829,8 +2829,8 @@ dependencies = [
 
 [[package]]
 name = "needletail-edge-auth"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/needletail.git?rev=2d0c90d638b4b2cd3e454ab76f8db6056750aacb#2d0c90d638b4b2cd3e454ab76f8db6056750aacb"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/needletail.git?rev=d0e05578394c3fe3c0094bc81d628a7bd0aabda5#d0e05578394c3fe3c0094bc81d628a7bd0aabda5"
 dependencies = [
  "arc-swap",
  "base64 0.22.1",
@@ -3259,7 +3259,7 @@ dependencies = [
  "chrono",
  "flate2",
  "thiserror 1.0.69",
- "tls-helpers 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tls-helpers 0.2.0",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -3281,7 +3281,7 @@ dependencies = [
  "raptorq-datagram-fec",
  "socket2 0.6.5",
  "thiserror 1.0.69",
- "tls-helpers 0.2.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "tls-helpers 0.2.0",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -5196,12 +5196,12 @@ dependencies = [
 
 [[package]]
 name = "tcp-changes"
-version = "0.1.0"
-source = "git+https://github.com/wavey-ai/tcp-changes.git?rev=0611097e966d1bec1a19117d494ff8ab6f77a48f#0611097e966d1bec1a19117d494ff8ab6f77a48f"
+version = "0.2.0"
+source = "git+https://github.com/wavey-ai/tcp-changes.git?rev=b3afecc9b5c5c20a38899eaf2ae96d62eb5aff4d#b3afecc9b5c5c20a38899eaf2ae96d62eb5aff4d"
 dependencies = [
  "bytes",
  "rustls 0.23.42",
- "tls-helpers 0.2.0 (git+https://github.com/wavey-ai/tls-helpers.git?rev=3106e9f5f71b62410b826144011057b67446a7a2)",
+ "tls-helpers 0.3.0",
  "tokio",
  "tokio-rustls 0.26.4",
  "tracing",
@@ -5383,8 +5383,8 @@ dependencies = [
 
 [[package]]
 name = "tls-helpers"
-version = "0.2.0"
-source = "git+https://github.com/wavey-ai/tls-helpers.git?rev=3106e9f5f71b62410b826144011057b67446a7a2#3106e9f5f71b62410b826144011057b67446a7a2"
+version = "0.3.0"
+source = "git+https://github.com/wavey-ai/tls-helpers.git?rev=63dfdb206ffe85a4a2f1c89cdd3e743a3e935e99#63dfdb206ffe85a4a2f1c89cdd3e743a3e935e99"
 dependencies = [
  "base64 0.22.1",
  "rustls 0.23.42",
