@@ -669,9 +669,14 @@ const WEBTRANSPORT_PUBLISH_AUTH_PREFIX: &[u8] = b"WAVEY-PUBLISH-AUTH/1 ";
 const WEBTRANSPORT_ADMIN_AUTH_PREFIX: &[u8] = b"WAVEY-ADMIN-AUTH/1 ";
 const AUDIO_EPOCH_BROADCAST_CAPACITY: usize = 8192;
 const WT_STREAM_BROADCAST_CAPACITY: usize = 4096;
-const WRQ1_SYMBOL_SIZE: u16 = 1168;
+const WRQ1_SYMBOL_SIZE: u16 = 1120;
 const WRQ1_HEADER_LEN: usize = 32;
 const WRQ1_MAX_SOURCE_SYMBOLS: usize = 56_403;
+const WRQ1_PACING_THRESHOLD_SYMBOLS: usize = 32;
+const WRQ1_PACING_BATCH_PACKETS: usize = 20;
+const WRQ1_PACING_TICK: Duration = Duration::from_millis(1);
+const WRQ1_PACER_QUEUE_CAPACITY: usize = 16;
+const WRQ1_PACER_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const NATIVE_AUDIO_SUBSCRIBE: &[u8] = b"WAVEY-DAW-SUBSCRIBE/1";
 const NATIVE_AUDIO_SUBSCRIBE_ACK: &[u8] = b"WAVEY-DAW-SUBSCRIBED/1";
 const NATIVE_AUDIO_SUBSCRIBE_V2_PREFIX: &[u8] = b"WAVEY-DAW-SUBSCRIBE/2 ";
@@ -10413,6 +10418,7 @@ struct LiveTsCache {
     started_unix_us: u64,
     webrtc_whep: OnceLock<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
     webrtc_demand: OnceLock<PlaylistDemand>,
+    wrq1_pacers: Arc<DashMap<u64, tokio::sync::mpsc::Sender<Wrq1PacedObject>>>,
     wt_datagrams: OnceLock<broadcast::Sender<AudioEpochDatagram>>,
     wt_stream_channels: Arc<DashMap<u64, broadcast::Sender<AudioEpochDatagram>>>,
     wt_subscribers: Arc<AtomicU64>,
@@ -10573,6 +10579,7 @@ impl LiveTsCache {
             started_unix_us,
             webrtc_whep: OnceLock::new(),
             webrtc_demand: OnceLock::new(),
+            wrq1_pacers: Arc::new(DashMap::new()),
             wt_datagrams: OnceLock::new(),
             wt_stream_channels: Arc::new(DashMap::new()),
             wt_subscribers: Arc::new(AtomicU64::new(0)),
@@ -12385,30 +12392,50 @@ impl LiveTsCache {
         if now_us.saturating_sub(pub_us) > 500_000 {
             return;
         }
-        if seq.is_multiple_of(500) {
-            if let Some(demand) = self.webrtc_demand.get() {
-                demand.touch(stream_id, now_ms);
-            }
-        }
-
-        // Unwrap AVFMP4S1 slot envelope (or raw moof/styp fMP4) so 4K/video fMP4 parts
-        // are RaptorQ-encoded into QUIC/UDP-MTU WRQ1 datagrams (1168 B symbol + 32 B header
-        // = 1200 B exact QUIC datagram MTU; systematic symbols emitted immediately, followed
-        // by ~16% proactive repair symbols computed off-thread without sleeping).
         let raw_for_wsk2 = raw.clone();
         let decoded_slot = LiveSlotPayload::decode(raw);
         let media_bytes = decoded_slot.media();
         let looks_like_fmp4 = decoded_slot.media_kind() == LiveMediaKind::Fmp4
             || (media_bytes.len() >= 8
                 && (&media_bytes[4..8] == b"moof" || &media_bytes[4..8] == b"styp"));
+        let touch_demand = if looks_like_fmp4 {
+            is_keyframe || seq.is_multiple_of(25)
+        } else {
+            seq.is_multiple_of(500)
+        };
+        if touch_demand {
+            if let Some(demand) = self.webrtc_demand.get() {
+                demand.touch(stream_id, now_ms);
+            }
+        }
+
+        // Unwrap AVFMP4S1 slot envelope (or raw moof/styp fMP4) so 4K/video fMP4 parts
+        // are RaptorQ-encoded into QUIC/UDP-MTU WRQ1 datagrams (1120 B symbol + 32 B header
+        // = 1152 B with 59 B headroom under Chrome's 1211 B QUIC datagram MTU). Large frames
+        // (K > 32, e.g. 4K IDR keyframes) are micro-paced asynchronously on a per-stream FIFO
+        // Tokio task while RaptorQ repair symbols compute in parallel off-thread.
         if looks_like_fmp4 {
             let resolved_init = decoded_slot
                 .init()
                 .or(init_segment)
                 .filter(|init| !init.is_empty());
             let send_init = is_keyframe || seq.is_multiple_of(5);
-            let init_for_repair = if send_init {
-                if let Some(ref init) = resolved_init {
+            let init_to_send = if send_init { resolved_init } else { None };
+            if tokio::runtime::Handle::try_current().is_ok() {
+                self.enqueue_wrq1_paced(Wrq1PacedObject {
+                    whep,
+                    wt_stream_tx,
+                    wt_wildcard_tx,
+                    stream_id,
+                    stream_key,
+                    seq,
+                    pub_us,
+                    is_keyframe,
+                    init: init_to_send,
+                    media: media_bytes,
+                });
+            } else {
+                if let Some(ref init) = init_to_send {
                     emit_wrq1_systematic(
                         whep.as_deref(),
                         wt_stream_tx.as_ref(),
@@ -12423,74 +12450,19 @@ impl LiveTsCache {
                         init,
                     );
                 }
-                resolved_init
-            } else {
-                None
-            };
-            let k = emit_wrq1_systematic(
-                whep.as_deref(),
-                wt_stream_tx.as_ref(),
-                wt_wildcard_tx.as_ref(),
-                stream_id,
-                &stream_key,
-                2,
-                seq,
-                pub_us,
-                is_keyframe,
-                WRQ1_SYMBOL_SIZE,
-                &media_bytes,
-            );
-            let media_repair = if k > 0 { wrq1_repair_count(k) } else { 0 };
-            if (init_for_repair.is_some() || media_repair > 0)
-                && tokio::runtime::Handle::try_current().is_ok()
-            {
-                tokio::spawn(async move {
-                    let Ok(_permit) = wrq1_repair_semaphore().acquire().await else {
-                        return;
-                    };
-                    let repair_packets = tokio::task::spawn_blocking(move || {
-                        let mut packets = Vec::new();
-                        if let Some(init) = init_for_repair {
-                            packets.extend(compute_wrq1_repair_packets(
-                                1,
-                                0,
-                                pub_us,
-                                false,
-                                WRQ1_SYMBOL_SIZE,
-                                2,
-                                &init,
-                            ));
-                        }
-                        if media_repair > 0 {
-                            packets.extend(compute_wrq1_repair_packets(
-                                2,
-                                seq,
-                                pub_us,
-                                is_keyframe,
-                                WRQ1_SYMBOL_SIZE,
-                                media_repair,
-                                &media_bytes,
-                            ));
-                        }
-                        packets
-                    })
-                    .await
-                    .unwrap_or_default();
-                    drop(_permit);
-                    for (idx, pkt) in repair_packets.into_iter().enumerate() {
-                        send_wrq1_datagram(
-                            whep.as_deref(),
-                            wt_stream_tx.as_ref(),
-                            wt_wildcard_tx.as_ref(),
-                            stream_id,
-                            &stream_key,
-                            pkt,
-                        );
-                        if idx > 0 && idx % 32 == 0 {
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                });
+                emit_wrq1_systematic(
+                    whep.as_deref(),
+                    wt_stream_tx.as_ref(),
+                    wt_wildcard_tx.as_ref(),
+                    stream_id,
+                    &stream_key,
+                    2,
+                    seq,
+                    pub_us,
+                    is_keyframe,
+                    WRQ1_SYMBOL_SIZE,
+                    &media_bytes,
+                );
             }
             return;
         }
@@ -12509,6 +12481,44 @@ impl LiveTsCache {
             &stream_key,
             frozen,
         );
+    }
+
+    /// Enqueues a video fMP4 object onto the stream's per-stream FIFO async WRQ1 pacer,
+    /// spawning the pacer lazily on first active viewer and tearing it down after idle.
+    fn enqueue_wrq1_paced(&self, job: Wrq1PacedObject) {
+        let stream_id = job.stream_id;
+        if let Some(tx) = self.wrq1_pacers.get(&stream_id).map(|e| e.value().clone()) {
+            match tx.try_send(job) {
+                Ok(()) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return,
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(returned)) => {
+                    self.wrq1_pacers
+                        .remove_if(&stream_id, |_, existing| existing.same_channel(&tx));
+                    self.spawn_wrq1_pacer(stream_id, returned);
+                    return;
+                }
+            }
+        }
+        self.spawn_wrq1_pacer(stream_id, job);
+    }
+
+    fn spawn_wrq1_pacer(&self, stream_id: u64, first_job: Wrq1PacedObject) {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Wrq1PacedObject>(WRQ1_PACER_QUEUE_CAPACITY);
+        let _ = tx.try_send(first_job);
+        let tx_check = tx.clone();
+        self.wrq1_pacers.insert(stream_id, tx);
+        let pacers = Arc::clone(&self.wrq1_pacers);
+        tokio::spawn(async move {
+            loop {
+                match tokio::time::timeout(WRQ1_PACER_IDLE_TIMEOUT, rx.recv()).await {
+                    Ok(Some(job)) => {
+                        emit_wrq1_object_paced(job).await;
+                    }
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            pacers.remove_if(&stream_id, |_, existing| existing.same_channel(&tx_check));
+        });
     }
 
     fn invalidate_cached_playlist(&self, stream_id: u64) {
@@ -23018,8 +23028,179 @@ struct AppRouter {
     admin_routes_mode: AdminRoutesMode,
 }
 
+struct Wrq1PacedObject {
+    whep: Option<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
+    wt_stream_tx: Option<broadcast::Sender<AudioEpochDatagram>>,
+    wt_wildcard_tx: Option<broadcast::Sender<AudioEpochDatagram>>,
+    stream_id: u64,
+    stream_key: String,
+    seq: u64,
+    pub_us: u64,
+    is_keyframe: bool,
+    init: Option<Bytes>,
+    media: Bytes,
+}
+
 fn wrq1_repair_count(k: usize) -> u32 {
     ((k * 16).div_ceil(100)).clamp(2, 128) as u32
+}
+
+/// Keyframes receive stronger (~25%) proactive RaptorQ repair because losing an IDR
+/// frame stalls an entire 1–2 s GOP, while adding < 0.7% total stream overhead.
+fn wrq1_repair_count_for_frame(k: usize, is_keyframe: bool) -> u32 {
+    if is_keyframe {
+        ((k * 25).div_ceil(100)).clamp(4, 160) as u32
+    } else {
+        wrq1_repair_count(k)
+    }
+}
+
+/// Emits one fMP4 video object as WRQ1 systematic + RaptorQ repair datagrams on the
+/// stream's async FIFO pacer. Frames with `K <= WRQ1_PACING_THRESHOLD_SYMBOLS` emit
+/// immediately with 0 ms added latency; larger frames (4K IDR keyframes & heavy P-frames)
+/// micro-pace `WRQ1_PACING_BATCH_PACKETS` datagrams per 1 ms Tokio tick while computing
+/// RaptorQ repair symbols in parallel on the blocking pool.
+async fn emit_wrq1_object_paced(job: Wrq1PacedObject) {
+    let t = usize::from(WRQ1_SYMBOL_SIZE);
+    let k = job.media.len().div_ceil(t);
+    let media_repair = if k > 0 && k <= WRQ1_MAX_SOURCE_SYMBOLS {
+        wrq1_repair_count_for_frame(k, job.is_keyframe)
+    } else {
+        0
+    };
+
+    // Start off-thread RaptorQ repair encoding in parallel with systematic pacing.
+    let repair_handle = if job.init.is_some() || media_repair > 0 {
+        let init_clone = job.init.clone();
+        let media_clone = job.media.clone();
+        let seq = job.seq;
+        let pub_us = job.pub_us;
+        let is_keyframe = job.is_keyframe;
+        Some(tokio::spawn(async move {
+            let Ok(_permit) = wrq1_repair_semaphore().acquire().await else {
+                return Vec::new();
+            };
+            tokio::task::spawn_blocking(move || {
+                let mut packets = Vec::new();
+                if let Some(init) = init_clone {
+                    packets.extend(compute_wrq1_repair_packets(
+                        1,
+                        0,
+                        pub_us,
+                        false,
+                        WRQ1_SYMBOL_SIZE,
+                        2,
+                        &init,
+                    ));
+                }
+                if media_repair > 0 {
+                    packets.extend(compute_wrq1_repair_packets(
+                        2,
+                        seq,
+                        pub_us,
+                        is_keyframe,
+                        WRQ1_SYMBOL_SIZE,
+                        media_repair,
+                        &media_clone,
+                    ));
+                }
+                packets
+            })
+            .await
+            .unwrap_or_default()
+        }))
+    } else {
+        None
+    };
+
+    if let Some(ref init) = job.init {
+        emit_wrq1_systematic(
+            job.whep.as_deref(),
+            job.wt_stream_tx.as_ref(),
+            job.wt_wildcard_tx.as_ref(),
+            job.stream_id,
+            &job.stream_key,
+            1,
+            0,
+            job.pub_us,
+            false,
+            WRQ1_SYMBOL_SIZE,
+            init,
+        );
+    }
+
+    let should_pace = k > WRQ1_PACING_THRESHOLD_SYMBOLS;
+    if !should_pace {
+        emit_wrq1_systematic(
+            job.whep.as_deref(),
+            job.wt_stream_tx.as_ref(),
+            job.wt_wildcard_tx.as_ref(),
+            job.stream_id,
+            &job.stream_key,
+            2,
+            job.seq,
+            job.pub_us,
+            job.is_keyframe,
+            WRQ1_SYMBOL_SIZE,
+            &job.media,
+        );
+    } else if let Ok(transfer_len) = u32::try_from(job.media.len()) {
+        if transfer_len > 0 && k <= WRQ1_MAX_SOURCE_SYMBOLS {
+            let base_flags: u8 = if job.is_keyframe { 1 } else { 0 };
+            for esi in 0..k {
+                let off = esi * t;
+                let end = (off + t).min(job.media.len());
+                let pkt = build_wrq1_packet(
+                    2,
+                    base_flags,
+                    false,
+                    WRQ1_SYMBOL_SIZE,
+                    job.seq,
+                    job.pub_us,
+                    transfer_len,
+                    esi as u32,
+                    &job.media[off..end],
+                );
+                send_wrq1_datagram(
+                    job.whep.as_deref(),
+                    job.wt_stream_tx.as_ref(),
+                    job.wt_wildcard_tx.as_ref(),
+                    job.stream_id,
+                    &job.stream_key,
+                    pkt,
+                );
+                if (esi + 1) % WRQ1_PACING_BATCH_PACKETS == 0 && esi + 1 < k {
+                    tokio::time::sleep(WRQ1_PACING_TICK).await;
+                }
+            }
+        }
+    }
+
+    if let Some(handle) = repair_handle {
+        if let Ok(repair_packets) = handle.await {
+            if !repair_packets.is_empty() && should_pace {
+                tokio::time::sleep(WRQ1_PACING_TICK).await;
+            }
+            let total = repair_packets.len();
+            for (idx, pkt) in repair_packets.into_iter().enumerate() {
+                send_wrq1_datagram(
+                    job.whep.as_deref(),
+                    job.wt_stream_tx.as_ref(),
+                    job.wt_wildcard_tx.as_ref(),
+                    job.stream_id,
+                    &job.stream_key,
+                    pkt,
+                );
+                if (idx + 1) % WRQ1_PACING_BATCH_PACKETS == 0 && idx + 1 < total {
+                    if should_pace {
+                        tokio::time::sleep(WRQ1_PACING_TICK).await;
+                    } else {
+                        tokio::task::yield_now().await;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn wrq1_repair_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
@@ -28338,12 +28519,19 @@ impl AppRouter {
             wildcard: wildcard_guard,
             stream_cleanup,
         };
+        if let Some(sid) = requested_session_id {
+            // Open playlist demand immediately so demand-replicated edges subscribe to
+            // upstream parents for WebTransport viewers even when no LL-HLS viewer is active.
+            self.open_playlist_demand(sid).await;
+        }
         let mut audio_epochs = match requested_session_id {
             Some(sid) => self.cache.subscribe_wt_stream(sid),
             None => self.audio_epochs.subscribe_wildcard(),
         };
         let mut liveness_tick = interval(Duration::from_secs(1));
         liveness_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut tick_count: u64 = 0;
+        let mut too_large_drops: u64 = 0;
         let mut pending_egress_bytes: u64 = 0;
         let mut flushed_first_egress = false;
         let flush_egress = |pending: &mut u64| {
@@ -28368,13 +28556,21 @@ impl AppRouter {
         let mut exit_err: Option<needletail_edge_auth::AuthError> = None;
         loop {
             tokio::select! {
-                _ = liveness_tick.tick(), if authorized.is_some() => {
-                    flush_egress(&mut pending_egress_bytes);
-                    if let (Some(gate), Some((_, auth_session))) = (&self.edge_auth, authorized) {
-                        if let Err(err) = gate.is_session_alive(&auth_session, now_unix_sec()) {
-                            debug!(error = %err, "WebTransport audio epoch session revoked");
-                            exit_err = Some(err);
-                            break;
+                _ = liveness_tick.tick() => {
+                    tick_count = tick_count.wrapping_add(1);
+                    if tick_count.is_multiple_of(5) {
+                        if let Some(sid) = requested_session_id {
+                            self.playlist_demand.touch(sid, now_unix_ms());
+                        }
+                    }
+                    if authorized.is_some() {
+                        flush_egress(&mut pending_egress_bytes);
+                        if let (Some(gate), Some((_, auth_session))) = (&self.edge_auth, authorized) {
+                            if let Err(err) = gate.is_session_alive(&auth_session, now_unix_sec()) {
+                                debug!(error = %err, "WebTransport audio epoch session revoked");
+                                exit_err = Some(err);
+                                break;
+                            }
                         }
                     }
                 }
@@ -28388,6 +28584,15 @@ impl AppRouter {
                         let bytes_len = datagram.bytes.len() as u64;
                         if let Err(error) = send_datagram(datagram.bytes) {
                             if error.contains("TooLarge") {
+                                too_large_drops = too_large_drops.saturating_add(1);
+                                if too_large_drops.is_power_of_two() {
+                                    warn!(
+                                        ?requested_session_id,
+                                        bytes_len,
+                                        too_large_drops,
+                                        "WebTransport datagram dropped as TooLarge for peer QUIC MTU"
+                                    );
+                                }
                                 continue;
                             }
                             debug!("WebTransport audio epoch session closed: {error}");
@@ -32427,15 +32632,15 @@ mod tests {
             &payload,
         );
         assert_eq!(k, payload.len().div_ceil(usize::from(WRQ1_SYMBOL_SIZE)));
-        let repair_count = wrq1_repair_count(k);
-        // ~16% repair on k=258 => 42 symbols (not clamped to 16!).
-        assert!(repair_count >= 40 && repair_count <= 128, "repair={repair_count}");
+        let repair_count = wrq1_repair_count_for_frame(k, true);
+        // ~25% keyframe repair on k=268 => 67 symbols (up to 160).
+        assert!(repair_count >= 60 && repair_count <= 160, "repair={repair_count}");
 
         let mut systematic = Vec::with_capacity(k);
         while let Ok(dgram) = rx.try_recv() {
             assert_eq!(dgram.session_id, Some(3002));
             assert_eq!(dgram.bytes.len(), WRQ1_HEADER_LEN + usize::from(WRQ1_SYMBOL_SIZE));
-            assert_eq!(dgram.bytes.len(), 1200);
+            assert_eq!(dgram.bytes.len(), 1152);
             systematic.push(dgram.bytes);
         }
         assert_eq!(systematic.len(), k);
@@ -32482,6 +32687,68 @@ mod tests {
             .decode(packets)
             .expect("WRQ1 systematic + cached-plan repair must recover 10% loss");
         assert_eq!(decoded, payload);
+    }
+
+    #[tokio::test]
+    async fn wrq1_pacer_spreads_large_4k_keyframe_in_order_without_blocking() {
+        let cache = LiveTsCache::new(1, Duration::from_millis(33), 30, 120, 512).await;
+        let mut rx = cache.subscribe_wt_stream(102);
+        let tx = cache.wt_stream_sender(102).expect("102 sender");
+
+        // 240 KB 4K IDR keyframe (K=215 > 32) followed by a 10 KB P-frame (K=9 <= 32).
+        let idr_payload = Bytes::from(vec![0x5Au8; 240 * 1024]);
+        let p_payload = Bytes::from(vec![0xA5u8; 10 * 1024]);
+        let idr_k = idr_payload.len().div_ceil(usize::from(WRQ1_SYMBOL_SIZE));
+        let idr_repair = wrq1_repair_count_for_frame(idr_k, true) as usize;
+        let p_k = p_payload.len().div_ceil(usize::from(WRQ1_SYMBOL_SIZE));
+        let p_repair = wrq1_repair_count_for_frame(p_k, false) as usize;
+
+        let started = Instant::now();
+        cache.enqueue_wrq1_paced(Wrq1PacedObject {
+            whep: None,
+            wt_stream_tx: Some(tx.clone()),
+            wt_wildcard_tx: None,
+            stream_id: 102,
+            stream_key: "102".to_owned(),
+            seq: 100,
+            pub_us: 1_796_600_000_000_000,
+            is_keyframe: true,
+            init: None,
+            media: idr_payload,
+        });
+        cache.enqueue_wrq1_paced(Wrq1PacedObject {
+            whep: None,
+            wt_stream_tx: Some(tx),
+            wt_wildcard_tx: None,
+            stream_id: 102,
+            stream_key: "102".to_owned(),
+            seq: 101,
+            pub_us: 1_796_600_000_033_000,
+            is_keyframe: false,
+            init: None,
+            media: p_payload,
+        });
+
+        let expected_total = idr_k + idr_repair + p_k + p_repair;
+        let mut seqs = Vec::with_capacity(expected_total);
+        for _ in 0..expected_total {
+            let dgram = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("paced datagram timeout")
+                .expect("broadcast open");
+            assert_eq!(dgram.bytes.len(), WRQ1_HEADER_LEN + usize::from(WRQ1_SYMBOL_SIZE));
+            let seq = u64::from_be_bytes(dgram.bytes[8..16].try_into().unwrap());
+            seqs.push(seq);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(5),
+            "large 4K IDR keyframe should be micro-paced across >=5 ms, got {elapsed:?}"
+        );
+        // FIFO ordering: all packets of IDR seq=100 complete before P-frame seq=101 begins.
+        let idr_total = idr_k + idr_repair;
+        assert!(seqs[..idr_total].iter().all(|&s| s == 100));
+        assert!(seqs[idr_total..].iter().all(|&s| s == 101));
     }
 
     #[tokio::test]
