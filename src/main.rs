@@ -803,6 +803,31 @@ fn parse_webtransport_admin_auth(payload: &[u8]) -> Option<&str> {
     Some(ticket)
 }
 
+const WEBTRANSPORT_MEET_JOIN_PREFIX: &[u8] = b"WAVEY-MEET/1 ";
+
+fn parse_webtransport_meet_join(payload: &[u8]) -> Option<(&str, Option<&str>)> {
+    let rest = payload.strip_prefix(WEBTRANSPORT_MEET_JOIN_PREFIX)?;
+    let rest = std::str::from_utf8(rest).ok()?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut parts = rest.split_ascii_whitespace();
+    let room = parts.next()?;
+    let ticket = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    if room.len() < 2
+        || room.len() > 48
+        || !room
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some((room, ticket))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum AdminRoutesMode {
     /// Public and admin routes share the main listener (default when
@@ -23020,6 +23045,14 @@ struct AppRouter {
     edge_auth: Option<needletail_edge_auth::EdgeAuthGate>,
     /// Optional ICE-Lite single-port UDP-muxed WebRTC WHEP bridge (`/rtc/{stream}`).
     webrtc_whep: Option<Arc<av_webrtc::WebRtcEdgeWhep<EdgeWhepAuth>>>,
+    /// Active Needletail Meet ultra-low-latency UDP collab rooms (`/rtc/room-{slug}`):
+    /// maps room key -> connected `EdgePeerId` list for zero-copy NTM1 fanout (skipping sender).
+    meet_rooms: Arc<DashMap<String, Vec<av_webrtc::EdgePeerId>>>,
+    /// Native HTTP/3 WebTransport QUIC datagram collab rooms (`WAVEY-MEET/1 <room> [ticket]`):
+    /// maps room slug -> zero-copy broadcast channel of `(peer_id, NTM1_datagram)`.
+    meet_wt_rooms: Arc<DashMap<String, broadcast::Sender<(u64, Bytes)>>>,
+    /// Monotonic peer id counter for WebTransport Meet sessions.
+    meet_wt_next_id: Arc<AtomicU64>,
     /// Background 1s host/NIC/UDP/process sampler for `GET /api/node/stats` and `/metrics`.
     host_stats: Arc<av_mesh::node_stats::HostStatsSampler>,
     /// Controls whether admin/ops routes share the public listener (`Shared`),
@@ -23416,6 +23449,20 @@ fn compute_wrq1_repair_packets(
             )
         })
         .collect()
+}
+
+fn parse_meet_room_key(path: &str) -> Option<String> {
+    let seg = path.strip_prefix("/rtc/")?.split('/').next()?;
+    if !seg.starts_with("room-") || seg.len() <= 5 || seg.len() > 69 {
+        return None;
+    }
+    if !seg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(seg.to_owned())
 }
 
 #[derive(Clone)]
@@ -23915,6 +23962,9 @@ impl AppRouter {
             heavy: Arc::default(),
             edge_auth: None,
             webrtc_whep: None,
+            meet_rooms: Arc::new(DashMap::new()),
+            meet_wt_rooms: Arc::new(DashMap::new()),
+            meet_wt_next_id: Arc::new(AtomicU64::new(0)),
             host_stats: av_mesh::node_stats::HostStatsSampler::spawn(),
             admin_routes_mode: AdminRoutesMode::Shared,
         }
@@ -28766,6 +28816,25 @@ impl Router for AppRouter {
             let Some(whep) = &self.webrtc_whep else {
                 return Ok(response(StatusCode::NOT_FOUND, None, None).with_no_store());
             };
+            if method == Method::DELETE {
+                if let Some(room_key) = parse_meet_room_key(&path) {
+                    if let Some(peer_num) = path
+                        .strip_prefix("/rtc/")
+                        .and_then(|rest| rest.trim_end_matches('/').split('/').nth(1))
+                        .and_then(|s| s.parse::<u64>().ok())
+                    {
+                        let target = av_webrtc::EdgePeerId(peer_num);
+                        let mut remove_room = false;
+                        if let Some(mut entry) = self.meet_rooms.get_mut(&room_key) {
+                            entry.retain(|p| *p != target);
+                            remove_room = entry.is_empty();
+                        }
+                        if remove_room {
+                            self.meet_rooms.remove(&room_key);
+                        }
+                    }
+                }
+            }
             return Ok(whep
                 .handle_whep_request(&req, Bytes::new(), |_, _| {})
                 .await);
@@ -28833,17 +28902,60 @@ impl Router for AppRouter {
             };
             let body_bytes = read_body_bytes(&mut body).await?;
             let hub = whep.hub().clone();
+            let meet_room_key = parse_meet_room_key(&path);
+            let meet_rooms_cb = Arc::clone(&self.meet_rooms);
+            let room_key_cb = meet_room_key.clone();
             let resp = whep
                 .handle_whep_request(&req, body_bytes, move |peer_id, inbound| {
-                    if inbound.as_ref() == b"PING" {
-                        let _ = hub.send_to(peer_id, Bytes::from_static(b"PONG"));
+                    if inbound.starts_with(b"PING") {
+                        let mut pong = Vec::with_capacity(inbound.len());
+                        pong.extend_from_slice(b"PONG");
+                        pong.extend_from_slice(&inbound[4..]);
+                        let _ = hub.send_to(peer_id, Bytes::from(pong));
+                    } else if let Some(ref rk) = room_key_cb {
+                        if inbound.len() >= 12
+                            && inbound.len() <= 1400
+                            && inbound.starts_with(b"NTM1")
+                        {
+                            let mut dead = Vec::new();
+                            if let Some(peers) = meet_rooms_cb.get(rk) {
+                                for &other in peers.iter() {
+                                    if other != peer_id && !hub.send_to(other, inbound.clone()) {
+                                        dead.push(other);
+                                    }
+                                }
+                            }
+                            if !dead.is_empty() {
+                                let mut empty = false;
+                                if let Some(mut entry) = meet_rooms_cb.get_mut(rk) {
+                                    entry.retain(|p| !dead.contains(p));
+                                    empty = entry.is_empty();
+                                }
+                                if empty {
+                                    meet_rooms_cb.remove(rk);
+                                }
+                            }
+                        }
                     } else if let Some(sub) = parse_audio_epoch_subscription(&inbound) {
                         debug!(?peer_id, ?sub.stream_id, "WebRTC WHEP audio epoch subscription received");
                     }
                 })
                 .await;
             if resp.status.is_success() {
-                if let Some(stream_id) = path
+                if let Some(rk) = meet_room_key {
+                    if let Some(peer_num) = resp
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("x-wavey-peer-id"))
+                        .and_then(|(_, v)| v.parse::<u64>().ok())
+                    {
+                        let peer_id = av_webrtc::EdgePeerId(peer_num);
+                        let mut entry = self.meet_rooms.entry(rk).or_default();
+                        if !entry.contains(&peer_id) && entry.len() < 64 {
+                            entry.push(peer_id);
+                        }
+                    }
+                } else if let Some(stream_id) = path
                     .strip_prefix("/rtc/")
                     .and_then(|s| s.split('/').next())
                     .and_then(|s| s.parse::<u64>().ok())
@@ -30019,6 +30131,119 @@ impl WebTransportHandler for AppRouter {
                             .map(Bytes::from)
                             .map_err(|e| ServerError::Handler(Box::new(e)))?;
                             let _ = datagram_sender.send_datagram(response);
+                        }
+                        return Ok(());
+                    }
+                    if let Some((room_slug, ticket)) = parse_webtransport_meet_join(&payload) {
+                        let auth_res = match self.edge_auth.as_ref() {
+                            Some(gate) => match ticket {
+                                Some(tok) => gate
+                                    .authorize_b64(
+                                        tok,
+                                        needletail_edge_auth::PERM_LISTEN,
+                                        0,
+                                        now_unix_sec(),
+                                    )
+                                    .map(Some),
+                                None => Err(needletail_edge_auth::AuthError::MissingToken),
+                            },
+                            None => Ok(None),
+                        };
+                        let authorized = match auth_res {
+                            Ok(s) => s,
+                            Err(err) => {
+                                let _ = datagram_sender.send_datagram(Bytes::from(format!(
+                                    "WAVEY-MEET/ERR {err}"
+                                )));
+                                return Ok(());
+                            }
+                        };
+                        let _meter_guard = match (&self.edge_auth, authorized) {
+                            (Some(gate), Some(auth_sess)) => {
+                                Some(MeterSessionGuard::start(gate.clone(), auth_sess.tenant_id, 0))
+                            }
+                            _ => None,
+                        };
+                        let room_key = room_slug.to_string();
+                        let peer_id = self.meet_wt_next_id.fetch_add(1, Ordering::Relaxed) + 1;
+                        let tx = self
+                            .meet_wt_rooms
+                            .entry(room_key.clone())
+                            .or_insert_with(|| broadcast::channel(2048).0)
+                            .clone();
+                        let mut rx = tx.subscribe();
+                        // Zero-knowledge Twitch-style selective tier subscriptions:
+                        // sender_slot -> wanted camera trackKind (11=phone, 12=hd, 13=full; 0/absent=auto)
+                        let mut slot_subs: HashMap<u16, u8> = HashMap::new();
+                        let _ = datagram_sender.send_datagram(Bytes::from(format!(
+                            "WAVEY-MEET/OK {peer_id}"
+                        )));
+                        loop {
+                            tokio::select! {
+                                biased;
+                                outbound = rx.recv() => match outbound {
+                                    Ok((sender_id, bytes)) => {
+                                        if sender_id != peer_id {
+                                            // Inspect cleartext 24-byte NTM1 routing header (authenticated as SFrame AAD)
+                                            // to selectively forward 4K/HD/Phone tiers without decrypting a single byte!
+                                            if bytes.len() >= 24 && bytes.starts_with(b"NTM1") {
+                                                let track_kind = bytes[6];
+                                                if matches!(track_kind, 11 | 12 | 13) {
+                                                    let sender_slot = u16::from_be_bytes([bytes[4], bytes[5]]);
+                                                    if let Some(&wanted) = slot_subs.get(&sender_slot) {
+                                                        if wanted > 0 && track_kind != wanted {
+                                                            continue;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if let Err(err) = datagram_sender.send_datagram(bytes) {
+                                                let msg = format!("{err:?}");
+                                                if !msg.contains("TooLarge") {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break,
+                                },
+                                inbound = datagram_reader.read_datagram() => match inbound {
+                                    Ok(dg) => {
+                                        let p = dg.into_payload();
+                                        if p.starts_with(b"PING") && p.len() <= 64 {
+                                            let mut pong = Vec::with_capacity(p.len());
+                                            pong.extend_from_slice(b"PONG");
+                                            pong.extend_from_slice(&p[4..]);
+                                            let _ = datagram_sender.send_datagram(Bytes::from(pong));
+                                        } else if p.len() >= 24 && p.len() <= 1350 && p.starts_with(b"NTM1") {
+                                            let _ = tx.send((peer_id, p));
+                                        } else if let Some(rest) = p.strip_prefix(b"WAVEY-SUB ") {
+                                            if let Ok(s) = std::str::from_utf8(rest) {
+                                                let mut it = s.split_ascii_whitespace();
+                                                if let (Some(slot_s), Some(tk_s)) = (it.next(), it.next()) {
+                                                    if let (Ok(slot), Ok(tk)) = (slot_s.parse::<u16>(), tk_s.parse::<u8>()) {
+                                                        if tk == 0 {
+                                                            slot_subs.remove(&slot);
+                                                        } else if matches!(tk, 11 | 12 | 13) {
+                                                            slot_subs.insert(slot, tk);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        } else if p.starts_with(WEBTRANSPORT_MEET_JOIN_PREFIX) {
+                                            let _ = datagram_sender.send_datagram(Bytes::from(format!(
+                                                "WAVEY-MEET/OK {peer_id}"
+                                            )));
+                                        }
+                                    }
+                                    Err(_) => break,
+                                },
+                            }
+                        }
+                        drop(rx);
+                        if tx.receiver_count() == 0 {
+                            self.meet_wt_rooms.remove_if(&room_key, |_, s| s.receiver_count() == 0);
                         }
                         return Ok(());
                     }
