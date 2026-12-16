@@ -26,3 +26,4 @@ pub mod synchronized_stem_subscribe;
 pub mod talkback_lane;
 pub mod telemetry_fec;
 pub mod udp_fec;
+pub mod wavey_rt_backbone;

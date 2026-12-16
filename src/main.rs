@@ -1763,6 +1763,17 @@ struct Args {
     )]
     busy_poll_us: u32,
 
+    /// Inter-mesh backbone datagram transport (`raptorq` or `wavey-rt`).
+    /// `wavey-rt` replaces per-object RaptorQ with adaptive sliding-window
+    /// RLNC + coded ARQ across 4K video, 1 ms Opus, and 24-bit PCM lanes.
+    #[arg(
+        long,
+        env = "NEEDLETAIL_MESH_TRANSPORT",
+        value_enum,
+        default_value_t = av_mesh::wavey_rt_backbone::MeshTransportMode::Raptorq
+    )]
+    mesh_transport: av_mesh::wavey_rt_backbone::MeshTransportMode,
+
     /// Run the relay ingest and the cache mesh on a runtime of one thread
     /// pinned to this CPU, apart from the readers and the rest of the node.
     /// Unset, they share the main runtime as before.
@@ -4305,6 +4316,10 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse().normalized()?;
+    tracing::info!(
+        mesh_transport = %args.mesh_transport,
+        "av-mesh backbone transport mode selected"
+    );
     // From here on SIGTERM and SIGINT are a stop the node makes itself.
     let mut stop = lifecycle::stop_signal().context("failed to listen for SIGTERM and SIGINT")?;
     // Wave 9 (cold start): memory before the first session, not in it.

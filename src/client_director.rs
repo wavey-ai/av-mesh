@@ -4144,7 +4144,7 @@ mod tests {
         assert_eq!(w.held(), ["lon-edge-2"]);
         assert_eq!(
             w.fake("lon-edge-2").addr,
-            "127.0.0.1:19446".parse().unwrap()
+            "127.0.0.1:19446".parse::<SocketAddr>().unwrap()
         );
         // The confirmation: the token, the cache taken, unpadded.
         let confirmation = w
